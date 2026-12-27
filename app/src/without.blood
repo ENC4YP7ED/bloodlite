@@ -1,0 +1,121 @@
+namespace bloodlite
+
+// A WITHOUT ROWID table uses an index b-tree, storing key columns first.
+// A secondary key carries only those primary-key terms not already present
+// with the same collation sequence. No hidden rowid is serialized.
+fn storageKey(obj:SchemaObject,t:Table) -> SchemaObject {
+    let key=obj.clone()
+    if !t.without { return key }
+    if key.origin=="pk" {
+        key.kind="primary"
+        key.root=t.root
+        for j in 0..t.cols.len() {
+            if t.cols[j].ordinal==0 && !t.cols[j].virtual {
+                key.columns.push(j)
+                key.collations.push("BINARY")
+                key.descending.push(false)
+            }
+        }
+        return key
+    }
+    let pk=t.primary
+    for j in 0..pk.columns.len() {
+        let col=pk.columns[j]
+        let coll=if j<pk.collations.len() { pk.collations[j].clone() } else { "BINARY" }
+        let repeated=false
+        for k in 0..obj.columns.len() {
+            if obj.columns[k]==col && ((k<obj.collations.len() && same(obj.collations[k],coll)) ||
+                (k>=obj.collations.len() && same(coll,"BINARY"))) { repeated=true }
+        }
+        if !repeated {
+            key.columns.push(col)
+            key.collations.push(coll)
+            key.descending.push(j<pk.descending.len() && pk.descending[j])
+        }
+    }
+    key
+}
+
+struct PrimaryScan {
+    columns:Vec<Column>, order:Vec<u64>, width:u64, rows:Vec<Row> = [], physical:Vec<i64> = [], depth:u64=0
+}
+fn readPrimary(encoding:u64, pageSize:u64, d:[u8], mut t:Table, mut used:std.bytes.Bytes) -> str fails { std.Malformed } {
+    if t.primary.columns.is_empty() { return "missing WITHOUT ROWID primary key" }
+    t.primary.root=t.root
+    let key=storageKey(t.primary,t)
+    let cols:Vec<Column> = []
+    for j in key.columns {
+        if j>=t.cols.len() || t.cols[j].pk { return "invalid WITHOUT ROWID primary key" }
+        cols.push(t.cols[j].clone())
+    }
+    let scan=PrimaryScan {columns:cols,order:key.columns,width:t.cols.len()}
+    let msg=readPrimaryPage(encoding,pageSize,d,t.primary,t.root,1,mut scan,mut used)?
+    if msg!="" { return msg }
+    t.rows=scan.rows
+    t.primary.physical=scan.physical
+    ""
+}
+
+fn readPrimaryPage(encoding:u64, pageSize:u64, d:[u8], key:SchemaObject, no:u64, depth:u64, mut scan:PrimaryScan, mut used:std.bytes.Bytes) -> str fails { std.Malformed } {
+    if depth>16 { return "excessive primary tree depth" }
+    let base=claim_page(pageSize,mut used,no)?
+    let page=d[base..base+pageSize]
+    let branch=page[0]==2
+    if !branch && page[0]!=10 { return "invalid WITHOUT ROWID b-tree" }
+    if !branch {
+        if scan.depth!=0 && scan.depth!=depth { return "uneven primary tree depth" }
+        scan.depth=depth
+    }
+    let entries:Vec<PageCell> = []
+    let blocks:Vec<FreeBlock> = []
+    let msg=inspect_leaf(page,0,mut entries,mut blocks)?
+    if msg!="" { return msg }
+    if entries.is_empty() && (branch || depth>1) { return "empty primary tree child" }
+    let offsets:Vec<(u64,i64)> = []
+    for e in entries {
+        let cursor=e.pos
+        if branch {
+            let child=be(page,cursor,4)
+            let err=readPrimaryPage(encoding,pageSize,d,key,child,depth+1,mut scan,mut used)?
+            if err!="" { return err }
+            cursor+=4
+        }
+        let n=read_var(page,mut cursor)?
+        let id=scan.rows.len().to_i64()+1
+        let limit=if e.spilled {e.pos+e.size} else {cursor+n}
+        let stored=recover_record(encoding,d,page,cursor,limit,n,id,scan.columns,mut used,true)?
+        let row=Row {id,cells:[],stored:stored.stored,legacy:stored.legacy}
+        if row.stored>0 && row.stored<scan.order.len() { row.stored=scan.order[row.stored] }
+        for i in 0..scan.width { row.cells.push(Value {}) }
+        for i in 0..scan.order.len() { row.cells[scan.order[i]]=stored.cells[i].clone() }
+        for j in key.columns { if row.cells[j].kind==0 { return "null primary key" } }
+        if !scan.rows.is_empty() {
+            let last=scan.rows[scan.rows.len()-1]
+            if sameIndexKey(key,last,row) || storageCompare(encoding,key,last,row)>=0 { return "out of order primary tree" }
+        }
+        scan.rows.push(row)
+        if depth==1 && !branch { offsets.push((e.pos,id)) }
+        else { scan.physical.push(id) }
+    }
+    if branch { return readPrimaryPage(encoding,pageSize,d,key,be(page,8,4),depth+1,mut scan,mut used)? }
+    offsets.sort_by { a,b => b.0.cmp(a.0) }
+    for pair in offsets { scan.physical.push(pair.1) }
+    ""
+}
+
+// Match keys across updates by primary columns, independently of the
+// transient row numbers used by the query evaluator.
+fn primaryRanks(encoding:u64, a:Table,b:Table) -> Vec<i64> {
+    let before=storageSorted(encoding,a.primary,a)
+    let after=storageSorted(encoding,b.primary,b)
+    let result:Vec<i64> = []
+    let at:u64=0
+    for i in before {
+        let row=a.rows[i]
+        while at<after.len() && !sameIndexKey(a.primary,row,b.rows[after[at]]) &&
+            storageCompare(encoding,a.primary,row,b.rows[after[at]])>0 { at+=1 }
+        if at<after.len() && sameIndexKey(a.primary,row,b.rows[after[at]]) { result.push(at.to_i64()) }
+        else { result.push(-1) }
+    }
+    result
+}

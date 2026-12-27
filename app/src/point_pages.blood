@@ -1,0 +1,224 @@
+namespace bloodlite
+
+// Preflight every input frame before opening a sparse read snapshot. The
+// usual executor still parses and executes the original SQL. Any other
+// statement, nested data source or unsupported key forces a full open.
+fn pointFrame(script:str,mut points:Vec<Cursor>)->bool {
+    let pos:u64=0
+    let line:u64=1
+    while pos<script.len() {
+        // Do not tokenize a long write or import twice.
+        while pos<script.len() && script.byte(pos)<=32 {pos+=1}
+        if pos==script.len() {break}
+        if script.byte(pos)!=83 && script.byte(pos)!=115 {return false}
+        let c=scan(script,mut pos,mut line)
+        if done(c) {continue}
+        // Error recovery can advance stdin to a line boundary. Only
+        // accept lines whose internal tokens cannot straddle that boundary.
+        if peek(c)!="SELECT" || c.sql.contains("\n") || c.ts.len()>256 || points.len()>=4096 {return false}
+        let from:u64=0
+        let filter=false
+        for j in 1..c.ts.len() {
+            let k=c.ts[j].key
+            if tryEvalName(c.ts[j]) || k=="SELECT" || k=="WITH" || k=="VALUES" || k=="IN" || k=="EXISTS" ||
+               k=="UNION" || k=="EXCEPT" || k=="INTERSECT" || k=="JOIN" || k=="OVER" ||
+               c.ts[j].tag>=5 {return false}
+            if k=="FROM" {if from!=0 {return false};from=j}
+            if k=="WHERE" {filter=true}
+        }
+        if from<2 || !filter {return false}
+        c.at=from+1
+        points.push(c)
+    }
+    true
+}
+fn pointDecode(script:str,frames:[i64],data:[u8],mut db:Database)->bool {
+    let points:Vec<Cursor> = []
+    pointOpen(script,frames,data,mut db,mut points)
+}
+fn pointOpen(script:str,frames:[i64],data:[u8],mut db:Database,mut points:Vec<Cursor>)->bool {
+    if data.len()<512 || script.is_empty() || script.len()>262144 || frames.len()%2!=0 {return false}
+    if frames.is_empty() {
+        if !pointFrame(script,mut points) {return false}
+    } else {
+        let offset:u64=0
+        let j:u64=0
+        while j<frames.len() {
+            let size=frames[j+1]
+            if frames[j]<0 || size<0 || size.to_u64()>script.len()-offset {return false}
+            let end=offset+size.to_u64()
+            if !script.is_char_boundary(end) || !pointFrame(script[offset..end],mut points) {return false}
+            offset=end
+            j+=2
+        }
+        if offset!=script.len() {return false}
+    }
+    if points.is_empty() {return false}
+    let tmp=Database {tables:[]}
+    let ok=try {load_pages(data,mut tmp,points)?==""} catch {_=>false}
+    if !ok {return false}
+    db=tmp
+    true
+}
+
+// A plain unqualified rowid lookup needs only the key and table slot.
+// Bind its left operand against the catalog directly, without copying
+// qualifiers and column definitions into a temporary result table.
+fn sparsePointBinding(c:Cursor,db:Database,mut seek:PointSeek)->bool fails {Problem} {
+    let literal=pointLiteral(c)
+    if literal is .Some(key) {
+        if c.ts[c.at].tag==1 {
+            let name=c.ts[c.at].value
+            let i=tableIndex(db,name)
+            if i>=db.tables.len() || db.tables[i].without || db.tables[i].sql=="" ||
+               same(name,"sqlite_schema") || same(name,"sqlite_master") {return false}
+            let look=c.clone()
+            look.at=c.at+2
+            let lhs=parseExpr(mut look,db.tables[i],precedence("=")+1,0)?
+            if look.at!=c.at+3 || !qePrimary(db.tables[i],lhs) {return false}
+            seek=PointSeek {slot:i,key,after:c.at+1}
+            return true
+        }
+    }
+    let shape=emptyTable()
+    qPointBinding(c,db,mut shape,mut seek)?
+}
+
+// The schema and ownership of all roots were validated by the catalog
+// decoder. Bind keys before decoding any rows. Sort and deduplicate them
+// so repeated requests visit each interior page and overflow chain once.
+fn pointPopulate(d:[u8],points:Vec<Cursor>,mut db:Database,mut used:std.bytes.Bytes)->bool fails {std.Malformed} {
+    let seeks:Vec<PointSeek> = []
+    for c in points {
+        if !seeks.is_empty() {
+            let k=pointSibling(points[0],c)
+            if k is .Some(key) {
+                seeks.push(PointSeek {slot:seeks[0].slot,key})
+                continue
+            }
+        }
+        let seek=PointSeek {}
+        let ok=try {sparsePointBinding(c,db,mut seek)?} catch {_=>false}
+        if !ok {return false}
+        seeks.push(seek)
+    }
+    for i in 0..db.tables.len() {
+        let keys:Vec<i64> = []
+        for seek in seeks {if seek.slot==i {keys.push(seek.key)}}
+        if keys.is_empty() {continue}
+        keys.sort_by {a,b=>a.cmp(b)}
+        let root=db.tables[i].root
+        let cols=db.tables[i].cols.clone()
+        let rows:Vec<Row> = []
+        if !pointVisit(d,db.pageSize,db.encoding,root,cols,keys[0..keys.len()],mut rows,mut used,1)? {return false}
+        db.tables[i].rows=rows
+        if restoreVirtual(mut db.tables[i])!="" {return false}
+    }
+    true
+}
+// Packed leaves have no free cells. Probe their pointer directory in
+// place. Each examined payload is bounded by the previous physical cell
+// or the page end. Out-of-order packing falls back to the full decoder.
+fn pointPacked(d:[u8],page:[u8],encoding:u64,cols:Vec<Column>,keys:[i64],mut rows:Vec<Row>,mut used:std.bytes.Bytes,count:u64,top:u64)->bool fails {std.Malformed} {
+    let first:u64=0
+    let i:u64=0
+    while i<keys.len() {
+        let key=keys[i]
+        let lo=first
+        let hi=count
+        while lo<hi {
+            let mid=lo+(hi-lo)/2
+            let pos=be(page,8+mid*2,2)
+            if pos<top || pos>=page.len() {return false}
+            let at=pos
+            let n=read_var(page,mut at)?
+            if n==0 || n>d.len() {return false}
+            let actual=read_var(page,mut at)?.to_i64()
+            let stop=if mid==0 {page.len()} else {be(page,6+mid*2,2)}
+            let local=payloadBytes(page.len(),n,false)
+            if stop>page.len() || at+local+(if local==n {0u64} else {4u64})!=stop {return false}
+            if actual==key {
+                rows.push(recover_record(encoding,d,page,at,stop,n,key,cols,mut used,false)?)
+                lo=mid+1
+                break
+            }
+            if actual<key {lo=mid+1} else {hi=mid}
+        }
+        first=lo
+        while i<keys.len() && keys[i]==key {i+=1}
+    }
+    true
+}
+fn pointVisit(d:[u8],width:u64,encoding:u64,root:u64,cols:Vec<Column>,keys:[i64],mut rows:Vec<Row>,mut used:std.bytes.Bytes,depth:u64)->bool fails {std.Malformed} {
+    if depth>16 || root<2 || root>used.len() {return false}
+    let page=d[(root-1)*width..root*width]
+    let branch=page[0]==5
+    if !branch && page[0]!=13 {return false}
+    if !branch && be(page,1,2)==0 && page[7]==0 {
+        let count=be(page,3,2)
+        let top=contentTop(page,0)
+        if top<8+count*2 || top>width {return false}
+        if count>0 && be(page,6+count*2,2)==top {
+            return pointPacked(d,page,encoding,cols,keys,mut rows,mut used,count,top)?
+        }
+    }
+    let cells:Vec<PageCell> = []
+    let blocks:Vec<FreeBlock> = []
+    if inspect_leaf(page,0,mut cells,mut blocks)?!="" {return false}
+    if cells.is_empty() {return !branch && depth==1}
+    let i:u64=0
+    let first:u64=0
+    while i<keys.len() {
+        let key=keys[i]
+        let lo=first
+        let hi=cells.len()
+        while lo<hi {
+            let mid=lo+(hi-lo)/2
+            if cells[mid].key<key {lo=mid+1} else {hi=mid}
+        }
+        first=lo
+        if branch {
+            let slot=if lo<cells.len() {cells[lo].pos} else {8u64}
+            let child=be(page,slot,4)
+            let _=claim_page(width,mut used,child)?
+            let j=i+1
+            if lo==cells.len() {j=keys.len()}
+            else {while j<keys.len() && keys[j]<=cells[lo].key {j+=1}}
+            if !pointVisit(d,width,encoding,child,cols,keys[i..j],mut rows,mut used,depth+1)? {return false}
+            i=j
+        } else {
+            if lo==cells.len() {break}
+            if cells[lo].key==key {
+                let cell=cells[lo]
+                let at=cell.pos
+                let n=read_var(page,mut at)?
+                if read_var(page,mut at)?.to_i64()!=key || n>d.len() {return false}
+                rows.push(recover_record(encoding,d,page,at,cell.pos+cell.size,n,key,cols,mut used,false)?)
+            }
+            while i<keys.len() && keys[i]==key {i+=1}
+        }
+    }
+    true
+}
+
+test "point snapshot contains only matching rows, once per distinct rowid" {
+    let eng=Engine {data:std.bytes.Bytes.new(),snapshot:std.bytes.Bytes.new()}
+    assert runScript("CREATE TABLE t(id INTEGER PRIMARY KEY,x TEXT);INSERT INTO t VALUES(-5,'a'),(1,'b'),(2,'c'),(3,'d');",mut eng)==0
+    let db=Database {tables:[]}
+    let none:Vec<i64> = []
+    let sql="SELECT x FROM t WHERE id=2;SELECT rowid FROM t WHERE id=-5;SELECT * FROM t WHERE _rowid_=2;SELECT x FROM t WHERE 88=id;"
+    assert pointDecode(sql,none,eng.data.view_of(),mut db)
+    assert db.tables[0].rows.len()==2
+    assert db.tables[0].rows[0].id== -5
+    assert db.tables[0].rows[1].cells[1].text=="c"
+    let single="SELECT * FROM t WHERE id=1"
+    let frames:Vec<i64> = [1,single.len().to_i64(),2,single.len().to_i64()]
+    assert pointDecode("$single$single",frames,eng.data.view_of(),mut db)
+    assert db.tables[0].rows.len()==1
+    assert db.tables[0].rows[0].cells[1].text=="b"
+    for other in ["DELETE FROM t;", "SELECT count(*) FROM t;", "SELECT x FROM t WHERE id=2 OR id=3;",
+                  "SELECT (SELECT count(*) FROM t) FROM t WHERE id=2;", "SELECT x\nFROM t WHERE id=2;",
+                  "SELECT * FROM t WHERE id IS TRUE;", "SELECT * FROM t WHERE id=1 UNION SELECT * FROM t;"] {
+        assert !pointDecode("$sql$other",none,eng.data.view_of(),mut db)
+    }
+}

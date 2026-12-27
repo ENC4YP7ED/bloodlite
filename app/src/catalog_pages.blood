@@ -1,0 +1,391 @@
+namespace bloodlite
+
+// The schema b-tree begins at byte 100. As its first leaf fills, its rows
+// move to an ordinary page whose extra hundred bytes can often accommodate
+// the pending insert. Until the next split this leaves a zero-key root.
+struct SchemaLeaf {
+    base:u64, page:std.bytes.Bytes, state:PageEdit
+}
+
+fn blankSchemaLeaf(pageSize:u64, base:u64,h:u64) -> SchemaLeaf {
+    let page=std.bytes.Bytes.zeroed(pageSize)
+    page_start(pageSize,mut page,h,13)
+    SchemaLeaf {base,page,state:PageEdit {entries:[],free:[],top:pageSize,fragments:0,h}}
+}
+
+fn trySchemaInsert(mut leaf:SchemaLeaf, raw:[u8], slot:PageCell) -> bool fails { std.NotFound } {
+    insertPageCell(mut leaf.page,mut leaf.state,raw,slot,true)?
+}
+
+// Adjacent removals form one free block. Preserve untouched bytes in both
+// the released cells and the unused end of the old pointer array.
+fn trimSchemaLeaf(mut leaf:SchemaLeaf, low:i64, high:i64) {
+    let kept:Vec<PageCell> = []
+    let holes=leaf.state.free.clone()
+    for c in leaf.state.entries {
+        if c.key<low || c.key>high { holes.push(FreeBlock {pos:c.pos,size:c.size}) }
+        else { kept.push(c.clone()) }
+    }
+    holes.sort_by { a,b => a.pos.cmp(b.pos) }
+    leaf.state.entries=kept
+    leaf.state.free.clear()
+    let count:u64=0
+    for gap in holes {
+        if gap.pos==leaf.state.top { leaf.state.top+=gap.size }
+        else if count>0 && leaf.state.free[count-1].pos+leaf.state.free[count-1].size==gap.pos {
+            leaf.state.free[count-1].size+=gap.size
+        } else {
+            leaf.state.free.push(gap.clone())
+            count+=1
+        }
+    }
+    sync_leaf(mut leaf.page,leaf.state)
+}
+
+// During a DROP, several cells may leave a leaf that already has gaps.
+// Retire adjacent runs together, from high addresses down. Linking each
+// run updates any neighboring free-block header before a later run can
+// absorb it. Those header bytes survive in the unused page area.
+fn releaseSchemaCells(mut leaf:SchemaLeaf,low:i64,high:i64) -> bool fails { std.NotFound } {
+    let kept:Vec<PageCell> = []
+    let departing:Vec<PageCell> = []
+    for c in leaf.state.entries {
+        if c.key<low || c.key>high {departing.push(c.clone())}
+        else {kept.push(c.clone())}
+    }
+    leaf.state.entries=kept
+    departing.sort_by {a,b=>b.pos.cmp(a.pos)}
+    let i:u64=0
+    while i<departing.len() {
+        let span=departing[i].clone()
+        i+=1
+        while i<departing.len() && departing[i].pos+departing[i].size==span.pos {
+            span.pos=departing[i].pos
+            span.size+=departing[i].size
+            i+=1
+        }
+        let at=leaf.state.entries.len()
+        leaf.state.entries.push(span)
+        if !free_cell(mut leaf.page,mut leaf.state,at)? {return false}
+    }
+    // A fragmented page with too little contiguous space needs a full
+    // rebuild in key order. Sliding existing cells would reorder them.
+    leaf.state.rebalancing=true
+    true
+}
+
+// Coalesce contiguous departing cells before linking a free block.
+// A split releases cells in key order, grouping up to ten spans at once.
+// The order matters: a later merge can leave earlier free-block headers
+// behind in unused space when secure deletion is off.
+fn flushDepartures(mut leaf:SchemaLeaf,mut spans:Vec<PageCell>) -> bool fails { std.NotFound } {
+    for span in spans {
+        let at=leaf.state.entries.len()
+        leaf.state.entries.push(span.clone())
+        if !free_cell(mut leaf.page,mut leaf.state,at)? {return false}
+    }
+    while !spans.is_empty() {let _=spans.pop()?}
+    true
+}
+
+fn releaseWindowCells(mut leaf:SchemaLeaf,low:i64,high:i64) -> bool fails { std.NotFound } {
+    let kept:Vec<PageCell> = []
+    let departing:Vec<PageCell> = []
+    for c in leaf.state.entries {
+        if c.key<low || c.key>high {departing.push(c.clone())}
+        else {kept.push(c.clone())}
+    }
+    leaf.state.entries=kept
+    let spans:Vec<PageCell> = []
+    for c in departing {
+        let merged=false
+        for i in 0..spans.len() {
+            if spans[i].pos+spans[i].size==c.pos {
+                spans[i].size+=c.size
+                merged=true
+                break
+            }
+            if c.pos+c.size==spans[i].pos {
+                spans[i].pos=c.pos
+                spans[i].size+=c.size
+                merged=true
+                break
+            }
+        }
+        if !merged {
+            if spans.len()==10 && !flushDepartures(mut leaf,mut spans)? {return false}
+            spans.push(c.clone())
+        }
+    }
+    leaf.state.rebalancing=true
+    flushDepartures(mut leaf,mut spans)?
+}
+
+fn fillSchemaLeaf(mut leaf:SchemaLeaf, raw:[u8], slots:Vec<PageCell>, start:u64, end:u64) -> bool fails { std.NotFound } {
+    for k in start..end {
+        let c=slots[k]
+        if locate_cell(leaf.state.entries,c.key)<leaf.state.entries.len() { continue }
+        if !trySchemaInsert(mut leaf,raw,c)? { return false }
+    }
+    true
+}
+
+fn balanceCatalog(pageSize:u64, mut dst:std.bytes.Bytes, roots:[u8], mut leaves:Vec<SchemaLeaf>, target:u64, key:i64, cell:[u8]) -> str fails { std.NotFound } {
+    balancePageWindow(pageSize,mut dst,roots,mut leaves,target,key,cell,false)?
+}
+
+// During UPDATE, count both pointer bytes for an existing boundary.
+// A newly allocated sibling has no prior divider slot.
+fn balancePageWindow(pageSize:u64, mut dst:std.bytes.Bytes, roots:[u8], mut leaves:Vec<SchemaLeaf>, target:u64, key:i64, cell:[u8],replacing:bool) -> str fails { std.NotFound } {
+    balanceStagedWindow(pageSize,mut dst,roots,mut leaves,target,key,cell,replacing,false)?
+}
+
+// During a VALUES list, a nearly empty last leaf can become unnecessary.
+// The staged image owns all pages. A retired leaf becomes a one-page
+// freelist and can be consumed again by a later split in the same list.
+fn balanceStagedWindow(pageSize:u64, mut dst:std.bytes.Bytes, roots:[u8], mut leaves:Vec<SchemaLeaf>, target:u64, key:i64, cell:[u8],replacing:bool,staged:bool) -> str fails { std.NotFound } {
+    balanceWindowCore(pageSize,mut dst,roots,mut leaves,target,key,cell,replacing,staged,staged,false)?
+}
+
+// Both the regular sibling balancer and the right-edge append can
+// consume the single trunk owned by a private staged statement.
+fn claimLeafFrame(width:u64,mut dst:std.bytes.Bytes,roots:[u8],staged:bool) -> Option<SchemaLeaf> {
+    if staged && be(dst,36,4)==1 {
+        let page=be(dst,32,4)
+        if page<2 || page!=dst.len()/width {return .None}
+        let base=(page-1)*width
+        let reused=blankSchemaLeaf(width,base,0)
+        reused.page.copy_from_slice(8,dst,base+8,width-8)
+        dst.put_u32_be(32,0)
+        dst.put_u32_be(36,0)
+        return .Some(reused)
+    }
+    .Some(blankSchemaLeaf(width,newPage(width,mut dst,roots),0))
+}
+
+// Physical inserts release cells in directory order, even while packing
+// a new image. Only the staged writer may borrow its private freelist.
+fn balanceWindowCore(pageSize:u64, mut dst:std.bytes.Bytes, roots:[u8], mut leaves:Vec<SchemaLeaf>, target:u64, key:i64,
+                     cell:[u8],replacing:bool,staged:bool,physical:bool,preserveRetired:bool) -> str fails { std.NotFound } {
+    let first=if target>0 { target-1 } else { 0u64 }
+    if first+3>leaves.len() {first=if leaves.len()>3 {leaves.len()-3} else {0u64}}
+    let limit=std.num.min(first+3,leaves.len())
+    let raw=std.bytes.Bytes.new()
+    let slots:Vec<PageCell> = []
+    let ordered=true
+    for i in first..limit {
+        let leaf=leaves[i]
+        for c in leaf.state.entries {
+            if !slots.is_empty() && c.key<=slots[slots.len()-1].key {ordered=false}
+            slots.push(PageCell {key:c.key,pos:raw.len(),size:c.size,spilled:false})
+            raw.push_bytes(leaf.page.view_range(c.pos,c.pos+c.size))
+        }
+    }
+    if cell.len()!=0 {
+        let added=PageCell {key,pos:raw.len(),size:cell.len(),spilled:false}
+        if ordered {let _=insertOrderedCell(mut slots,added)}
+        else {slots.push(added)}
+        raw.push_bytes(cell)
+    }
+    if slots.is_empty() {return "empty catalog sibling window"}
+    if !ordered {slots.sort_by { a,b => a.key.cmp(b.key) }}
+    let cuts:Vec<u64> = [0]
+    let sizes:Vec<u64> = []
+    let used:u64=0
+    for i in 0..slots.len() {
+        let n=slots[i].size+2
+        if n>pageSize-8 { return "schema cell too large" }
+        if used+n>pageSize-8 { cuts.push(i);sizes.push(used);used=0 }
+        used+=n
+    }
+    cuts.push(slots.len())
+    sizes.push(used)
+    for k in 1..sizes.len() {
+        let j=sizes.len()-k
+        while cuts[j]>cuts[j-1]+1 {
+            let last=slots[cuts[j]-1].size+2
+            // A new divider consumes no pointer slot on the destination
+            // page. Replacing an existing divider keeps its two-byte slot.
+            let keep=j<limit-first && !leaves[first+j-1].state.entries.is_empty() &&
+                leaves[first+j-1].state.entries[leaves[first+j-1].state.entries.len()-1].key==slots[cuts[j]-1].key
+            // On a physical delete to the left of the divider the right
+            // page already holds the moved cell's two-byte pointer slot.
+            let remove=cell.len()==0 && (!physical || j<=target)
+            let cost=if (!replacing && keep) || remove || (replacing && j+1<sizes.len()) {last} else {last-2}
+            if sizes[j]+cost>sizes[j-1]-last { break }
+            sizes[j]+=last
+            sizes[j-1]-=last
+            cuts[j]-=1
+        }
+    }
+    if staged && sizes.len()+1==leaves.len() && sizes.len()==2 && be(dst,36,4)==0 {
+        let retired=leaves.pop()?
+        if retired.base+pageSize!=dst.len() {return "unsupported reuse order"}
+        // OFF and FAST preserve the physical contents of a freed page.
+        // For a private bulk build, the leaf may be newer than its image.
+        if preserveRetired {dst.copy_from_slice(retired.base,retired.page,0,pageSize)}
+        else if retired.state.wipe {dst.copy_from_slice(retired.base,std.bytes.Bytes.zeroed(pageSize),0,pageSize)}
+        dst.put_u32_be(retired.base,0)
+        dst.put_u32_be(retired.base+4,0)
+        dst.put_u32_be(32,(retired.base/pageSize+1).to_u32())
+        dst.put_u32_be(36,1)
+    } else if (sizes.len()<limit-first && cell.len()!=0) || (sizes.len()>limit-first && limit!=leaves.len()) {
+        return "unsupported schema sibling relocation"
+    }
+    if cell.len()==0 {
+        while leaves.len()>sizes.len() {let _=leaves.pop()?}
+    }
+    for i in 0..sizes.len() {
+        let at=first+i
+        if at==leaves.len() {
+            let fresh=claimLeafFrame(pageSize,mut dst,roots,staged) ?? {return "unsupported trunk"}
+            leaves.push(fresh)
+        }
+        let start=cuts[i]
+        let end=cuts[i+1]
+        // Shift past the old prefix before trimming the suffix. Bytes
+        // past the final pointer count are part of the stored image.
+        if replacing || (!cell.is_empty() && key<slots[slots.len()-1].key) {
+            let from:u64=0
+            let length=leaves[at].state.entries.len()
+            while from<length && leaves[at].state.entries[from].key<slots[start].key {from+=1}
+            if from>0 && from<length {
+                leaves[at].page.copy_within(8,8+2*from,2*(length-from))
+            }
+        }
+        if cell.len()==0 || (!physical && replacing && leaves[at].state.wipe) {
+            if !releaseSchemaCells(mut leaves[at],slots[start].key,slots[end-1].key)? {
+                return "invalid schema free block"
+            }
+        } else if physical {
+            if !releaseWindowCells(mut leaves[at],slots[start].key,slots[end-1].key)? {
+                return "invalid sibling free block"
+            }
+        } else {
+            trimSibling(mut leaves[at],slots[start].key,slots[end-1].key,replacing,false)
+            leaves[at].state.rebalancing=true
+        }
+        if !fillSchemaLeaf(mut leaves[at],raw,slots,start,end)? {
+            let original=leaves[at].base
+            let fresh=blankSchemaLeaf(pageSize,original,0)
+            if !leaves[at].state.wipe {
+                // A repack overwrites the pointer array and payload area
+                // only. Preserve the bytes between those two regions.
+                let floor=8+2*(end-start)
+                let gap=pageSize-sizes[i]-8
+                fresh.page.copy_from_slice(floor,leaves[at].page,floor,gap)
+            }
+            leaves[at]=fresh
+            if !fillSchemaLeaf(mut leaves[at],raw,slots,start,end)? { return "schema page overflow" }
+        }
+        leaves[at].state.rebalancing=false
+    }
+    ""
+}
+
+fn addSchemaRecord(encoding:u64, pageSize:u64, mut dst:std.bytes.Bytes, roots:[u8], mut leaves:Vec<SchemaLeaf>, row:Row,deep:bool) -> str fails { std.NotFound } {
+    let cell=std.bytes.Bytes.new()
+    let err=pack_record(encoding,pageSize,row,[],mut cell,mut dst,roots)
+    if err!="" { return err }
+    let slot=PageCell {key:row.id,pos:0,size:cell.len(),spilled:false}
+    let at=leaves.len()-1
+    for j in 0..leaves.len() {
+        let count=leaves[j].state.entries.len()
+        if count>0 && leaves[j].state.entries[count-1].key>=row.id { at=j; break }
+    }
+    let old=locate_cell(leaves[at].state.entries,row.id)
+    if old<leaves[at].state.entries.len() {
+        if !free_cell(mut leaves[at].page,mut leaves[at].state,old)? { return "invalid schema reservation" }
+    }
+    if trySchemaInsert(mut leaves[at],cell,slot)? { return "" }
+    // Once the immediate parent is an ordinary branch, a strictly
+    // increasing rowid can use a fresh right sibling without moving
+    // any older records. The next separator is the old maximum key.
+    if deep && row.cells[0].kind!=0 && at+1==leaves.len() && !leaves[at].state.entries.is_empty() {
+        let last=leaves[at].state.entries.len()-1
+        if leaves[at].state.entries[last].key<row.id {
+            let child=blankSchemaLeaf(pageSize,newPage(pageSize,mut dst,roots),0)
+            if !trySchemaInsert(mut child,cell,slot)? {return "schema cell too large"}
+            leaves.push(child)
+            return ""
+        }
+    }
+    if leaves[at].base==0 {
+        // Secure deletion clears the old root when its records move to
+        // a child. The empty branch frame is already zero-initialized.
+        if !leaves[at].state.wipe {dst.copy_from_slice(100,leaves[at].page,100,pageSize-100)}
+        leaves[at].base=newPage(pageSize,mut dst,roots)
+        leaves[at].state.h=0
+        let top=leaves[at].state.top
+        let copied=std.num.min(top,108+2*leaves[at].state.entries.len())
+        leaves[at].page.copy_within(0,100,copied)
+        for i in copied..top { leaves[at].page.set(i,0) }
+        // The promoted page participates in a balance operation. It
+        // may accept the pending cell directly, but if contiguous space
+        // is short the sibling pass rebuilds the page in key order.
+        leaves[at].state.rebalancing=true
+        let fit=trySchemaInsert(mut leaves[at],cell,slot)?
+        leaves[at].state.rebalancing=false
+        if fit {return ""}
+    }
+    balanceCatalog(pageSize,mut dst,roots,mut leaves,at,row.id,cell)?
+}
+
+fn emitWideCatalog(encoding:u64, pageSize:u64, wipe:bool, mut dst:std.bytes.Bytes, rows:Vec<Row>, roots:[u8]) -> str fails { std.NotFound } {
+    let leaves:Vec<SchemaLeaf> = [blankSchemaLeaf(pageSize,0,100)]
+    leaves[0].state.wipe=wipe
+    let branch=GrowthTree {width:pageSize}
+    for row in rows {
+        if row.cells[4].kind==0 { continue }
+        if row.cells[0].text=="table" || row.cells[0].text=="view" {
+            let temp=Row {id:row.id,cells:[Value {},Value {},Value {},Value {},Value {}]}
+            let msg=addSchemaRecord(encoding,pageSize,mut dst,roots,mut leaves,temp,branch.levels.len()>1)?
+            if msg!="" { return msg }
+            for other in rows {
+                if other.cells[4].kind!=0 || other.cells[2].text!=row.cells[1].text { continue }
+                let err=addSchemaRecord(encoding,pageSize,mut dst,roots,mut leaves,other,false)?
+                if err!="" { return err }
+            }
+        }
+        let msg=addSchemaRecord(encoding,pageSize,mut dst,roots,mut leaves,row,branch.levels.len()>1)?
+        if msg!="" { return msg }
+        if !advanceSchemaBranch(mut branch,mut dst,roots,leaves)? {return "unable to grow schema branch"}
+    }
+    if !branch.levels.is_empty() {
+        for leaf in leaves {dst.copy_from_slice(leaf.base,leaf.page,0,pageSize)}
+        flushGrowth(branch,mut dst)
+        return ""
+    }
+    flushSchemaLeaves(pageSize,mut dst,leaves)
+}
+
+fn flushSchemaLeaves(pageSize:u64,mut dst:std.bytes.Bytes,leaves:Vec<SchemaLeaf>) -> str {
+    if leaves[0].base==0 {
+        dst.copy_from_slice(100,leaves[0].page,100,pageSize-100)
+        return ""
+    }
+    page_start(pageSize,mut dst,100,5)
+    let top=pageSize
+    let sep=std.bytes.Bytes.new()
+    for i in 0..leaves.len() {
+        let leaf=leaves[i]
+        dst.copy_from_slice(leaf.base,leaf.page,0,pageSize)
+        let no=leaf.base/pageSize+1
+        if i+1==leaves.len() {
+            dst.put_u32_be(108,no.to_u32())
+            break
+        }
+        if leaf.state.entries.is_empty() { return "empty catalog child" }
+        let maxKey=leaf.state.entries[leaf.state.entries.len()-1].key
+        sep.clear()
+        sep.push_u32_be(no.to_u32())
+        put_var(mut sep,maxKey.to_u64())
+        if top<112+2*(leaves.len()-1)+sep.len() { return "catalog requires a deeper tree" }
+        top-=sep.len()
+        dst.copy_from_slice(top,sep,0,sep.len())
+        dst.put_u16_be(112+2*i,top.to_u16())
+    }
+    dst.put_u16_be(103,(leaves.len()-1).to_u16())
+    dst.put_u16_be(105,top.to_u16())
+    ""
+}

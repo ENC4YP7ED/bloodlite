@@ -1,0 +1,318 @@
+namespace bloodlite
+
+// Cursor slices retain token offsets in the original statement for diagnostics.
+fn qSlice(c:Cursor,start:u64,stop:u64) -> Cursor {
+    let q=Cursor {sql:c.sql.clone(),ts:[],line:c.line}
+    for i in start..stop { q.ts.push(c.ts[i].clone()) }
+    let pos=c.ts[stop].start
+    q.ts.push(Token {start:pos,end:pos})
+    q
+}
+fn qClose(c:Cursor,open:u64) -> u64 fails { Problem } {
+    let depth:u64=0
+    for i in open..c.ts.len() {
+        let k=c.ts[i].key
+        if k=="(" { depth=depth+1 }
+        else if k==")" {
+            if depth==0 { fail Problem {message:"unmatched parenthesis"} }
+            depth=depth-1
+            if depth==0 { return i }
+        }
+    }
+    fail Problem {message:"incomplete input"}
+}
+fn qReserved(k:str) -> bool {
+    k=="FROM" || k=="WHERE" || k=="GROUP" || k=="HAVING" || k=="ORDER" ||
+    k=="LIMIT" || k=="OFFSET" || k=="UNION" || k=="EXCEPT" || k=="INTERSECT" ||
+    k=="JOIN" || k=="NATURAL" || k=="LEFT" || k=="RIGHT" || k=="FULL" || k=="INNER" ||
+    k=="OUTER" || k=="CROSS" || k=="USING" || k=="ON" || k=="INDEXED" || k=="NOT" ||
+    k=="WINDOW" || k=="RETURNING" || k=="COLLATE"
+}
+fn qAlias(mut c:Cursor) -> str fails {Problem} {
+    if eat(mut c,"AS") { return ident(mut c)? }
+    if !qReserved(peek(c)) && c.ts[c.at].tag>=1 && c.ts[c.at].tag<=3 { return ident(mut c)? }
+    ""
+}
+fn qSource(mut c:Cursor,db:Database,s:Session,depth:u64) -> Table fails {Problem} {
+    let tab=Table {name:"",sql:"",cols:[],rows:[]}
+    if eat(mut c,"(") {
+        let end=qClose(c,c.at-1)?
+        let q=qSlice(c,c.at,end)
+        c.at=end+1
+        if peek(q)!="SELECT" && peek(q)!="VALUES" && peek(q)!="WITH" {
+            if depth>40 {fail Problem {message:"parser stack overflow"}}
+            let nested=qFrom(mut q,db,s,depth+1)?
+            finish(q)?
+            let alias=qAlias(mut c)?
+            if alias!="" {nested.name=alias; for col in mut nested.cols {col.qualifier=nested.name.clone()}}
+            return nested
+        }
+        let rs=qCompound(mut q,db,s,depth+1)?
+        tab.without=true
+        for j in 0..rs.names.len() {
+            let n=rs.names[j]
+            let name=n.clone()
+            loop (k:u64=1) {
+                if colIndex(tab,name)>=tab.cols.len() { break }
+                name="$n:$k"
+                continue(k+1)
+            }
+            let decl=if j<rs.declarations.len() {rs.declarations[j].clone()} else {""}
+            let collate=if j<rs.collations.len() {rs.collations[j].clone()} else {""}
+            tab.cols.push(Column {name,decl,collate,pk:false,required:false})
+        }
+        tab.rows=rs.rows
+        for i in 0..tab.rows.len() {
+            tab.rows[i].id=i.to_i64()+1
+            for v in mut tab.rows[i].cells {if v.kind==3 {v.num=0}}
+        }
+    } else {
+        let n=ident(mut c)?
+        if same(n,"main") && eat(mut c,".") { n=ident(mut c)? }
+        if qFunctionName(n) && (peek(c)=="(" || tableIndex(db,n)>=db.tables.len()) {
+            let spec=qReadFunction(mut c,n,tab)?
+            tab=qFunctionTable(spec,Row {id:0,cells:[]},db,s,"")?
+        } else if same(n,"sqlite_master") || same(n,"sqlite_schema") { tab=catalog(db); tab.name=n.clone() }
+        else {
+            let i=findTable(db,n)?
+            tab=db.tables[i].clone()
+        }
+        if tab.without { let primary=tab.primary.clone(); qIndexScan(mut tab,primary,false) }
+        else if !same(n,"generate_series") && !upper(n).starts_with("PRAGMA_") {
+            for j in 1..tab.rows.len() {
+                if tab.rows[j-1].id>tab.rows[j].id {
+                    tab.rows.sort_by {a,b=>a.id.cmp(b.id)}
+                    break
+                }
+            }
+        }
+    }
+    let source=tab.name.clone()
+    let alias=qAlias(mut c)?
+    qIndexHint(mut c,mut tab,db,source)?
+    if alias!="" { tab.name=alias }
+    for col in mut tab.cols { col.qualifier=tab.name.clone() }
+    tab
+}
+fn qExposeRowid(mut t:Table) {
+    if t.without || t.name=="" || colIndex(t,"rowid")<t.cols.len() { return }
+    t.cols.push(Column {name:"rowid",qualifier:t.name.clone(),decl:"INTEGER",required:false,pk:false,hidden:true,policy:"#rowid"})
+    for r in mut t.rows { r.cells.push(intv(r.id)) }
+}
+fn qVisible(t:Table,name:str)->u64 {
+    for k in 0..t.cols.len() { if !t.cols[k].hidden && same(t.cols[k].name,name) { return k } }
+    t.cols.len()
+}
+fn qNullRow(t:Table) -> Row {
+    let r=Row {id:0,cells:[]}
+    for i in 0..t.cols.len() { r.cells.push(Value {}) }
+    r
+}
+fn qPair(left:Row,right:Row) -> Row {
+    let cells=left.cells.clone()
+    for v in right.cells { cells.push(v.clone()) }
+    Row {id:0,cells}
+}
+fn qAddPair(mut t:Table,move row:Row,mut size:u64) fails {Problem} {
+    size=size+32
+    for cell in row.cells { size=size+cell.text.len()+48 }
+    if size>67108864 { fail Problem {message:"join result exceeds limit",runtime:true} }
+    let r=row
+    r.id=t.rows.len().to_i64()+1
+    t.rows.push(r)
+}
+struct QJoin {
+    keepLeft:bool=false, keepRight:bool=false, natural:bool=false,cross:bool=false
+    constantFirst:bool=false
+}
+fn qJoin(mut c:Cursor,move left:Table,move right:Table,kind:QJoin,db:Database,s:Session) -> Table fails {Problem} {
+    let a=left
+    let b=right
+    qExposeRowid(mut a)
+    qExposeRowid(mut b)
+    let usingCols:Vec<str> = []
+    if kind.natural {
+        if peek(c)=="ON" || peek(c)=="USING" { fail Problem {message:"a NATURAL join may not have an ON or USING clause"} }
+        for col in b.cols {
+            if !col.hidden && col.policy!="#argument" && qVisible(a,col.name)<a.cols.len() { usingCols.push(col.name.clone()) }
+        }
+    } else if eat(mut c,"USING") {
+        need(mut c,"(")?
+        loop (i:u64=0) {
+            usingCols.push(ident(mut c)?)
+            if !eat(mut c,",") { break }; continue(i+1)
+        }
+        need(mut c,")")?
+    }
+    let keys:Vec<(u64,u64)> = []
+    for n in usingCols {
+        let ai=qVisible(a,n)
+        let bi=qVisible(b,n)
+        if ai==a.cols.len() || bi==b.cols.len() {
+            fail Problem {message:"cannot join using column $n - column not present in both tables"}
+        }
+        keys.push((ai,bi))
+        b.cols[bi].hidden=true
+    }
+    let t=Table {name:"",sql:"",cols:a.cols.clone(),rows:[]}
+    for q in b.cols { t.cols.push(q.clone()) }
+    // A literal UNION ALL derived source is a small co-routine.
+    // Preserve the projection's left-to-right column layout when its
+    // rows drive the outer loop. qFrom excludes every join predicate.
+    if kind.constantFirst {
+        let size:u64=0
+        for r in b.rows {
+            for l in a.rows {qAddPair(mut t,qPair(l,r),mut size)?}
+        }
+        return t
+    }
+    let on=if usingCols.is_empty() && eat(mut c,"ON") { parseExpr(mut c,t,1,0)? } else { Expr {val:intv(1)} }
+    let probes:Vec<QProbe> = []
+    for key in keys {
+        probes.push(QProbe {a:colExpr(a,key.0),b:colExpr(b,key.1),seq:a.cols[key.0].collate.clone()})
+    }
+    qProbeCondition(on,a.cols.len(),mut probes)
+    let flip=false
+    if peek(c)=="WHERE" && !kind.keepRight {
+        let tail=qSlice(c,c.at+1,c.ts.len()-1)
+        let whereExpr=try {parseExpr(mut tail,t,1,0)?} catch {_=>Expr {}}
+        if !kind.keepLeft {qProbeCondition(whereExpr,a.cols.len(),mut probes)}
+        if !kind.cross {
+            flip=qSelectivity(whereExpr,probes,a.cols.len(),true)>qSelectivity(whereExpr,probes,a.cols.len(),false)
+        }
+    }
+    if !probes.is_empty() {
+        let ai=probes[0].a.index
+        let bi=probes[0].b.index
+        let ax=qProbeIndex(a,db,ai)
+        let bx=qProbeIndex(b,db,bi)
+        let keyedA=ax<db.objects.len() || a.cols[ai].pk
+        let keyedB=bx<db.objects.len() || b.cols[bi].pk
+        if !kind.keepLeft && !kind.keepRight && !kind.cross && keyedA!=keyedB {flip=keyedA}
+        if flip && ax<db.objects.len() {qIndexScan(mut a,db.objects[ax],false)}
+        if !flip && bx<db.objects.len() {qIndexScan(mut b,db.objects[bx],false)}
+        let indexed=if flip {keyedA} else {keyedB}
+        for probe in mut probes {
+            probe.aType=affinityKind(probe.a.decl)
+            probe.bType=affinityKind(probe.b.decl)
+        }
+        qProbeRows(mut t,a,b,on,probes,kind,flip,indexed,s)?
+    } else {
+        let missingLeft=qNullRow(a)
+        let missingRight=qNullRow(b)
+        let size:u64=0
+        let matched=Set.new<u64>()
+        for l in a.rows {
+            let any=false
+            for ri in 0..b.rows.len() {
+                let pair=qPair(l,b.rows[ri])
+                if !truth(evalExpr(on,pair,s)?) {continue}
+                qAddPair(mut t,pair,mut size)?
+                any=true
+                if kind.keepRight {let _=matched.insert(ri)}
+            }
+            if !any && kind.keepLeft {qAddPair(mut t,qPair(l,missingRight),mut size)?}
+        }
+        if kind.keepRight {
+            for ri in 0..b.rows.len() {
+                if !matched.contains(ri) {qAddPair(mut t,qPair(missingLeft,b.rows[ri]),mut size)?}
+            }
+        }
+    }
+    if kind.keepRight {
+        // Keep the original left and right columns for qualified references.
+        // An unqualified USING key on an outer join is their coalesced value.
+        if !keys.is_empty() {
+            let cols:Vec<Column> = []
+            let mapping:Vec<(u64,u64)> = []
+            for j in 0..t.cols.len() {
+                let col=t.cols[j].clone()
+                for key in keys {
+                    if j!=key.0 { continue }
+                    let merged=col.clone()
+                    merged.qualifier=""
+                    col.hidden=true
+                    cols.push(merged)
+                    mapping.push((j,a.cols.len()+key.1))
+                }
+                cols.push(col)
+                mapping.push((j,j))
+            }
+            t.cols=cols
+            for row in mut t.rows {
+                let cells:Vec<Value> = []
+                for key in mapping {
+                    let k=if row.cells[key.0].kind==0 {key.1} else {key.0}
+                    cells.push(row.cells[k].clone())
+                }
+                row.cells=cells
+            }
+        }
+    }
+    t
+}
+// Recognize only literal UNION ALL arms, never a table-dependent read,
+// aggregate, sort, filter or function. qSource has already bound the SQL.
+fn qLiteralUnion(c:Cursor,opening:u64) -> bool {
+    if opening+1>=c.at || c.ts[opening].key!="(" {return false}
+    let i=opening+1
+    let arms:u64=0
+    while i<c.at {
+        if c.ts[i].key!="SELECT" {return false}
+        arms+=1
+        i+=1
+        loop {
+            if i>=c.at {return false}
+            if c.ts[i].key=="-" || c.ts[i].key=="+" {i+=1}
+            if i>=c.at {return false}
+            let token=c.ts[i]
+            if token.tag!=2 && token.tag!=4 && token.key!="NULL" {return false}
+            i+=1
+            if i<c.at && c.ts[i].key=="AS" {i+=2}
+            if i>=c.at {return false}
+            if c.ts[i].key!="," {break}
+            i+=1
+        }
+        if c.ts[i].key==")" {return arms>=2}
+        if i+1>=c.at || c.ts[i].key!="UNION" || c.ts[i+1].key!="ALL" {return false}
+        i+=2
+    }
+    false
+}
+// Bind the FROM clause before the projection, including the ON predicates of each join.
+fn qFrom(mut c:Cursor,db:Database,s:Session,depth:u64) -> Table fails {Problem} {
+    if qWideShape(c) {
+        let start=c.at
+        let wide=qWide(mut c,db,s,depth)?
+        if !wide.cols.is_empty() {return wide}
+        c.at=start
+    }
+    let t=qSource(mut c,db,s,depth)?
+    loop (i:u64=1) {
+        let j=QJoin {}
+        if !eat(mut c,",") {
+            if peek(c)!="JOIN" && peek(c)!="LEFT" && peek(c)!="RIGHT" && peek(c)!="NATURAL" &&
+                peek(c)!="INNER" && peek(c)!="CROSS" && peek(c)!="FULL" { break }
+            j.natural=eat(mut c,"NATURAL")
+            j.keepLeft=eat(mut c,"LEFT")
+            j.keepRight=eat(mut c,"RIGHT")
+            if eat(mut c,"FULL") { j.keepLeft=true; j.keepRight=true }
+            if j.keepLeft || j.keepRight { let _=eat(mut c,"OUTER") }
+            else { j.cross=eat(mut c,"CROSS"); if !j.cross {let _=eat(mut c,"INNER")} }
+            need(mut c,"JOIN")?
+        }
+        if i>=64 { fail Problem {message:"at most 64 tables in a join"} }
+        if c.at+1<c.ts.len() && qFunctionName(c.ts[c.at].value) && c.ts[c.at+1].key=="(" {
+            t=qLateral(mut c,t,db,j,s)?
+            continue(i+1)
+        }
+        let opening=c.at
+        let next=qSource(mut c,db,s,depth)?
+        if i==1 && done(c) && t.root>=2 && !t.without && !j.keepLeft && !j.keepRight && !j.natural && !j.cross {
+            j.constantFirst=qLiteralUnion(c,opening)
+        }
+        t=qJoin(mut c,t,next,j,db,s)?
+        continue(i+1)
+    }
+    t
+}

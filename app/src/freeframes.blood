@@ -1,0 +1,63 @@
+namespace bloodlite
+
+// Reusing a trunk as a schema root initializes its header, keeping bytes
+// outside the cell region unless secure deletion is enabled. Rewriting an
+// existing freelist can leave an unused entry after the last live pointer.
+fn preserveFreeFrames(db:Database,old:Database,prior:[u8],mut dst:std.bytes.Bytes,cleared:bool) {
+    let width=db.pageSize
+    if db.clearMode==0 && db.freepages.len()<old.freepages.len() {
+        for j in 0..old.trunkOffsets.len()+1 {
+            let at=if j==0 {0u64} else {old.trunkOffsets[j-1]}
+            if at<db.freepages.len() {continue}
+            let start=width*(old.freepages[at]-1)
+            if start+width<=dst.len() && (dst.byte(start)==13 || dst.byte(start)==10) {
+                let from=start+8+2*be(dst,start+3,2)
+                let top=start+contentTop(dst,start)
+                if top>from {dst.copy_from_slice(from,prior,from,top-from)}
+            }
+        }
+    }
+    let group:u64=0
+    for i in 0..db.freepages.len() {
+        let trunk=i==0 || (group<db.trunkOffsets.len() && db.trunkOffsets[group]==i)
+        if trunk && i>0 {group+=1}
+        let n=db.freepages[i]
+        let wasFree=i<old.freepages.len()
+        let base=width*(n-1)
+        // In FAST mode a dropped schema root is cleared when it
+        // becomes a trunk. Child pages transferred to the freelist keep
+        // unused bytes, even if a new trunk starts in that child.
+        let wipeRoot=false
+        if db.clearMode==2 && trunk && !cleared && !wasFree {
+            for table in old.tables {if table.root==n {wipeRoot=true;break}}
+            for obj in old.objects {if obj.root==n {wipeRoot=true;break}}
+        }
+        if (wasFree || db.clearMode==0 || (db.clearMode==2 && !wipeRoot)) && base+width<=prior.len() {
+            dst.copy_from_slice(base,prior,base,width)
+        }
+    }
+}
+
+// In a memory pager the released frame is still resident. DROP first
+// empties the named root, then frees it. A freelist leaf keeps this empty
+// header. emitFree replaces the header if the root becomes a trunk.
+// Secure deletion ON wipes the entire frame, FAST clears the root body.
+fn clearReleasedMemoryRoots(db:Database,old:Database,mut image:std.bytes.Bytes) {
+    if !db.memoryJournal || db.autoVac!=0 || db.clearMode==1 || db.cookie==old.cookie ||
+       db.freepages.len()<=old.freepages.len() {return}
+    let width=db.pageSize
+    for i in old.freepages.len()..db.freepages.len() {
+        let n=db.freepages[i]
+        let tag:u8=0
+        for t in old.tables {
+            if t.root==n {tag=if t.without {10u8} else {13u8};break}
+        }
+        if tag==0 {
+            for o in old.objects {if o.root==n && o.kind=="index" {tag=10;break}}
+        }
+        if tag==0 || n<2 || n>image.len()/width {continue}
+        let at=(n-1)*width
+        if db.clearMode!=0 {image.copy_from_slice(at,std.bytes.Bytes.zeroed(width),0,width)}
+        page_start(width,mut image,at,tag)
+    }
+}

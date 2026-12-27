@@ -1,0 +1,736 @@
+namespace bloodlite
+fn constraint(kind:str,t:Table,j:u64) -> Problem {
+    Problem {runtime:true,message:"$kind constraint failed: ${t.name}.${t.cols[j].name}"}
+}
+fn emptyTable() -> Table { Table {name:"",sql:"",cols:[],rows:[]} }
+fn emptyRow() -> Row { Row {id:0,cells:[]} }
+fn sqlDefault(col:Column,state:Session) -> Value fails { Problem } {
+    if col.dflt.is_empty() { return Value {} }
+    let c=cursorOf(col.dflt)
+    if c.ts.len()==2 && c.ts[0].tag==1 && peek(c)!="NULL" && peek(c)!="TRUE" && peek(c)!="FALSE" {
+        if peek(c)=="CURRENT_DATE" || peek(c)=="CURRENT_TIME" || peek(c)=="CURRENT_TIMESTAMP" {
+            return dateCall(peek(c).to_owned(),[],state.nowMs)
+        }
+        return txt(c.ts[0].value)
+    }
+    rejectStoredReads(c,0,c.ts.len())?
+    if !state.settings.trusted {checkSafeEval(c,0,c.ts.len())?}
+    let ex=parseExpr(mut c,emptyTable(),1,0)?
+    finish(c)?
+    evalExpr(ex,emptyRow(),state)?
+}
+fn validateRow(t:Table,mut row:Row,mut high:i64,automatic:bool,policy:str,s:Session) -> bool fails { Problem } {
+    let auto=automatic
+    let pk=t.cols.len()
+    for j in 0..t.cols.len() {
+        let q=t.cols[j]
+        let converted=if t.strict && same(q.decl,"ANY") { row.cells[j].clone() } else { affinity(row.cells[j],q.decl) }
+        row.cells[j]=converted
+        if row.cells[j].kind==3 && !rawText(row.cells[j]) {row.cells[j].num=0}
+        if !q.generated.is_empty() {continue}
+        let pol=if policy=="" {q.policy.clone()} else {policy.clone()}
+        if q.pk {
+            pk=j
+            if row.cells[j].kind==1 { row.id=row.cells[j].num; auto=false }
+            else if row.cells[j].kind==0 { auto=true }
+            else { fail Problem {message:"datatype mismatch",runtime:true} }
+        } else if q.required && row.cells[j].kind==0 {
+            if pol=="IGNORE" { return false }
+            if pol=="REPLACE" && !q.dflt.is_empty() { row.cells[j]=affinity(sqlDefault(q,s)?,q.decl) }
+            if row.cells[j].kind==0 {
+                let p=constraint("NOT NULL",t,j)
+                p.keep=pol=="FAIL"
+                p.rollback=pol=="ROLLBACK"
+                fail p
+            }
+        }
+        if t.strict && row.cells[j].kind!=0 {
+            let code=row.cells[j].kind
+            let ty=upper(q.decl)
+            let storage=["NULL","INT","REAL","TEXT","BLOB"]
+            if ty!="ANY" && ty!=storage[code.to_u64()] && !(ty=="INTEGER" && code==1) {
+                fail Problem {runtime:true,message:"cannot store ${storage[code.to_u64()]} value in $ty column ${t.name}.${q.name}"}
+            }
+        }
+    }
+    if auto {
+        if high==std.i64.MAX { fail Problem {message:"database or disk is full",runtime:true} }
+        row.id=high+1
+    }
+    if pk<t.cols.len() { row.cells[pk]=intv(row.id) }
+    if row.id>high { high=row.id }
+    computeRow(t,mut row,s)?
+    for j in 0..t.cols.len() {
+        if t.cols[j].required && !t.cols[j].generated.is_empty() && row.cells[j].kind==0 {
+            if policy=="IGNORE" {return false}
+            fail constraint("NOT NULL",t,j)
+        }
+    }
+    if s.settings.ignoreChecks {return true}
+    for rule in t.checks {
+        let c=cursorOf(rule.sql)
+        rejectStoredReads(c,0,c.ts.len())?
+        if !s.settings.trusted {checkSafeEval(c,0,c.ts.len())?}
+        let ex=parseExpr(mut c,t,1,0)?
+        finish(c)?
+        let v=evalExpr(ex,row,s)?
+        if v.kind!=0 && !truth(v) {
+            if policy=="IGNORE" { return false }
+            fail Problem {message:"CHECK constraint failed: ${rule.name}",runtime:true,keep:policy=="FAIL",rollback:policy=="ROLLBACK"}
+        }
+    }
+    true
+}
+fn highRow(t:Table) -> i64 {
+    let high:i64=0
+    for i in 0..t.rows.len() { if i==0 || t.rows[i].id>high { high=t.rows[i].id } }
+    high
+}
+fn readSequence(db:Database,n:str) -> i64 {
+    let i=tableIndex(db,"sqlite_sequence")
+    if i<db.tables.len() {
+        for r in db.tables[i].rows {
+            if r.cells.len()==2 && same(r.cells[0].text,n) {return r.cells[1].num}
+        }
+    }
+    0
+}
+fn setSequence(mut db:Database,name:str,high:i64) fails { Problem } {
+    let i=findTable(db,"sqlite_sequence")?
+    if db.tables[i].cols.len()!=2 { fail Problem {message:"malformed sqlite_sequence"} }
+    for j in 0..db.tables[i].rows.len() {
+        if same(db.tables[i].rows[j].cells[0].text,name) {
+            db.tables[i].rows[j].cells[1]=intv(high)
+            return
+        }
+    }
+    let id=highRow(db.tables[i])+1
+    db.tables[i].rows.push(Row {id,cells:[txt(name),intv(high)]})
+}
+fn predicate(mut c:Cursor,t:Table) -> Expr fails { Problem } {
+    if eat(mut c,"WHERE") { return parseExpr(mut c,t,1,0)? }
+    Expr {val:intv(1)}
+}
+fn returning(mut c:Cursor,t:Table,mut result:ResultSet) -> Vec<Expr> fails { Problem } {
+    if eat(mut c,"RETURNING") {return returningTerms(mut c,t,mut result)?}
+    finish(c)?
+    []
+}
+fn returningTerms(mut c:Cursor,t:Table,mut result:ResultSet) -> Vec<Expr> fails {Problem} {
+    let ex:Vec<Expr> = []
+    loop (i:u64=0) {
+        if eat(mut c,"*") {
+            for j in 0..t.cols.len() {
+                if t.cols[j].hidden {continue}
+                ex.push(colExpr(t,j))
+                result.names.push(t.cols[j].name.clone())
+            }
+        } else {
+            let term=parseExpr(mut c,t,1,0)?
+            result.names.push(if eat(mut c,"AS") {ident(mut c)?} else {term.label.clone()})
+            ex.push(term)
+        }
+        if !eat(mut c,",") { break }
+        continue(i+1)
+    }
+    finish(c)?
+    for e in ex {result.declarations.push(e.decl.clone())}
+    ex
+}
+fn projectRow(terms:Vec<Expr>,r:Row,s:Session,mut output:ResultSet) fails { Problem } {
+    if terms.is_empty() { return }
+    let out=Row {id:r.id,cells:[]}
+    for e in terms {out.cells.push(evalExpr(e,r,s)?)}
+    output.rows.push(out)
+}
+fn conflicting(t:Table,r:Row,objects:Vec<SchemaObject>,skip:u64) -> (u64,str,str) fails { Problem } {
+    for i in 0..t.rows.len() {
+        if i!=skip && t.rows[i].id==r.id {
+            let key="rowid"
+            let pol=""
+            for q in t.cols { if q.pk {key=q.name.clone();pol=q.policy.clone()} }
+            return (i,"${t.name}.$key",pol)
+        }
+    }
+    if t.without {
+        for i in 0..t.rows.len() {
+            if i!=skip && sameIndexKey(t.primary,t.rows[i],r) {return (i,keyError(t.primary,t),t.primary.policy.clone())}
+        }
+    }
+    for ii in 0..objects.len() {
+        let obj=objects[objects.len()-ii-1]
+        if obj.kind!="index" || !obj.unique || !same(obj.tbl,t.name) { continue }
+        for i in 0..t.rows.len() {
+            if i!=skip && sameComputedKey(obj,t,t.rows[i],r)? {
+                return (i,keyError(obj,t),obj.policy.clone())
+            }
+        }
+    }
+    (t.rows.len(),"","")
+}
+fn unboundValues(mut c:Cursor,session:Session) -> Vec<Row> fails { Problem } {
+    if c.ts[c.at].tag==9 {
+        let packed=bulkRows(c,c.at,session.describe)?
+        c.at+=1
+        return packed
+    }
+    let rows:Vec<Row> = []
+    let pending=Problem {message:""}
+    loop (i:u64=0) {
+        need(mut c,"(")?
+        let r=emptyRow()
+        loop (j:u64=0) {
+            // A complete literal immediately followed by a tuple delimiter
+            // needs no expression tree. Leave the cursor untouched on a miss.
+            let start=c.at
+            let value=Value {}
+            if start+1<c.ts.len() {
+                let tag=c.ts[start].tag
+                let signed=(c.ts[start].key=="-" || c.ts[start].key=="+") && c.ts[start+1].tag==4
+                let pos=if signed {start+1} else {start}
+                if pos+1<c.ts.len() && (c.ts[pos+1].key=="," || c.ts[pos+1].key==")") {
+                    if tag==2 {
+                        value=txt(c.ts[start].value)
+                        c.at=start+1
+                    } else if tag==6 && (c.ts[start].value.len()==1 || !c.ts[start].value.starts_with("?")) {
+                        // Numbered parameters need the ordinary range check.
+                        value=c.ts[start].bound.clone()
+                        c.at=start+1
+                    } else if tag==4 || signed {
+                        // Any decimal sequence of at most 18 digits fits i64.
+                        let digits=c.ts[pos].value
+                        if digits.len()<=18 {
+                            let n:i64=0
+                            let decimal=true
+                            for b in 0..digits.len() {
+                                let d=digits.byte(b)
+                                if d<48 || d>57 {decimal=false;break}
+                                n=n*10+d.to_i64()-48
+                            }
+                            if decimal {
+                                value=intv(if signed && c.ts[start].key=="-" {-n} else {n})
+                                c.at=pos+1
+                            }
+                        }
+                    } else if tag==1 && (c.ts[start].key=="NULL" || c.ts[start].key=="TRUE" || c.ts[start].key=="FALSE") {
+                        value=literal(mut c)?
+                    }
+                }
+            }
+            if c.at==start {
+                let ex=parseExpr(mut c,emptyTable(),1,0)?
+                if !session.describe && pending.message=="" {
+                    try {value=evalExpr(ex,emptyRow(),session)?}
+                    catch {p=>{
+                        if !p.runtime || p.message=="" || p.skipped || p.keep || p.rollback {fail p}
+                        pending=p
+                    }}
+                }
+            }
+            r.cells.push(if session.describe {Value {}} else {value})
+            if !eat(mut c,",") { break }
+            continue(j+1)
+        }
+        need(mut c,")")?
+        rows.push(r)
+        if !eat(mut c,",") { break }
+        continue(i+1)
+    }
+    // Arity belongs to preparation. A runtime expression failure must
+    // not obscure a differently sized tuple discovered later in the list.
+    for j in 1..rows.len() {
+        if rows[j].cells.len()!=rows[0].cells.len() {
+            fail Problem {message:"all VALUES must have the same number of terms"}
+        }
+    }
+    if pending.message!="" {fail pending}
+    rows
+}
+
+struct Assignment {idx:u64,term:Expr}
+struct Mutation {op:str, prior:Row, after:Row, fields:Vec<u64> = [], generatedId:bool=false, projection:Vec<Expr> = []}
+fn targetIndex(t:Table,name:str) -> u64 {
+    let j=colIndex(t,name)
+    if j<t.cols.len() {return j}
+    if t.without {return j+1}
+    if same(name,"rowid") || same(name,"_rowid_") || same(name,"oid") {
+        for k in 0..t.cols.len() { if t.cols[k].pk { return k } }
+        return j
+    }
+    j+1
+}
+fn parseSet(mut c:Cursor,t:Table,scope:Table) -> Vec<Assignment> fails { Problem } {
+    let changes:Vec<Assignment> = []
+    need(mut c,"SET")?
+    loop (j:u64=0) {
+        if peek(c)=="(" {
+            let names=namesIn(mut c)?
+            need(mut c,"=")?;need(mut c,"(")?
+            // The assignment arity is syntactic. Check it before name
+            // resolution, skipping commas inside nested expressions.
+            let stop=qClose(c,c.at-1)?
+            let count:u64=1
+            loop (at:u64=c.at) {
+                if at>=stop {break}
+                if c.ts[at].key=="(" {continue(qClose(c,at)?+1)}
+                if c.ts[at].key=="," {count+=1}
+                continue(at+1)
+            }
+            if count!=names.len() && stop>c.at && c.ts[stop-1].key!="," && peek(c)!="SELECT" {
+                fail Problem {message:"${names.len()} columns assigned $count values"}
+            }
+            // Resolve RHS then target for each pair before advancing.
+            for k in 0..names.len() {
+                if k!=0 {need(mut c,",")?}
+                let term=parseExpr(mut c,scope,1,0)?
+                let name=names[k]
+                let idx=targetIndex(t,name)
+                if idx>t.cols.len() {fail Problem {message:"no such column: $name"}}
+                if idx<t.cols.len() && !t.cols[idx].generated.is_empty() {fail Problem {message:"cannot UPDATE generated column \"$name\""}}
+                changes.push(Assignment {idx,term})
+            }
+            need(mut c,")")?
+            if !eat(mut c,",") {break}
+            continue(j+1)
+        }
+        let name=ident(mut c)?
+        need(mut c,"=")?
+        // Resolve each RHS before checking its target so expression errors keep their source offset.
+        let term=parseExpr(mut c,scope,1,0)?
+        let idx=targetIndex(t,name)
+        if idx>t.cols.len() { fail Problem {message:"no such column: $name"} }
+        if idx<t.cols.len() && !t.cols[idx].generated.is_empty() {fail Problem {message:"cannot UPDATE generated column \"$name\""}}
+        changes.push(Assignment {idx,term})
+        if !eat(mut c,",") {break}
+        continue(j+1)
+    }
+    changes
+}
+fn assignValue(mut row:Row,idx:u64,v:Value) fails { Problem } {
+    if idx<row.cells.len() { row.cells[idx]=v.clone() }
+    else {
+        let x=affinity(v,"INTEGER")
+        if x.kind!=1 { fail Problem {runtime:true,message:"datatype mismatch"} }
+        row.id=x.num
+    }
+}
+fn applySet(t:Table,orig:Row,scope:Row,changes:Vec<Assignment>,s:Session,policy:str,mut out:Row) -> bool fails { Problem } {
+    out=orig.clone()
+    out.stored=0
+    out.legacy=false
+    for change in changes { assignValue(mut out,change.idx,evalExpr(change.term,scope,s)?)? }
+    for k in 0..t.cols.len() {
+        if t.cols[k].pk && out.cells[k].kind==0 { fail Problem {runtime:true,message:"datatype mismatch"} }
+    }
+    let high=highRow(t)
+    validateRow(t,mut out,mut high,false,policy,s)?
+}
+fn resolveConflict(mut t:Table,r:Row,objs:Vec<SchemaObject>,mut skip:u64,policy:str) -> bool fails { Problem } {
+    loop (j:u64=0) {
+        let (ix,err,defaultPolicy)=conflicting(t,r,objs,skip)?
+        if ix==t.rows.len() { break }
+        let pol=if policy=="" {defaultPolicy.clone()} else {policy.clone()}
+        if pol=="IGNORE" {return false}
+        if pol!="REPLACE" {
+            let code:i64=2067
+            if !t.without && t.rows[ix].id==r.id {
+                code=2579
+                for q in t.cols {if q.pk {code=1555}}
+            } else if t.without && sameIndexKey(t.primary,t.rows[ix],r) {code=1555}
+            else {
+                for o in objs {if o.origin=="pk" && same(o.tbl,t.name) && keyError(o,t)==err {code=1555;break}}
+            }
+            fail Problem {code,runtime:true,message:"UNIQUE constraint failed: $err",keep:pol=="FAIL",rollback:pol=="ROLLBACK"}
+        }
+        let _=t.rows.remove(ix) ?? emptyRow()
+        if ix<skip {skip-=1}
+        continue(j+1)
+    }
+    true
+}
+fn insertRows(mut c:Cursor,mut t:Table,db:Database,mut session:Session,policy:str,mut output:ResultSet,mut events:Vec<Mutation>,mut high:i64) fails { Problem } {
+    let target=if c.input.is_empty() {t.name.clone()} else {c.input[0].target.clone()}
+    let cols:Vec<u64> = []
+    let named=eat(mut c,"(")
+    if named {
+        loop (i:u64=0) {
+            let field=ident(mut c)?
+            let j=targetIndex(t,field)
+            if j>t.cols.len() { fail Problem {message:"table $target has no column named $field"} }
+            if j<t.cols.len() && !t.cols[j].generated.is_empty() {fail Problem {message:"cannot INSERT into generated column \"$field\""}}
+            cols.push(j)
+            if !eat(mut c,",") { break }; continue(i+1)
+        }
+        need(mut c,")")?
+    } else { for j in 0..t.cols.len() { if t.cols[j].generated.is_empty() {cols.push(j)} } }
+    let defaults=eat(mut c,"DEFAULT")
+    let querySource= !defaults && peek(c)!="VALUES"
+    let rows:Vec<Row> = []
+    let selfRead=false
+    if defaults { need(mut c,"VALUES")?;rows.push(emptyRow()) }
+    else if eat(mut c,"VALUES") { rows=unboundValues(mut c,session)? }
+    else {
+        let start=c.at
+        let depth:i64=0
+        while !done(c) {
+            if depth==0 && (peek(c)=="RETURNING" || (peek(c)=="ON" && c.ts[c.at+1].key=="CONFLICT")) { break }
+            if peek(c)=="(" {depth+=1}
+            if peek(c)==")" {depth-=1}
+            c.at+=1
+        }
+        let q=qSlice(c,start,c.at)
+        if session.expirySource!=0 {
+            selfRead=if c.input.is_empty() {expiryReadsTarget(c,start,c.at,t.name,db,t)} else {expiryReadsTarget(c,start,c.at,t.name,c.input[0].source,t)}
+        }
+        let rs=if c.input.is_empty() {runQuery(mut q,db,session,0)?} else {runQuery(mut q,c.input[0].source,session,0)?}
+        if rs.names.len()!=cols.len() {
+            let count=rs.names.len()
+            if named {fail Problem {message:"$count values for ${cols.len()} columns"}}
+            fail Problem {message:"table $target has ${cols.len()} columns but $count values were supplied"}
+        }
+        rows=rs.rows
+        if session.describe && rows.is_empty() {let r=emptyRow();for k in rs.names {r.cells.push(Value {})};rows.push(r)}
+    }
+    let rules=readUpserts(mut c,t,db.objects)?
+    let terms=returning(mut c,t,mut output)?
+    if session.expirySource!=0 && (selfRead || ((querySource || rows.len()>1) && !terms.is_empty())) {
+        checkExpired(session,"",false)?
+    }
+    if session.fk && !t.sql.is_empty() && (rows.is_empty() || defaults || rows[0].cells.len()==cols.len()) {
+        validateReferenceTargets(t,db,"INSERT",[],session.settings.deferFk || querySource || rows.len()!=1)?
+    }
+    // Without secondary constraints or conflict actions, a key above the
+    // running maximum cannot collide with any preceding row in this list.
+    let simple=rules.is_empty() && !t.auto && !t.without && db.objects.is_empty() && policy==""
+    for input in rows {
+        let count=input.cells.len()
+        if !defaults && count!=cols.len() {
+            if named {fail Problem {message:"$count values for ${cols.len()} columns"}}
+            fail Problem {message:"table ${t.name} has ${cols.len()} columns but $count values were supplied"}
+        }
+        if session.describe {continue}
+        let r=emptyRow()
+        for k in 0..t.cols.len() {
+            let col=t.cols[k]
+            if !col.dflt.is_empty() && usesExpire(col.dflt) {
+                let supplied=false
+                if !defaults {for j in cols {if j==k {supplied=true;break}}}
+                if supplied {r.cells.push(Value {});continue}
+                r.cells.push(sqlDefault(col,session)?)
+                checkExpired(session,"",false)?
+            } else {r.cells.push(sqlDefault(col,session)?)}
+        }
+        let auto=true
+        for j in 0..count {
+            if cols[j]==t.cols.len() {
+                if input.cells[j].kind==0 {continue}
+                auto=false
+            }
+            assignValue(mut r,cols[j],input.cells[j])?
+        }
+        if !t.auto && !simple {high=highRow(t)}
+        let priorHigh=high
+        let generatedId=auto && !t.without
+        for k in 0..t.cols.len() {if t.cols[k].pk && r.cells[k].kind!=0 {generatedId=false}}
+        if !validateRow(t,mut r,mut high,auto,policy,session)? {if simple {high=priorHigh};continue}
+        if !rules.is_empty() && performUpsert(mut t,r,rules,session,db.objects,terms,mut events,mut output)? {continue}
+        let skip=t.rows.len()
+        if !simple || (!t.rows.is_empty() && r.id<=priorHigh) {
+            if !resolveConflict(mut t,r,db.objects,mut skip,policy)? {continue}
+        }
+        if simple && t.rows.is_empty() {high=r.id}
+        if !t.without {session.last=r.id}
+        projectRow(terms,r,session,mut output)?
+        let projection:Vec<Expr> = []
+        if events.is_empty() {projection=terms.clone()}
+        events.push(Mutation {op:"INSERT",prior:emptyRow(),after:r.clone(),generatedId,projection})
+        t.rows.push(r)
+    }
+}
+fn updateSource(mut c:Cursor,t:Table,db:Database,s:Session) -> Table fails {Problem} {
+    let source=t.clone()
+    if eat(mut c,"AS") {
+        let alias=ident(mut c)?
+        source.name=alias
+    }
+    let from=c.ts.len()
+    let level:i64=0
+    for i in c.at..c.ts.len() {
+        let k=c.ts[i].key
+        if k=="(" {level+=1}
+        if k==")" {level-=1}
+        if level==0 && (k=="WHERE" || k=="RETURNING") {break}
+        if level==0 && k=="FROM" {from=i;break}
+    }
+    if from<c.ts.len() {
+        let q=c.clone()
+        q.at=from+1
+        let rhs=qFrom(mut q,db,s,0)?
+        for col in mut source.cols {col.qualifier=source.name.clone()}
+        for col in rhs.cols {source.cols.push(col.clone())}
+        let set=qSlice(c,c.at,from)
+        let tail=q.at
+        let _=set.ts.pop() ?? Token {}
+        for j in tail..c.ts.len() {set.ts.push(c.ts[j].clone())}
+        c=set
+        let joined:Vec<Row> = []
+        let bytes:u64=0
+        for r in t.rows {
+            for other in rhs.rows {
+                let item=qPair(r,other)
+                item.id=r.id
+                bytes+=48*item.cells.len()
+                if bytes>67108864 {fail Problem {message:"join result exceeds limit",runtime:true}}
+                joined.push(item)
+            }
+        }
+        source.rows=joined
+    }
+    qInline(mut c,mut source,0,0,db,s,0)?
+    source
+}
+// Keep WHERE on the original snapshot. Each RETURNING subquery reads
+// the database immediately after removing its own row.
+fn deleteReturningTail(mut c:Cursor) -> Cursor {
+    let stop=c.ts.len()-1
+    let level:u64=0
+    for i in c.at..stop {
+        let k=c.ts[i].key
+        if k=="(" {level+=1}
+        if k==")" && level>0 {level-=1}
+        if level!=0 || k!="RETURNING" {continue}
+        for j in i+1..stop {
+            let word=c.ts[j].key
+            if word=="SELECT" || word=="VALUES" || word=="WITH" || word=="IN" {
+                let tail=qSlice(c,i,stop)
+                let head=qSlice(c,0,i)
+                head.at=c.at
+                c=head
+                return tail
+            }
+        }
+        break
+    }
+    qSlice(c,stop,stop)
+}
+fn deleteProjection(tail:Cursor,t:Table,r:Row,db:Database,s:Session,emit:bool,mut output:ResultSet) fails {Problem} {
+    let snapshot=db.clone()
+    let ti=findTable(snapshot,t.name)?
+    snapshot.tables[ti]=t.clone()
+    let scope=Table {name:t.name.clone(),sql:"",cols:t.cols.clone(),rows:[r.clone()],without:t.without}
+    let q=tail.clone()
+    q.at=1
+    qInline(mut q,mut scope,0,0,snapshot,s,0)?
+    let result=ResultSet {}
+    let terms=returningTerms(mut q,scope,mut result)?
+    if output.names.is_empty() {
+        output.names=result.names
+        output.declarations=result.declarations
+    }
+    if emit {projectRow(terms,scope.rows[0],s,mut output)?}
+}
+fn modifyRows(mut c:Cursor,mut t:Table,db:Database,s:Session,policy:str,mut output:ResultSet,mut events:Vec<Mutation>,deleting:bool,mut scanFilter:Expr) fails { Problem } {
+    let tail=if deleting {deleteReturningTail(mut c)} else {qSlice(c,c.ts.len()-1,c.ts.len()-1)}
+    let scope=updateSource(mut c,t,db,s)?
+    let changes:Vec<Assignment> = []
+    let fields:Vec<u64> = []
+    if !deleting {
+        changes=parseSet(mut c,t,scope)?
+        for change in changes {fields.push(change.idx)}
+    }
+    let guard=predicate(mut c,scope)?
+    if !db.objects.is_empty() && scope.cols.len()==t.cols.len() {scanFilter=guard.clone()}
+    let terms=returning(mut c,t,mut output)?
+    if s.fk {validateReferenceTargets(t,db,if deleting {"DELETE"} else {"UPDATE"},fields,false)?}
+    if s.describe {
+        if !done(tail) {deleteProjection(tail,t,qNullRow(t),db,s,false,mut output)?}
+        return
+    }
+    if s.expirySource!=0 && expiryGate(guard,s)? {checkExpired(s,"",false)?}
+    if s.evalHost!=0 && scope.cols.len()==t.cols.len() {evalSeekKey(t,mut guard,s)?}
+    let ids:Vec<i64> = []
+    let selected=Map.new<i64,u64>()
+    for j in 0..scope.rows.len() {
+        let r=scope.rows[j]
+        if truth(evalExpr(guard,r,s)?) {
+            if (selected.get(r.id) ?? scope.rows.len())==scope.rows.len() {ids.push(r.id)}
+            selected.insert(r.id,j)
+        }
+    }
+    if !done(tail) && ids.is_empty() {deleteProjection(tail,t,qNullRow(t),db,s,false,mut output)?}
+    ids.sort()
+    for id in ids {
+        let i:u64=0
+        while i<t.rows.len() && t.rows[i].id!=id { i+=1 }
+        if i==t.rows.len() {continue}
+        let old=t.rows[i].clone()
+        if deleting {
+            let _=t.rows.remove(i) ?? emptyRow()
+            if done(tail) {projectRow(terms,old,s,mut output)?}
+            else {deleteProjection(tail,t,old,db,s,true,mut output)?}
+            events.push(Mutation {op:"DELETE",prior:old,after:emptyRow()})
+        } else {
+            let r=emptyRow()
+            let original=old.clone()
+            if scope.cols.len()>t.cols.len() {original=scope.rows[selected.get(id) ?? 0].clone()}
+            if !applySet(t,old,original,changes,s,policy,mut r)? {continue}
+            if !resolveConflict(mut t,r,db.objects,mut i,policy)? {continue}
+            projectRow(terms,r,s,mut output)?
+            events.push(Mutation {op:"UPDATE",prior:old,after:r.clone(),fields:fields.clone()})
+            t.rows[i]=r
+        }
+    }
+}
+fn executeWrite(mut c:Cursor,mut db:Database,mut session:Session,mut output:ResultSet,depth:u64) -> bool fails { Problem } {
+    let nested:Vec<TriggerFrame> = []
+    stageWrite(mut c,mut db,mut session,mut output,depth,mut nested)?
+}
+fn stageWrite(mut c:Cursor,mut db:Database,mut session:Session,mut output:ResultSet,depth:u64,mut nested:Vec<TriggerFrame>) -> bool fails { Problem } {
+    c.trustedSchema=session.settings.trusted
+    c.expirySource=session.expirySource
+    if eat(mut c,"ALTER") {alterTable(mut c,mut db,session)?;return true}
+    if peek(c)=="CREATE" || peek(c)=="DROP" {
+        let changed=false
+        if eat(mut c,"CREATE") {
+            if eat(mut c,"VIRTUAL") {
+                need(mut c,"TABLE")?
+                if eat(mut c,"IF") {need(mut c,"NOT")?;need(mut c,"EXISTS")?}
+                let _=dbName(mut c)?
+                need(mut c,"USING")?
+                let module=ident(mut c)?
+                fail Problem {runtime:true,message:"no such module: $module"}
+            }
+            if peek(c)=="TABLE" { changed=tableStatement(mut c,mut db,session)? }
+            else {changed=addSchemaObject(mut c,mut db,false)?}
+        } else {
+            need(mut c,"DROP")?
+            if session.fk {dropReferencedRows(c,mut db,mut session,depth)?}
+            changed=dropObject(mut c,mut db)?
+        }
+        if changed { db.cookie=(db.cookie+1)%4294967296 }
+        return changed
+    }
+    let replace=eat(mut c,"REPLACE")
+    let insert=replace || eat(mut c,"INSERT")
+    let deleting=!insert && eat(mut c,"DELETE")
+    let policy=if replace {"REPLACE"} else {""}
+    if !insert && !deleting {need(mut c,"UPDATE")?}
+    if !replace && !deleting && eat(mut c,"OR") {policy=readPolicy(mut c)?}
+    if insert { need(mut c,"INTO")? } else if deleting { need(mut c,"FROM")? }
+    let n=dbName(mut c)?
+    let view=tableIndex(db,n)==db.tables.len() && hasObject(db,"view",n)
+    let op=if insert {"INSERT"} else if deleting {"DELETE"} else {"UPDATE"}
+    let triggered=false
+    for o in db.objects {if same(o.tbl,n) && triggerApplies(o,op,session.settings.recursive) {triggered=true}}
+    let last=session.last
+    if view {
+        if !triggered {fail Problem {message:"cannot modify $n because it is a view"}}
+        let source=quotedName(n)
+        let q=cursorOf("SELECT * FROM $source")
+        let rs=runQuery(mut q,db,session,0)?
+        let temp=materialized(n,[],rs)?
+        db.tables.push(temp)
+    }
+    let i=findTable(db,n)?
+    if session.expirySource!=0 {checkExpired(session,"",false)?}
+    let t=db.tables[i].clone()
+    let rowCount=t.rows.len()
+    let scanFilter=Expr {}
+    // An AS alias alone still permits the b-tree clear optimization.
+    let aliasOnly=peek(c)=="AS" && c.at+3==c.ts.len()
+    let individual=deleting && (triggered || (!done(c) && !aliasOnly) || (session.fk && hasDependents(db,n)))
+    let events:Vec<Mutation> = []
+    let seq=insert && t.auto
+    let direct:u64=0
+    let pending=Problem {message:""}
+    let beforeNested=session.total
+    let staged=depth==0 && !view && !session.describe && !session.evalSnapshot && session.evalHost==0 &&
+        session.digestCalls==0 && session.schemaSource!=0 && hasTryEval(c)
+    let handle=if staged {beginEvalStage(db,session,i)} else {0u64}
+    defer closeEvalStage(handle)
+    if staged {session.evalHost=handle}
+    try {
+      if insert {
+        let high=highRow(t)
+        if seq { let h=readSequence(db,n); if h>high {high=h} }
+        if depth==0 && !view && !triggered && policy=="" {
+            direct=bulkInsert(mut c,mut t,db,mut session,high)?
+        }
+        if direct==0 {insertRows(mut c,mut t,db,mut session,policy,mut output,mut events,mut high)?}
+        if staged {let _=finishEvalStage(handle,mut db,mut session,!events.is_empty())?;session.evalHost=0}
+        if seq {setSequence(mut db,t.name,high)?}
+    } else {
+        modifyRows(mut c,mut t,db,session,policy,mut output,mut events,deleting,mut scanFilter)?
+        if staged {let _=finishEvalStage(handle,mut db,mut session,false)?;session.evalHost=0}
+    }
+    } catch {err=>{
+        if staged {session.evalHost=0}
+        if !err.keep {let aborted=err;aborted.touched= !events.is_empty();fail aborted}
+        let p=err
+        p.keep= !events.is_empty()
+        pending=p
+    }}
+    if session.describe {return false}
+    let applied=(events.len()+direct).to_i64()
+    let initialTotal=beforeNested
+    if triggered {
+        // The row builder staged a candidate. Only replayed rows are visible
+        // inside triggers or counted as completed DML.
+        session.last=last
+        applied=0
+        if depth!=0 {
+            if !output.names.is_empty() {fail Problem {message:"cannot use RETURNING in a trigger"}}
+            nested.push(TriggerFrame {ti:i,events,state:session,depth,view,policy,individual,last,pending})
+            return false
+        }
+        try {replayEvents(mut db,i,events,mut session,depth,view,policy,mut output,mut applied)?}
+        catch {p=>{
+            if !p.keep {
+                let raised=p
+                raised.touched=applied>0 || session.total!=initialTotal
+                fail raised
+            }
+            pending=p
+            pending.keep=applied>0 || session.total!=initialTotal
+        }}
+    } else {
+        if insert && depth==0 && !t.without && events.len()>1 && t.rows.len()<rowCount+events.len() {
+            for event in events {
+                if event.op!="INSERT" {t.replacementRows=[];break}
+                t.replacementRows.push(event.after.clone())
+            }
+        }
+        if depth!=0 && !insert && !deleting && t.without {
+            for event in events {recordPrimaryWrite(mut t,event.after,db.pageSize)}
+        }
+        if depth==0 && !insert && !view && !session.fk && !staged && policy=="" &&
+           !pending.keep && pending.message.is_empty() && (output.names.is_empty() || deleting) {
+            retainKeyEdits(mut t,db,events,deleting,scanFilter,!output.names.is_empty(),session.settings.sensitive)
+        }
+        db.tables[i]=t
+        if session.fk {for event in events {cascade(mut db,i,event,mut session,depth)?}}
+    }
+    if depth==0 && !insert && !deleting && !view && !triggered && !events.is_empty() && session.total==initialTotal {
+        db.identicalUpdate=unchangedRows(db.tables[i],db.objects,events)
+    }
+    if session.fk && !view && !db.tables[i].refs.is_empty() {touchReferences(mut db,i,events)?}
+    if individual && !view {db.tables[i].individualDelete=true}
+    if view {
+        let _=db.tables.remove(i) ?? emptyTable()
+        session.last=last
+        session.changes=0
+    } else {
+        session.changes=applied
+        session.total+=session.changes
+    }
+    if pending.keep || !pending.message.is_empty() {fail pending}
+    if depth==0 && session.settings.countRows && output.names.is_empty() {
+        let label=if insert {"rows inserted"} else if deleting {"rows deleted"} else {"rows updated"}
+        output=single(label,intv(applied))
+    }
+    applied>0 || seq || session.total!=initialTotal
+}
+fn writeSql(mut c:Cursor,mut db:Database,mut session:Session) -> bool fails { Problem } {
+    let output=ResultSet {names:[]}
+    executeWrite(mut c,mut db,mut session,mut output,0)?
+}

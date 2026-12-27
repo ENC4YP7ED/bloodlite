@@ -1,0 +1,40 @@
+namespace bloodlite
+test "prepare resolves SQL and metadata without running it" {
+    let db=Connection.new()
+    db.exec_batch("CREATE TABLE t(id INTEGER PRIMARY KEY, b TEXT NOT NULL UNIQUE); INSERT INTO t VALUES(1,'first');")?
+    let old=db.snapshot()
+    let st=db.prepare("INSERT INTO t VALUES(?,:tag) RETURNING id,b AS label")?
+    assert !st.is_readonly() && st.column_count()==2 && st.column_name(1)?=="label"
+    assert st.column_decltype(0)?=="INTEGER" && st.column_decltype(1)?=="TEXT"
+    assert db.total_changes()==1 && std.bytes.eq(old,db.snapshot())
+    st.bind(2,Value.from_text("first"))?
+    let err=try {let _=st.step(mut db)?;0i64} catch {p=>p.extended_code()}
+    assert err==2067
+    let pos=try {let _=db.prepare("  SELECT missing FROM t")?;0i64} catch {p=>p.pos}
+    assert pos==9
+    let q=db.prepare("SELECT b, ? FROM t")?
+    assert q.is_readonly() && !q.busy() && q.column_count()==2 && q.column_decltype(0)?=="TEXT"
+    assert q.step(mut db)? && q.data_count()==2 && q.busy()
+    assert !q.step(mut db)? && !q.busy()
+    q.reset()
+    assert q.column_count()==2
+}
+test "script tail, SQL expansion, binding in INSERT SELECT" {
+    let db=Connection.new()
+    let text="  ; -- unused ?\n SELECT ?1, '?' AS s, :z,?1,?; INSERT INTO t SELECT ?1,:v; -- end\n"
+    let off:u64=0
+    let q=db.prepare_next(text,mut off)? ?? {fail Problem {message:"missing query"}}
+    assert q.sql()==text[0..off]
+    q.bind(1,Value.from_text("O'Neil\0abc"))?
+    q.bind(2,Value.from_blob([0,255]))?
+    assert q.expanded_sql()=="  ; -- unused ?\n SELECT 'O''Neil', '?' AS s, x'00ff','O''Neil',NULL;"
+    db.exec("CREATE TABLE t(a,b)")?
+    let p=db.prepare_next(text,mut off)? ?? {fail Problem {message:"missing insert"}}
+    p.bind(1,Value.from_int(-8))?
+    p.bind(2,Value.from_text("two"))?
+    assert !p.step(mut db)?
+    let s=db.prepare("SELECT * FROM t")?
+    assert s.step(mut db)? && s.column(0)?.num== -8 && s.column(1)?.text=="two"
+    let _=db.prepare_next(text,mut off)?
+    assert off==text.len()
+}

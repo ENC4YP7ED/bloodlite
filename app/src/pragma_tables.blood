@@ -1,0 +1,231 @@
+namespace bloodlite
+
+// SQLite exposes a read-only table for result-producing pragmas. Its
+// hidden arguments depend on the pragma, so "schema" may itself be a
+// visible result column (for example in pragma_table_list).
+fn pragmaFlags(k:str)->i64 {
+    if k=="TABLE_LIST" || k=="OPTIMIZE" {return 1}
+    if k=="TABLE_INFO" || k=="TABLE_XINFO" || k=="FOREIGN_KEY_CHECK" || k=="FOREIGN_KEY_LIST" ||
+       k=="INDEX_INFO" || k=="INDEX_LIST" || k=="INDEX_XINFO" || k=="INTEGRITY_CHECK" || k=="QUICK_CHECK" {return 3}
+    if k=="AUTO_VACUUM" || k=="CACHE_SIZE" || k=="CACHE_SPILL" || k=="DEFAULT_CACHE_SIZE" ||
+       k=="JOURNAL_MODE" || k=="JOURNAL_SIZE_LIMIT" || k=="LOCKING_MODE" || k=="MAX_PAGE_COUNT" ||
+       k=="PAGE_COUNT" || k=="PAGE_SIZE" || k=="SYNCHRONOUS" {return 2}
+    if k=="CASE_SENSITIVE_LIKE" || k=="INCREMENTAL_VACUUM" || k=="MMAP_SIZE" || k=="SHRINK_MEMORY" ||
+       k=="TEMP_STORE_DIRECTORY" || k=="WAL_AUTOCHECKPOINT" || k=="WAL_CHECKPOINT" {return -1}
+    for name in pragmaNames() {if same(name,k) {return 0}}
+    -1
+}
+fn qPragmaTable(spec:QFunction,vals:Vec<Value>,db:Database,s:Session,mut t:Table) fails {Problem} {
+    let name=upper(spec.name[7..spec.name.len()])
+    let bits=pragmaFlags(name)
+    if bits<0 {fail Problem {message:"no such table: ${spec.name}"}}
+    let hasArg=(bits & 1)!=0
+    let hasSchema=(bits & 2)!=0
+    let arg=if hasArg && !vals.is_empty() && vals[0].kind!=0 {txt(plain(vals[0]))} else {Value {}}
+    let at=if hasArg {1u64} else {0u64}
+    let scope=if hasSchema && vals.len()>at && vals[at].kind!=0 {txt(plain(vals[at]))} else {Value {}}
+    let temp=scope.kind==3 && same(scope.text,"temp")
+    let state=s
+    let scratch=if temp {Database {tables:[]}} else {db.clone()}
+    if temp {
+        if name=="CACHE_SIZE" {state.settings.cache=0}
+        state.settings.exclusive=true
+        state.settings.sync=0
+    }
+    let rs=ResultSet {}
+    if name=="DATABASE_LIST" {rs=ResultSet {names:["seq","name","file"],rows:[Row {id:1,cells:[intv(0),txt("main"),txt("")]}]}}
+    else if name=="OPTIMIZE" {rs=ResultSet {names:["optimize"]}}
+    else if name=="JOURNAL_MODE" && scratch.memoryJournal {rs=single("journal_mode",txt("memory"))}
+    else {
+        let input=cursorOf(name)
+        let query=Cursor {sql:input.sql.clone(),ts:[input.ts[0].clone()]}
+        if arg.kind!=0 {
+            query.ts.push(Token {key:"(",value:"("})
+            query.ts.push(Token {key:"'",value:arg.text.clone(),tag:2})
+            query.ts.push(Token {key:")",value:")"})
+        }
+        query.ts.push(Token {})
+        let changed=false
+        rs=prag(mut query,mut scratch,mut state,false,mut changed,true)?
+    }
+    if rs.names.is_empty() {fail Problem {message:"no such table: ${spec.name}"}}
+    for n in rs.names {qFunctionCol(mut t,n,false)}
+    if hasArg {qFunctionCol(mut t,"arg",true)}
+    if hasSchema {qFunctionCol(mut t,"schema",true)}
+    if scope.kind==3 && !temp && !same(scope.text,"main") {
+        let key=scope.text.replace("'","''")
+        fail Problem {message:"unknown database '$key'",runtime:true}
+    }
+    t.rows=rs.rows
+    for j in 0..t.rows.len() {
+        t.rows[j].id=j.to_i64()+1
+        if hasArg {t.rows[j].cells.push(arg.clone())}
+        if hasSchema {t.rows[j].cells.push(scope.clone())}
+    }
+}
+
+// Build the descriptor from the normal table implementation on an empty
+// database. A metadata query must not read live rows, large blobs or files.
+fn virtualColumns(n:str,mut t:Table)->bool fails {Problem} {
+    let k=upper(n)
+    if k.starts_with("PRAGMA_") {
+        if pragmaFlags(k[7..k.len()])<0 {return false}
+        qPragmaTable(QFunction {name:n.clone()},[],Database {tables:[]},Session {},mut t)?
+        t.rows=[]
+    } else if k=="GENERATE_SERIES" {
+        qSeriesTable(QFunction {name:n.clone()},[Value {}],mut t)?
+    } else if k=="JSON_EACH" || k=="JSON_TREE" || k=="JSONB_EACH" || k=="JSONB_TREE" {
+        qJsonTable(QFunction {name:n.clone(),json:true,root:true},[],mut t)?
+    } else if k=="FSDIR" {
+        for name in ["name","mode","mtime","data","level"] {qFunctionCol(mut t,name,false)}
+        for name in ["path","dir"] {qFunctionCol(mut t,name,true)}
+    } else if k=="COMPLETION" {
+        for name in ["candidate","prefix","wholeline","phase"] {
+            qFunctionCol(mut t,name,name!="candidate")
+            t.cols[t.cols.len()-1].decl=if name=="phase" {"INT"} else {"TEXT"}
+        }
+    } else {return false}
+    true
+}
+
+// There is one module registry per connection, independent of transaction
+// snapshots. Bookkeeping is only needed for a source or metadata lookup.
+fn registerModule(n:str,mut eng:Engine) {
+    if n.len()<7 {return}
+    let key=upper(n)
+    if key.starts_with("PRAGMA_") {
+        if pragmaFlags(key[7..key.len()])<0 {return}
+    } else if key!="JSON_EACH" && key!="JSON_TREE" && key!="JSONB_EACH" && key!="JSONB_TREE" {return}
+    if tableIndex(eng.db,n)<eng.db.tables.len() || hasObject(eng.db,"view",n) {return}
+    for name in eng.registeredModules {if same(name,n) {return}}
+    eng.registeredModules.push(n.clone())
+}
+fn observeModules(c:Cursor,mut eng:Engine) {
+    if c.ts.len()<3 {return}
+    for i in c.at..c.ts.len()-1 {
+        let token=c.ts[i]
+        if token.key=="FROM" || token.key=="JOIN" {
+            let at=i+1
+            if at+2<c.ts.len() && c.ts[at+1].key=="." {at+=2}
+            registerModule(c.ts[at].value,mut eng)
+        }
+        if i+2<c.ts.len() && (token.key=="TABLE_INFO" || token.key=="TABLE_XINFO" ||
+           token.key=="SHELL_MODULE_SCHEMA" || token.key=="PRAGMA_TABLE_INFO" || token.key=="PRAGMA_TABLE_XINFO") &&
+           (c.ts[i+1].key=="(" || c.ts[i+1].key=="=") {registerModule(c.ts[i+2].value,mut eng)}
+    }
+    if !eng.registeredModules.is_empty() {
+        if eng.db.modules.len()!=eng.registeredModules.len() {eng.db.modules=eng.registeredModules.clone()}
+        if eng.memoryOnly {eng.db.memoryJournal=true}
+    }
+}
+fn moduleNames(extra:Vec<str>)->ResultSet {
+    let names:Vec<str> = ["generate_series","completion","fsdir"]
+    for name in extra {names.push(name.clone())}
+    let order:Vec<u64> = []
+    let buckets:u64=0
+    for j in 0..names.len() {
+        if j>=4 && j+1>buckets*2 {
+            buckets=(j+1)*3
+            order.reverse()
+        }
+        let at:u64=0
+        if buckets!=0 {
+            let hash=listBucket(names[j],buckets)
+            for i in 0..order.len() {
+                if listBucket(names[order[i]],buckets)==hash {at=i;break}
+            }
+        }
+        order.push(j)
+        let k=order.len()-1
+        while k>at {order[k]=order[k-1];k-=1}
+        order[at]=j
+    }
+    let result:Vec<str> = []
+    for i in order {result.push(names[i].clone())}
+    profileNames("name",result)
+}
+
+// Push a simple equality on a hidden column into the virtual scan. The
+// original WHERE expression still runs on every row produced by the scan.
+// Do not extract terms from subqueries or across outer join boundaries.
+fn pragmaConstraints(c:Cursor,bits:i64,mut spec:QFunction) {
+    if bits<1 || spec.args.len()>=2 {return}
+    let hasArg=(bits & 1)!=0
+    let hasSchema=(bits & 2)!=0
+    let begin=c.ts.len()
+    let end=c.ts.len()-1
+    let count:u64=0
+    let disjoin=false
+    for i in c.at..end {
+        let k=c.ts[i].key
+        if k=="JOIN" || k=="SELECT" || k=="UNION" || k=="INTERSECT" || k=="EXCEPT" {return}
+        if k=="ORDER" || k=="LIMIT" || k=="GROUP" {end=i;break}
+        if k=="WHERE" {begin=i+1}
+        if k=="OR" {disjoin=true}
+        if k=="AND" {count+=1}
+        if k=="," && i<begin {return}
+    }
+    if begin>=end || (disjoin && count>0) {return}
+    let args:Vec<str> = []
+    let scopes:Vec<str> = []
+    let i=begin
+    while i<end {
+        let last=i
+        while last<end && c.ts[last].key!="AND" && c.ts[last].key!="OR" {last+=1}
+        let left=i
+        if left+2<last && c.ts[left+1].key=="." {left+=2}
+        let found=false
+        if left+2<last {
+            let name=upper(c.ts[left].value)
+            let op=c.ts[left+1].key
+            let values:Vec<str> = []
+            if last==left+3 && (op=="=" || op=="==") {
+                if c.ts[left].tag==2 && c.ts[left+2].tag==1 {
+                    name=upper(c.ts[left+2].value)
+                    values.push(c.ts[left].value.clone())
+                } else if c.ts[left+2].tag==2 && c.ts[left].tag!=2 {
+                    values.push(c.ts[left+2].value.clone())
+                }
+            } else if op=="IN" && left+4<last && c.ts[left+2].key=="(" && c.ts[last-1].key==")" {
+                let j=left+3
+                while j<last-1 {
+                    if c.ts[j].tag!=2 || (j+1<last-1 && c.ts[j+1].key!=",") {return}
+                    values.push(c.ts[j].value.clone())
+                    j+=2
+                }
+            }
+            if hasArg && name=="ARG" && spec.args.is_empty() && (disjoin || args.is_empty()) {
+                for val in values {args.push(val.clone());found=true}
+            } else if hasSchema && name=="SCHEMA" && !disjoin && scopes.is_empty() && values.len()==1 {
+                scopes.push(values[0].clone())
+            }
+        }
+        if disjoin && !found {return}
+        i=last+1
+    }
+    if args.len()>256 {return}
+    if !args.is_empty() {
+        args.sort_by {a,b=>a.cmp(b)}
+        spec.args.push(Expr {val:txt(args[0])})
+        for j in 1..args.len() {
+            if args[j]!=args[j-1] {spec.more.push(args[j].clone())}
+        }
+    }
+    let at=if hasArg {1u64} else {0u64}
+    if !scopes.is_empty() && spec.args.len()==at {spec.args.push(Expr {val:txt(scopes[0])})}
+}
+
+fn pragmaScan(spec:QFunction,vals:Vec<Value>,db:Database,s:Session,mut t:Table) fails {Problem} {
+    qPragmaTable(spec,vals,db,s,mut t)?
+    if spec.more.is_empty() {return}
+    let next=vals.clone()
+    for arg in spec.more {
+        let sub=emptyTable()
+        next[0]=txt(arg)
+        qPragmaTable(spec,next,db,s,mut sub)?
+        for row in move sub.rows {
+            if t.rows.len()>=262144 {fail Problem {message:"result exceeds limit",runtime:true}}
+            t.rows.push(row)
+        }
+    }
+}

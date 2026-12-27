@@ -1,0 +1,55 @@
+namespace bloodlite
+fn namesGrid(names:Vec<str>,mut dest:std.bytes.Bytes) {
+    if names.is_empty() {return}
+    let widths:Vec<u64> = []
+    let rows=(names.len()+26)/27
+    let gap:u64=5
+    while rows<=names.len() {
+        let w:u64=0
+        widths=[]
+        let i:u64=0
+        while i<names.len() {
+            let width:u64=0
+            let end=std.num.min(i+rows,names.len())
+            for j in i..end {width=std.num.max(width,shellColumns(names[j]))}
+            widths.push(width)
+            w+=width
+            i=end
+        }
+        let count=widths.len()-1
+        if count==0 || w+count*2<=80 {
+            if count!=0 {gap=std.num.min(5u64,(80-w)/count)}
+            break
+        }
+        rows+=1
+    }
+    for i in 0..rows {
+        for j in 0..widths.len() {
+            let index=i+j*rows
+            if index>=names.len() {break}
+            dest.push_str(names[index])
+            if index+rows<names.len() {shellRepeat(mut dest," ",widths[j]+gap-shellColumns(names[index]))}
+        }
+        dest.push_byte(10)
+    }
+}
+fn modeInfo(mut eng:Engine) {
+    let modes=["list","csv","json","quote","tabs","column","box","markdown","table","line","html","insert","ascii","qbox","tcl"]
+    let index=eng.opt.mode.to_u64()
+    if index>=modes.len() {return}
+    eng.out.push_str(".mode ${modes[index]}")
+    if index==11 {eng.out.push_str(" --tablename \"${eng.shell.insertTable}\"")}
+    eng.out.push_byte(10)
+}
+fn printDatabases(mut eng:Engine) {
+    eng.opened=true
+    let perm=if eng.opt.readonly==0 {"r/w"} else {"r/o"}
+    let main=if eng.mainPath.is_empty() {"\"\""} else {eng.mainPath.clone()}
+    eng.out.push_str("main: $main $perm\n")
+    for j in 0..eng.aux.len() {
+        let attached=eng.aux[j]
+        if j==0 && !eng.tempOpened && attached.db.tables.is_empty() && attached.db.objects.is_empty() {continue}
+        let path=if attached.path.is_empty() {"\"\""} else {attached.path.clone()}
+        eng.out.push_str("${attached.name}: $path r/w\n")
+    }
+}

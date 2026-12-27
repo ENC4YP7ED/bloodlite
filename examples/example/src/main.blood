@@ -1,0 +1,28 @@
+namespace example
+
+pub fn main() fails { bloodlite.Problem, std.sys.IoError } {
+    let db=bloodlite.Connection.new()
+    db.exec("CREATE TABLE notes(id INTEGER PRIMARY KEY, title TEXT NOT NULL)")?
+    db.exec("BEGIN")?
+    let add=db.prepare("INSERT INTO notes(title) VALUES(:title) RETURNING id")?
+    for title in ["first note", "Olivia's second note"] {
+        add.bind_named(":title",bloodlite.Value.from_text(title))?
+        if add.step(mut db)? {
+            let id=add.column(0)?
+            assert id.num==db.last_insert_rowid()
+        }
+        add.reset()
+    }
+    db.exec("COMMIT")?
+    let image=db.snapshot()
+    let copy=bloodlite.Connection.open(image)?
+    let rows=copy.prepare("SELECT id, title FROM notes WHERE id>=? ORDER BY id")?
+    rows.bind(1,bloodlite.Value.from_int(1))?
+    while rows.step(mut copy)? {
+        let id=rows.column(0)?
+        let title=rows.column(1)?
+        provide { std.sys.Host } {
+            std.sys.Stdio.write_out("${id.num} ${title.text}\n")?
+        }
+    }
+}

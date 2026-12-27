@@ -1,0 +1,220 @@
+namespace bloodlite
+
+// Windows applies the current .crlf setting when it opens or restores a
+// stream. The host can translate an initial text prefix. Later switches
+// are recorded as byte offsets until all file redirections are stripped.
+fn shellResetStream(mut eng:Engine) {
+    if !eng.nativeText {return}
+    if eng.checks.binaryFrom<0 {
+        if !eng.crlfOn {eng.checks.binaryFrom=eng.out.len().to_i64()}
+    } else if (eng.checks.switches.len()%2==1)!=eng.crlfOn {
+        eng.checks.switches.push(eng.out.len())
+    }
+}
+
+fn appendStream(mut dst:std.bytes.Bytes,src:[u8],textMode:bool) -> bool {
+    if dst.len()+src.len()>67108864 {return false}
+    let start:u64=0
+    if textMode {
+        for i in 0..src.len() {
+            if src[i]==10 {
+                if dst.len()+src.len()-start+1>67108864 {return false}
+                dst.push_bytes(src[start..i])
+                dst.push_str("\r\n")
+                start=i+1
+            }
+        }
+    }
+    dst.push_bytes(src[start..src.len()])
+    true
+}
+
+fn finishStream(mut eng:Engine) -> bool {
+    if eng.checks.switches.is_empty() {return true}
+    let result=std.bytes.Bytes.new()
+    let start:u64=0
+    let textMode=false
+    for end in eng.checks.switches {
+        if end<start || end>eng.out.len() {return false}
+        if !appendStream(mut result,eng.out.view_range(start,end),textMode) {return false}
+        textMode=!textMode
+        start=end
+    }
+    if !appendStream(mut result,eng.out.view_range(start,eng.out.len()),textMode) {return false}
+    eng.out=move result
+    true
+}
+
+// stderr begins in text mode. Reopening it as a result stream can
+// change its mode independently of stdout, including for later errors.
+// Keep offsets in the combined raw diagnostics stream until the host
+// asks for byte-exact Windows Text output (mounted protocol 6).
+fn finishErrorStream(mut eng:Engine) -> bool {
+    eng.checks.diagnostics.push_str(eng.errors)
+    eng.errors=""
+    let result=std.bytes.Bytes.new()
+    let start:u64=0
+    let textMode=true
+    for end in eng.checks.errorSwitches {
+        if end<start || end>eng.checks.diagnostics.len() {return false}
+        if !appendStream(mut result,eng.checks.diagnostics.view_range(start,end),textMode) {return false}
+        textMode=!textMode
+        start=end
+    }
+    let count=eng.checks.diagnostics.len()
+    if !appendStream(mut result,eng.checks.diagnostics.view_range(start,count),textMode) {return false}
+    if result.len()>4194304 {return false}
+    eng.checks.diagnostics=move result
+    true
+}
+
+// File targets retain the new-file-only policy. Named streams, including
+// "off" and "memory", must never be treated as filesystem paths.
+fn outputCommand(c:Cursor,mut eng:Engine,once:bool,start:u64) fails {Problem} {
+    let stop=c.sql.len()
+    while stop>start && c.sql.byte(stop-1)<=32 {stop-=1}
+    if stop>start && c.sql.byte(stop-1)==59 {stop-=1}
+    let words=checkWords(c.sql[0..stop],start)
+    let keep=false
+    let bom=false
+    let path="stdout"
+    let hasPath=false
+    let i:u64=0
+    while i<words.len() {
+        let w=words[i].word
+        let at=words[i].at
+        if w.starts_with("-") {
+            let key=if w.starts_with("--") {w[2..w.len()].clone()} else {w[1..w.len()].clone()}
+            if key=="error-prefix" {
+                if i+1==words.len() {checkError(c,at,"missing argument",mut eng);return}
+                i+=1
+                eng.checks.prefix=words[i].word.clone()
+            } else if key=="keep" {keep=true}
+            else if key=="show" {
+                // Each occurrence displays immediately, even if a later
+                // argument is invalid. The display is outside the capture.
+                if eng.checks.capture {
+                    if eng.out.len()+eng.checks.body.len()>67108864 {eng.shellStatus=2;eng.halt=true;return}
+                    eng.out.push_bytes(eng.checks.body.view_of())
+                    eng.checks.shown=true
+                }
+            }
+            else if key=="bom" {bom=true}
+            else if key!="plain" {checkError(c,at,"unknown option",mut eng);return}
+        } else {
+            if hasPath {checkError(c,at,"surplus argument",mut eng);return}
+            if keep {checkError(c,at,"incompatible with prior options",mut eng);return}
+            if once && w=="memory" {checkError(c,1,"cannot redirect to \"memory\"",mut eng);return}
+            hasPath=true
+            path=w.clone()
+        }
+        i+=1
+    }
+    // Parse errors leave the current destination and any capture intact.
+    eng.outputHandled=true
+    if keep {
+        eng.outputOnce=once
+        return
+    }
+    if eng.checks.capture {eng.checks.capture=false;eng.checks.body.clear()}
+    eng.outputMount=0
+    eng.outputOnce=false
+    if path=="memory" {
+        eng.checks.capture=true
+        eng.checks.body.clear()
+        shellResetStream(mut eng)
+        return
+    }
+    if path=="stdout" {
+        eng.outputOnce=once
+        shellResetStream(mut eng)
+        if bom {eng.out.push_str("﻿")}
+        return
+    }
+    if path=="off" || path=="stderr" {
+        eng.outputMount=if path=="off" {std.u64.MAX-1} else {std.u64.MAX}
+        eng.outputOnce=once
+        if path=="stderr" && eng.nativeText && (eng.checks.errorSwitches.len()%2==0)!=eng.crlfOn {
+            eng.checks.errorSwitches.push(eng.checks.diagnostics.len()+eng.errors.len())
+        }
+        if bom && path=="stderr" {eng.errors.push("﻿")}
+        return
+    }
+    if path.is_empty() {
+        shellResetStream(mut eng)
+        shellDotError("Error: cannot open \"\"\nError: cannot write to \"\"\n",mut eng)
+        return
+    }
+    if path.starts_with("|") || path.starts_with("-") {
+        shellDotError("Error: expected a new output file\n",mut eng)
+        return
+    }
+    let id=mountIndex(mut eng,path)?
+    if id==eng.mounts.len() {return}
+    if eng.mounts[id].exists || eng.opt.readonly!=0 {
+        shellDotError("Error: output file must be new\n",mut eng)
+        return
+    }
+    eng.mounts[id].dirty=true
+    eng.mounts[id].exists=true
+    if bom {eng.mounts[id].image.push_str("﻿")}
+    eng.checks.fileText=eng.crlfOn
+    eng.outputMount=id+1
+    eng.outputOnce=once
+}
+
+// Echo goes to the same destination as normal rows without consuming
+// the following .once command or entering an in-memory capture.
+fn directOutput(mut eng:Engine,sink:u64,start:u64) -> bool {
+    if sink==0 || start>eng.out.len() {return false}
+    if sink==std.u64.MAX {
+        if eng.checks.diagnostics.len()+eng.errors.len()+eng.out.len()-start>4194304 {return false}
+        eng.checks.diagnostics.push_str(eng.errors)
+        eng.errors=""
+        eng.checks.diagnostics.push_bytes(eng.out.view_range(start,eng.out.len()))
+    } else if sink!=std.u64.MAX-1 {
+        if sink>eng.mounts.len() {return false}
+        if !appendStream(mut eng.mounts[sink-1].image,eng.out.view_range(start,eng.out.len()),eng.checks.fileText) {return false}
+    }
+    eng.out.truncate(start)
+    true
+}
+
+// .once is consumed by a complete input command, which may contain
+// multiple statements on one line or a statement spanning several lines.
+fn outputAtEnd(script:str,off:u64,fromArg:bool) -> bool {
+    if off>=script.len() {return true}
+    if !fromArg && off>0 && script.byte(off-1)==10 {return true}
+    let j=off
+    while j<script.len() {
+        let c=script.byte(j)
+        if c==10 && !fromArg {return true}
+        if c==45 && ch(script,j+1)==45 {
+            if !fromArg {return true}
+            while j<script.len() && script.byte(j)!=10 {j+=1}
+            continue
+        }
+        if c==47 && ch(script,j+1)==42 {
+            j+=2
+            while j<script.len() && !(script.byte(j)==42 && ch(script,j+1)==47) {j+=1}
+            j+=2
+            continue
+        }
+        if c>32 && c!=59 {return false}
+        j+=1
+    }
+    true
+}
+fn endOnce(mut eng:Engine) {
+    eng.outputOnce=false
+    eng.outputMount=0
+    if eng.checks.capture {eng.checks.capture=false;eng.checks.body.clear()}
+    shellResetStream(mut eng)
+}
+fn routeOutput(mut eng:Engine,sink:u64,start:u64,script:str,off:u64,dot:bool) -> bool {
+    if sink!=0 && !directOutput(mut eng,sink,start) {return false}
+    if eng.outputOnce && sink==eng.outputMount && (dot || outputAtEnd(script,off,eng.opt.source!=0)) {
+        endOnce(mut eng)
+    }
+    true
+}

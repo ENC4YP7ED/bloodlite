@@ -1,0 +1,272 @@
+namespace bloodlite
+
+// LIMIT/OFFSET may be pushed into UNION ALL only. An ordered merge
+// can release rows incrementally up to the failing input's last key.
+struct QFlow {
+    skip:u64=0,limit:u64=std.u64.MAX,limited:bool=false,alias:str="",ordinal:u64=0,desc:bool=false,ordered:bool=false,stop:u64=0
+}
+fn qFlow(c:Cursor,start:u64,s:Session)->QFlow fails {Problem} {
+    loop (j:u64=start) {
+        if j+1>=c.ts.len() {break}
+        let key=c.ts[j].key
+        if key=="(" {continue(qClose(c,j)?+1)}
+        if key=="INTERSECT" || key=="EXCEPT" || (key=="UNION" && c.ts[j+1].key!="ALL") {break}
+        if key=="LIMIT" {
+            let tail=qSlice(c,j,c.ts.len()-1)
+            let plan=QPlan {}
+            qTail(mut tail,mut plan,s)?
+            return QFlow {skip:plan.skip,limit:plan.limit,limited:true}
+        }
+        if key=="ORDER" {
+            if j+3<c.ts.len() && (c.ts[j+2].tag==1 || c.ts[j+2].tag==3) {
+                return QFlow {alias:c.ts[j+2].value.clone(),desc:c.ts[j+3].key=="DESC"}
+            }
+            if j+3<c.ts.len() && c.ts[j+2].tag==4 {
+                return QFlow {ordinal:std.num.parse_u64(c.ts[j+2].value) ?? 0,desc:c.ts[j+3].key=="DESC"}
+            }
+            break
+        }
+        continue(j+1)
+    }
+    QFlow {}
+}
+fn qLateFault(p:Problem)->bool {
+    p.runtime && !p.message.is_empty() && !p.keep && !p.rollback && !p.skipped
+}
+fn qValues(mut c:Cursor,s:Session,mut flow:QFlow) -> ResultSet fails {Problem} {
+    let t=Table {name:"",sql:"",cols:[],rows:[]}
+    let rs=ResultSet {}
+    loop (i:i64=1) {
+        need(mut c,"(")?
+        let row=Row {id:i,cells:[]}
+        let skip=flow.skip>0
+        if skip && !s.describe {flow.skip-=1}
+        loop (j:u64=1) {
+            let expr=parseExpr(mut c,t,1,0)?
+            let value=Value {}
+            if !skip && rs.pending.message.is_empty() && !s.describe && (!c.scalar || i==1) {
+                try {value=evalExpr(expr,Row {id:0,cells:[]},s)?} catch {
+                    p=>{if !c.direct || !qLateFault(p) {fail p};rs.pending=p}
+                }
+            }
+            row.cells.push(value)
+            if i==1 { rs.names.push("column$j");rs.declarations.push(expr.decl.clone());rs.collations.push(expr.collate.clone()) }
+            if !eat(mut c,",") { break }
+            continue(j+1)
+        }
+        need(mut c,")")?
+        if rs.names.len()!=row.cells.len() { fail Problem {message:"all VALUES must have the same number of terms"} }
+        if !skip && !s.describe && rs.pending.message.is_empty() && (!c.scalar || i==1) {
+            if s.statementSource!=0 && c.direct {markShellPrint(s.statementSource)}
+            rs.rows.push(row)
+        }
+        if !eat(mut c,",") { break }
+        continue(i+1)
+    }
+    finish(c)?
+    rs
+}
+fn qSetKey(r:Row,seq:Vec<str>) -> str {
+    let k=""
+    for j in 0..r.cells.len() { k.push(qKey(qOrderVal(r.cells[j],seq[j]))) }
+    k
+}
+fn qSetCmp(a:Row,b:Row,seq:Vec<str>) -> std.Ordering {
+    for k in 0..a.cells.len() {
+        let d=compareCollated(a.cells[k],b.cells[k],seq[k])
+        if d!=0 {return d.cmp(0)}
+    }
+    std.Ordering.Equal
+}
+fn qCombine(move left:ResultSet,move right:ResultSet,op:str,merge:bool) -> ResultSet fails {Problem} {
+    if left.names.len()!=right.names.len() {
+        fail Problem {message:"SELECTs to the left and right of $op do not have the same number of result columns"}
+    }
+    let rs=ResultSet {names:left.names,declarations:left.declarations,collations:left.collations}
+    for j in 0..rs.collations.len() {
+        if rs.collations[j]=="" {rs.collations[j]=right.collations[j].clone()}
+    }
+    if op=="UNION ALL" {
+        rs.rows=left.rows
+        for row in move right.rows { rs.rows.push(row) }
+        if merge {
+            let seq=rs.collations.clone()
+            rs.rows.sort_by {a,b=>qSetCmp(a,b,seq)}
+        }
+        return rs
+    }
+    for seq in rs.collations {let _=resolvedCollation(seq)?}
+    let seen=Set.new<str>()
+    let keep=Set.new<str>()
+    for i in 0..right.rows.len() {
+        let r=right.rows[i]
+        let k=qSetKey(r,rs.collations)
+        if seen.insert(k) && op=="UNION" { rs.rows.push(r.clone()) }
+    }
+    for i in 0..left.rows.len() {
+        let r=left.rows[i]
+        let k=qSetKey(r,rs.collations)
+        if seen.contains(k)==(op=="INTERSECT") && keep.insert(k) { rs.rows.push(r.clone()) }
+    }
+    let seq=rs.collations.clone()
+    rs.rows.sort_by {a,b=>qSetCmp(a,b,seq)}
+    rs
+}
+fn qCompoundTail(mut c:Cursor,move rs:ResultSet,alias:Map<str,u64>,s:Session,pending:Problem,merge:bool,flow:QFlow) -> ResultSet fails {Problem} {
+    let plan=QPlan {}
+    if eat(mut c,"ORDER") {
+        need(mut c,"BY")?
+        loop (i:u64=1) {
+            let tok=c.ts[c.at].clone()
+            let idx=rs.names.len()
+            if tok.tag==4 && !tok.value.contains(".") {
+                let x=std.num.parse_u64(tok.value) ?? 0
+                if x<1 || x>rs.names.len() { fail Problem {message:"${qOrdinal(i)} ORDER BY term out of range - should be between 1 and ${rs.names.len()}"} }
+                idx=x-1
+                c.at=c.at+1
+            } else {
+                let start=c.at
+                loop (k:u64=start) {
+                    let key=c.ts[k].key
+                    if k+1==c.ts.len() || key=="ASC" || key=="DESC" || key=="NULLS" || key=="COLLATE" || key=="LIMIT" || key=="," { c.at=k; break }
+                    if key=="(" { continue(qClose(c,k)?+1) }
+                    continue(k+1)
+                }
+                if c.at>start {
+                    let name=if c.at==start+1 {tok.value.clone()} else {c.sql[tok.start..c.ts[c.at-1].end].clone()}
+                    idx=alias.get(upper(name)) ?? rs.names.len()
+                }
+                if idx>=rs.names.len() { fail Problem {message:"${qOrdinal(i)} ORDER BY term does not match any column in the result set"} }
+            }
+            plan.sorts.push(qSortSuffix(mut c,Expr {op:"COL",index:idx,collate:rs.collations[idx].clone()})?)
+            if !eat(mut c,",") { break }
+            continue(i+1)
+        }
+    }
+    if flow.limited && peek(c)=="LIMIT" {
+        // qFlow already parsed this tail. Do not evaluate its expressions twice.
+        c.at=c.ts.len()-1
+        plan.skip=flow.skip
+        plan.limit=flow.limit
+    } else {qTail(mut c,mut plan,s)?}
+    if c.scalar && plan.limit>1 {plan.limit=1}
+    let items:Vec<QItem> = []
+    for r in move rs.rows {
+        let item=QItem {row:r}
+        item.row.id=items.len().to_i64()+1
+        for sort in plan.sorts { item.keys.push(qOrderVal(item.row.cells[sort.expr.index],sort.collate)) }
+        items.push(item)
+    }
+    let late=Problem {message:""}
+    if !pending.message.is_empty() && plan.limit!=0 {
+        if flow.stop>0 && !merge && !plan.sorts.is_empty() {
+            items.sort_by {a,b=>qOrder(a,b,plan.sorts)}
+            let prefix:Vec<QItem> = []
+            for item in move items {
+                let last=item.row.id==flow.stop.to_i64()
+                prefix.push(item)
+                if last {break}
+            }
+            items=prefix
+        }
+        let barrier=merge || (!plan.sorts.is_empty() && flow.stop==0)
+        if barrier || items.len()<=plan.skip || items.len()-plan.skip<plan.limit {
+            late=pending.clone()
+            late.names=rs.names.clone()
+            if barrier || !c.direct || items.len()<=plan.skip {fail late}
+        }
+    }
+    let result=qFinish(items,rs.names,plan)
+    result.pending=late
+    result.declarations=rs.declarations
+    result.collations=rs.collations
+    result
+}
+fn qCompound(mut c:Cursor,db:Database,s:Session,depth:u64)->ResultSet fails {Problem} {
+    if depth>40 { fail Problem {message:"parser stack overflow"} }
+    if peek(c)=="WITH" {return runQuery(mut c,db,s,depth+1)?}
+    let rs=ResultSet {}
+    let alias=Map.new<str,u64>()
+    let start=c.at
+    let flow=QFlow {}
+    let op=""
+    let merge=false
+    let pending=Problem {message:""}
+    let misplaced=""
+    let n:u64=0
+    loop (k:u64=start) {
+        let key=c.ts[k].key.clone()
+        if key=="(" { continue(qClose(c,k)?+1) }
+        let sep=key=="UNION" || key=="EXCEPT" || key=="INTERSECT"
+        if op=="" && (key=="ORDER" || key=="LIMIT") && misplaced=="" { misplaced=if key=="ORDER" {"ORDER BY"} else {"LIMIT"} }
+        if sep && misplaced!="" { fail Problem {message:"$misplaced clause should come after $key not before"} }
+        if !sep && k+1<c.ts.len() && (op=="" || (key!="ORDER" && key!="LIMIT")) { continue(k+1) }
+        if op=="" && !sep { return qSimple(mut c,db,s,depth,mut flow)? }
+        if n==0 && key=="UNION" && c.ts[k+1].key=="ALL" {
+            flow=try {qFlow(c,k,s)?} catch {_=>QFlow {}}
+        }
+        flow.ordered=false
+        n=n+1
+        if n>500 { fail Problem {message:"too many terms in compound SELECT"} }
+        let part=qSlice(c,start,k)
+        // Keep a successful prefix locally until the compound tail determines
+        // whether it can be delivered. Bind later arms even after a fault.
+        part.direct=true
+        let state=s.clone()
+        if !pending.message.is_empty() && flow.stop==0 {state.describe=true}
+        let arm=try {qSimple(mut part,db,state,depth,mut flow)?} catch {p=>{
+            if !qLateFault(p) || p.names.is_empty() {fail p}
+            let shape=ResultSet {names:p.names.clone(),pending:p}
+            for j in 0..shape.names.len() {shape.collations.push("");shape.declarations.push("")}
+            shape
+        }}
+        if pending.message.is_empty() {
+            pending=arm.pending.clone()
+            if !pending.message.is_empty() && flow.ordered && !arm.rows.is_empty() {flow.stop=rs.rows.len()+arm.rows.len()}
+        } else if !arm.pending.message.is_empty() {flow.stop=0}
+        if c.ts[start].key=="SELECT" {
+            let i=start+1
+            if c.ts[i].key=="DISTINCT" || c.ts[i].key=="ALL" {i+=1}
+            let col:u64=0
+            loop (j:u64=i) {
+                if j>=k || c.ts[j].key=="FROM" || col>=arm.names.len() {break}
+                if c.ts[j].key=="(" {continue(qClose(c,j)?+1)}
+                if j==i && (c.ts[j].tag==1 || c.ts[j].tag==3) {
+                    let qualified=j+2<k && c.ts[j+1].key=="."
+                    let pos=if qualified {j+2} else {j}
+                    let follow=c.ts[pos+1].key
+                    if precedence(follow)==0 && follow!="(" {
+                        let name=upper(c.ts[pos].value)
+                        if !alias.contains(name) {alias.insert(name.clone(),col)}
+                        if qualified {
+                            let full="${upper(c.ts[j].value)}.$name"
+                            if !alias.contains(full) {alias.insert(full,col)}
+                        }
+                    }
+                }
+                if c.ts[j].key=="," {i=j+1;col+=1}
+                continue(j+1)
+            }
+        }
+        for j in 0..arm.names.len() {
+            let title=upper(arm.names[j])
+            if !alias.contains(title) { alias.insert(title,j) }
+        }
+        if op=="" { rs=arm } else { if op!="UNION ALL" {merge=true}; rs=qCombine(rs,arm,op,merge)? }
+        c.at=k
+        if !sep { break }
+        c.at=k+1
+        op=key.clone()
+        if key=="UNION" && eat(mut c,"ALL") { op="UNION ALL" }
+        start=c.at
+        continue(start)
+    }
+    if merge && s.statementSource!=0 && c.direct {
+        // A set operation collects all inputs before emitting its first row.
+        let _=std.hot.try_with_box_mut<StatementRandom,bool>(s.statementSource,|mut stream|{
+            stream.prints.stops=[]
+            true
+        })
+    }
+    qCompoundTail(mut c,rs,alias,s,pending,merge,flow)?
+}

@@ -1,0 +1,291 @@
+namespace bloodlite
+
+fn releaseOverflow(image:[u8],width:u64,head:u64,mut free:Vec<u64>) -> str {
+    let next=head
+    while next!=0 {
+        if next<2 || next>image.len()/width || free.len()>=image.len()/width {return "invalid overflow page"}
+        free.push(next)
+        next=be(image,(next-1)*width,4)
+    }
+    ""
+}
+
+// A selective delete can free multiple trunks without clearing the leaf
+// containing its row. Follow the deleted cells in rowid order and leave
+// surviving chains available for the physical layout pass.
+fn releaseRemovedOverflow(image:[u8],width:u64,encoding:u64,t:Table,before:Table,mut free:Vec<u64>,mut pending:Vec<u64>) -> str fails {std.Malformed} {
+    let base=(t.root-1)*width
+    if image[base]!=13 {return ""}
+    let page=image[base..base+width]
+    let cells:Vec<PageCell> = []
+    let blocks:Vec<FreeBlock> = []
+    let error=inspect_leaf(page,0,mut cells,mut blocks)?
+    if error!="" {return error}
+    let spilled=false
+    for c in cells {if c.spilled {spilled=true;break}}
+    if !spilled {return ""}
+    let present=Map.new<i64,u64>()
+    for i in 0..t.rows.len() {present.insert(t.rows[i].id,i)}
+    let original=Map.new<i64,u64>()
+    for i in 0..before.rows.len() {original.insert(before.rows[i].id,i)}
+    for c in cells {
+        if !c.spilled {continue}
+        let at=present.get(c.key) ?? t.rows.len()
+        if at<t.rows.len() {
+            let r=t.rows[at]
+            let previous=original.get(c.key) ?? before.rows.len()
+            if previous>=before.rows.len() {continue}
+            let previousRow=before.rows[previous]
+            let equal=r.cells.len()==previousRow.cells.len()
+            if equal {
+                for j in 0..r.cells.len() {
+                    let x=r.cells[j]
+                    let y=previousRow.cells[j]
+                    if x.kind!=y.kind || x.num!=y.num || x.text!=y.text || x.real.to_bits()!=y.real.to_bits() {equal=false;break}
+                }
+            }
+            if equal {continue}
+            let serial=std.bytes.Bytes.new()
+            let overflow=std.bytes.Bytes.new()
+            let none=std.bytes.Bytes.new()
+            let packed=pack_record(encoding,width,r,t.cols,mut serial,mut overflow,none)
+            if packed!="" {return packed}
+            if overflow.len()>0 {
+                // A new overflow chain is allocated before the old cell
+                // releases its chain. Keep those pages out of the pool.
+                let err=releaseOverflow(image,width,be(page,c.pos+c.size-4,4),mut pending)
+                if err!="" {return err}
+                continue
+            }
+        }
+        let msg=releaseOverflow(image,width,be(page,c.pos+c.size-4,4),mut free)
+        if msg!="" {return msg}
+    }
+    ""
+}
+
+// Visit child pages in key order. Child and overflow pages are released
+// before the page containing the pointer, matching a b-tree clear.
+fn releaseChildren(image:[u8],width:u64,n:u64,mut free:Vec<u64>,depth:u64) -> str fails {std.Malformed} {
+    if depth>64 || n<2 || n>image.len()/width {return "invalid tree reference"}
+    let page=image[(n-1)*width..n*width]
+    let branch=page[0]==2 || page[0]==5
+    let cells:Vec<PageCell> = []
+    let blocks:Vec<FreeBlock> = []
+    let error=inspect_leaf(page,0,mut cells,mut blocks)?
+    if error!="" {return error}
+    for c in cells {
+        if branch {
+            let child=be(page,c.pos,4)
+            let msg=releaseChildren(image,width,child,mut free,depth+1)?
+            if msg!="" {return msg}
+            free.push(child)
+        }
+        if c.spilled {
+            let msg=releaseOverflow(image,width,be(page,c.pos+c.size-4,4),mut free)
+            if msg!="" {return msg}
+        }
+    }
+    if branch {
+        let child=be(page,8,4)
+        let msg=releaseChildren(image,width,child,mut free,depth+1)?
+        if msg!="" {return msg}
+        free.push(child)
+    }
+    ""
+}
+fn collectFreed(mut db:Database,old:Database,prior:[u8],mut cleared:Vec<u64>,mut pending:Vec<u64>) -> str fails {std.Malformed} {
+    if db.pageSize!=old.pageSize || db.encoding!=old.encoding {return ""}
+    let width=db.pageSize
+    if db.freepages.len()>old.freepages.len() {
+        let freed=old.freepages.clone()
+        for i in old.freepages.len()..db.freepages.len() {
+            let n=db.freepages[i]
+            let msg=releaseChildren(prior,width,n,mut freed,0)?
+            if msg!="" {return msg}
+            freed.push(n)
+        }
+        db.freepages=freed
+    }
+    for t in db.tables {
+        if t.root<2 {continue}
+        let at=tableIndex(old,t.name)
+        if at>=old.tables.len() || t.root!=old.tables[at].root || old.tables[at].rows.is_empty() {continue}
+        if !t.rows.is_empty() {
+            if !t.without && t.rows.len()<=old.tables[at].rows.len() && old.pages>2 && old.tables[at].sql==t.sql {
+                let error=releaseRemovedOverflow(prior,width,db.encoding,t,old.tables[at],mut db.freepages,mut pending)?
+                if error!="" {return error}
+            }
+            continue
+        }
+        cleared.push(t.root)
+        for obj in old.objects {
+            if obj.kind=="index" && same(obj.tbl,t.name) {cleared.push(obj.root)}
+        }
+    }
+    for root in cleared {
+        for obj in mut db.objects {
+            if obj.root==root {obj.physical=[]}
+        }
+        let msg=releaseChildren(prior,width,root,mut db.freepages,0)?
+        if msg!="" {return msg}
+    }
+    if db.freepages.len()>old.freepages.len() {splitFreeList(mut db,old.freepages.len())}
+    ""
+}
+
+// Locate links in the packed image before moving any page bodies. The row
+// field records a parent b-tree page. For overflow links it is zero, and
+// priority records how many bytes of that page belong to the payload.
+fn growthPlan(image:[u8],width:u64,root:u64,oldCount:u64,depth:u64,mut events:Vec<IndexAllocation>) -> str fails {std.Malformed} {
+    if depth>64 || root==0 || (root==1 && depth!=0) || root>image.len()/width {return "invalid tree reference"}
+    let base=(root-1)*width
+    let page=image[base..base+width]
+    let h=if root==1 {100u64} else {0u64}
+    let branch=page[h]==5 || page[h]==2
+    let cells:Vec<PageCell> = []
+    let blocks:Vec<FreeBlock> = []
+    let msg=inspect_leaf(page,h,mut cells,mut blocks)?
+    if msg!="" {return msg}
+    for i in 0..cells.len()+1 {
+        if branch {
+            let at=if i==cells.len() {base+h+8} else {base+cells[i].pos}
+            let no=be(image,at,4)
+            if no>oldCount {events.push(IndexAllocation {page:no,slot:at,row:root,priority:i})}
+            let error=growthPlan(image,width,no,oldCount,depth+1,mut events)?
+            if error!="" {return error}
+        }
+        if i==cells.len() || !cells[i].spilled {continue}
+        let cursor=cells[i].pos+if branch {4u64} else {0u64}
+        let size=read_var(page,mut cursor)?
+        let remaining=size-payloadBytes(width,size,page[h]!=13)
+        let at=base+cells[i].pos+cells[i].size-4
+        while remaining>0 {
+            let no=be(image,at,4)
+            if no<2 || no>image.len()/width {return "invalid overflow page"}
+            let used=std.num.min(remaining,width-4)
+            if no>oldCount {events.push(IndexAllocation {page:no,slot:at,row:0,priority:used+4})}
+            remaining-=used
+            at=(no-1)*width
+        }
+    }
+    ""
+}
+
+// The packer reserves free page numbers. Replace appended pages with
+// these slots in allocation order and repair each original pointer.
+fn recycleGrowth(mut db:Database,prior:[u8],mut dst:std.bytes.Bytes) -> str {
+    if db.freepages.is_empty() || dst.len()<=prior.len() {return ""}
+    let roots:Vec<u64> = []
+    for t in db.tables {roots.push(t.root)}
+    for o in db.objects {if o.kind=="index" {roots.push(o.root)}}
+    recycleTreePages(mut db,prior,mut dst,roots)
+}
+
+fn recycleTreePages(mut db:Database,prior:[u8],mut dst:std.bytes.Bytes,roots:Vec<u64>) -> str {
+    recycleTreePagesAt(mut db,prior,mut dst,roots,1)
+}
+
+fn recycleTreePagesAt(mut db:Database,prior:[u8],mut dst:std.bytes.Bytes,roots:Vec<u64>,catalogParent:u64) -> str {
+    let width=db.pageSize
+    if db.freepages.is_empty() || dst.len()<=prior.len() {return ""}
+    let oldCount=prior.len()/width
+    let events:Vec<IndexAllocation> = []
+    for root in roots {
+        if root==0 || root>oldCount {return ""}
+        let msg=growthPlan(dst,width,root,oldCount,0,mut events) ?? "invalid page during allocation"
+        if msg!="" {return msg}
+    }
+    if events.len()!=(dst.len()-prior.len())/width {return ""}
+    events.sort_by {a,b=>a.page.cmp(b.page)}
+    let assigned:Vec<u64> = []
+    let newSize=oldCount
+    let frames=std.bytes.Bytes.new()
+    let offsets=Map.new<u64,u64>()
+    for i in 0..events.len() {
+        let item=events[i]
+        let index=item.row!=0 && dst.byte((item.row-1)*width)==2
+        let chosen:u64=0
+        if db.freepages.is_empty() {
+            newSize+=1
+            chosen=newSize
+        } else {
+            let near=if item.priority==0 {item.row} else {0u64}
+            // The first auto-vacuum overflow page prefers the lowest
+            // available leaf. Later links prefer their predecessor.
+            if item.row==0 && db.autoVac!=0 {near=1}
+            if item.row==0 && item.slot%width==0 {
+                let previous=item.slot/width+1
+                near=if previous>oldCount && previous-oldCount<=assigned.len() {assigned[previous-oldCount-1]} else {previous}
+            }
+            // A catalog split starts allocation near the first leaf
+            // in the participating three-sibling window. Each further
+            // allocation follows the preceding newly assigned frame.
+            if catalogParent!=0 && item.row==catalogParent && item.priority>0 && dst.byte(100)==5 {
+                let base=(catalogParent-1)*width
+                let h=if catalogParent==1 {100u64} else {0u64}
+                let first=if item.priority>3 {item.priority-3} else {0u64}
+                let slot=be(dst,base+h+12+2*first,2)
+                near=be(dst,base+slot,4)
+                for j in 0..i {if events[j].row==catalogParent {near=assigned[j]}}
+            }
+            if index && item.priority>0 {
+                near=item.row
+                for j in 0..i {if events[j].row==item.row {near=assigned[j]}}
+            }
+            let head=activeTrunk(db)
+            let trunk=db.freepages[head]
+            let base=(trunk-1)*width
+            let iFree=closestPage(db,near)
+            chosen=reservePage(mut db,near)
+            if chosen==trunk {
+                if db.clearMode==0 || item.row==0 {
+                    offsets.insert(chosen,frames.len())
+                    frames.push_bytes(dst.view_range(base,base+width))
+                }
+            } else {
+                dst.put_u32_be(base+4,(db.freepages.len()-head-1).to_u32())
+                if iFree<db.freepages.len() {dst.put_u32_be(base+4+4*(iFree-head),db.freepages[iFree].to_u32())}
+            }
+        }
+        assigned.push(chosen)
+    }
+    // Keep the original frame for each allocation. Sorting sibling page
+    // numbers moves the frame, including unused bytes, to the new slot.
+    let taken=assigned.clone()
+    // A balancing pass sorts the page numbers of sibling index pages.
+    for root in roots {
+        if dst.byte((root-1)*width)!=2 {continue}
+        let siblings:Vec<u64> = []
+        for i in 0..events.len() {if events[i].row==root {siblings.push(assigned[i])}}
+        siblings.sort_by {a,b=>a.cmp(b)}
+        let j:u64=0
+        for i in 0..events.len() {
+            if events[i].row==root {assigned[i]=siblings[j];j+=1}
+        }
+    }
+    // A link itself can be inside an overflow or interior page to move.
+    for i in 0..events.len() {dst.put_u32_be(events[i].slot,assigned[i].to_u32())}
+    let source=std.bytes.Bytes.new()
+    source.push_bytes(dst.view_range(prior.len(),dst.len()))
+    for i in 0..events.len() {
+        let to=(assigned[i]-1)*width
+        let from=(events[i].page-oldCount-1)*width
+        let frame=offsets.get(taken[i]) ?? frames.len()
+        if frame<frames.len() {
+            dst.copy_from_slice(to,frames,frame,width)
+            if events[i].row==0 {
+                dst.copy_from_slice(to,source,from,events[i].priority)
+                continue
+            }
+            let header=if source.byte(from)==2 || source.byte(from)==5 {12u64} else {8u64}
+            let end=header+2*be(source,from+3,2)
+            let top=contentTop(source,from)
+            dst.copy_from_slice(to,source,from,end)
+            dst.copy_from_slice(to+top,source,from+top,width-top)
+        } else {dst.copy_from_slice(to,source,from,width)}
+    }
+    dst.truncate(newSize*width)
+    dst.put_u32_be(28,newSize.to_u32())
+    emitFree(db,mut dst)
+}

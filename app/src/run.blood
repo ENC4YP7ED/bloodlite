@@ -1,0 +1,878 @@
+namespace bloodlite
+struct Engine {
+    evalTarget:u64=std.u64.MAX,evalMutation:bool=false
+    registeredModules:Vec<str> = []
+    keysOnly:bool=false
+    deferredDeletes:Vec<u64> = []
+    nativeText:bool=false,crlfOn:bool=false,echo:bool=false
+    mounts:Vec<Mounted> = [],mountsEnabled:bool=false,requestPath:str=""
+    outputMount:u64=0, outputOnce:bool=false,outputHandled:bool=false
+    rawPlan:bool=false
+    capture:bool=false, result:ResultSet=ResultSet {}
+    db:Database=Database { tables:[] }
+    state:Session=Session {}
+    shell:ShellConfig=ShellConfig {}
+    shellStatus:i64=0,tempOpened:bool=false
+    checks:ShellCheckState=ShellCheckState {}
+    prompt:ShellPrompt=ShellPrompt {}
+    opt:Status=Status {}
+    data:std.bytes.Bytes
+    snapshot:std.bytes.Bytes, snapshotGaps:Vec<TxGap> = []
+    log:std.bytes.Bytes=std.bytes.Bytes.new(),walBase:std.bytes.Bytes=std.bytes.Bytes.new()
+    priorCheckpoint:i64=0, walDirty:Vec<bool> = []
+    markers:Vec<Marker> = []
+    aux:Vec<AttachedDb> = [AttachedDb {name:"temp"}], priorAux:Vec<AttachedDb> = []
+    opened:bool=false,parameterTable:bool=false
+    displayChanges:bool=false,startup:bool=false,mainPath:str="",displayPath:str="",memoryOnly:bool=false
+    tx:bool=false, dirty:bool=false, saved:bool=false
+    out:std.bytes.Bytes=std.bytes.Bytes.new(), errors:str="", halt:bool=false
+}
+struct Marker { checks:Vec<ForeignTouch> = [],aux:Vec<AttachedDb> = [],name:str, image:std.bytes.Bytes, dirty:bool, outer:bool }
+// The pager already knows the complete extent of each rollback image.
+// Copy it once, including page padding, reserved bytes and any free blocks.
+fn txImage(data:std.bytes.Bytes) -> std.bytes.Bytes {
+    data.clone()
+}
+// Fresh b-trees can have several KiB of unused space per page. Store the
+// exact nonzero regions of sparse images, retaining every byte of the page
+// directory and payload. The page header only nominates a candidate gap.
+// Verify all its bytes before eliding it, so even stale free space survives.
+struct TxGap {start:u64,end:u64}
+fn captureTx(mut eng:Engine) {
+    // The rowid-only reader accepted only tightly packed table pages.
+    // Keep an exact full snapshot instead of packing the remaining gaps
+    // and expanding a second full image on rollback.
+    if eng.keysOnly {eng.snapshot=txImage(eng.data);return}
+    let width=eng.db.pageSize
+    let size=eng.data.len()
+    let skip:u64=0
+    if !eng.db.wal && width>=512 && size%width==0 && size/width<=64 {
+        let data=eng.data.view_of()
+        for i in 0..size/width {
+            let at=i*width+if i==0 {100} else {0}
+            if data[at]!=13 && data[at]!=10 {continue}
+            let start=at+8+be(data,at+3,2)*2
+            let end=i*width+contentTop(data,at)
+            if start+1024>end || end>(i+1)*width || data[start]!=0 {continue}
+            // Two overlapping slices are equal iff all bytes are identical.
+            if !std.bytes.eq(data[start..end-1],data[start+1..end]) {continue}
+            eng.snapshotGaps.push(TxGap {start,end})
+            skip+=end-start
+        }
+    }
+    if skip==0 {eng.snapshot=txImage(eng.data);return}
+    eng.snapshot.resize(size-skip,0)
+    let off:u64=0
+    let pos:u64=0
+    for g in eng.snapshotGaps {
+        eng.snapshot.copy_from_slice(pos,eng.data,off,g.start-off)
+        pos+=g.start-off
+        off=g.end
+    }
+    if off<size {eng.snapshot.copy_from_slice(pos,eng.data,off,size-off)}
+}
+fn originalTx(eng:Engine) -> std.bytes.Bytes {
+    if eng.snapshotGaps.is_empty() {return txImage(eng.snapshot)}
+    let size=eng.snapshot.len()
+    for g in eng.snapshotGaps {size+=g.end-g.start}
+    let data=std.bytes.Bytes.zeroed(size)
+    let off:u64=0
+    let pos:u64=0
+    for g in eng.snapshotGaps {
+        data.copy_from_slice(off,eng.snapshot,pos,g.start-off)
+        pos+=g.start-off
+        off=g.end
+    }
+    if off<size {data.copy_from_slice(off,eng.snapshot,pos,size-off)}
+    data
+}
+fn expandTx(mut eng:Engine) {
+    if eng.snapshotGaps.is_empty() {return}
+    eng.snapshot=originalTx(eng)
+    eng.snapshotGaps=[]
+}
+fn beginTx(mut eng:Engine) fails { Problem } {
+    openTx(mut eng,false)?
+}
+// Only the private in-memory driver may delay the main snapshot. The
+// transaction and attached state are active immediately either way.
+fn openTx(mut eng:Engine,delayImage:bool) fails { Problem } {
+    if eng.tx { fail Problem {message:"cannot start a transaction within a transaction",runtime:true} }
+    // Until the temp schema is opened, restoreAttached can synthesize
+    // its original empty state just as it does for a new attachment.
+    if eng.aux.len()!=1 || eng.tempOpened || !eng.aux[0].db.tables.is_empty() || !eng.aux[0].db.objects.is_empty() || eng.aux[0].db.cookie!=0 {
+        eng.priorAux=eng.aux.clone()
+    }
+    eng.tx=true
+    if !delayImage {captureTx(mut eng)}
+    eng.dirty=false
+}
+fn finishTx(mut eng:Engine,roll:bool) fails { Problem } {
+    if !eng.tx {
+        let word=if roll {"rollback"} else {"commit"}
+        fail Problem {message:"cannot $word - no transaction is active",runtime:true}
+    }
+    if roll || eng.db.wal || eng.state.fk || eng.db.autoVac==1 {
+        finalizeTx(mut eng,roll)?
+    } else if eng.dirty {eng.saved=true}
+    eng.state.settings.deferFk=false
+    if !eng.db.fkChecks.is_empty() {eng.db.fkChecks=[]}
+    if !eng.priorAux.is_empty() {eng.priorAux=[]}
+    if !eng.walDirty.is_empty() {eng.walDirty=[]}
+    eng.tx=false
+    eng.dirty=false
+    for j in 0..eng.aux.len() {
+        if eng.aux[j].dirty {eng.aux[j].dirty=false}
+        if !roll && eng.aux[j].mount!=0 {syncMounted(mut eng,j)}
+    }
+    // A dense snapshot may share the live page buffer. Release that
+    // reference, but keep small, independent sparse journals for reuse.
+    if eng.snapshotGaps.is_empty() || eng.snapshot.len()>65536 {
+        eng.snapshot=std.bytes.Bytes.new()
+    } else {eng.snapshot.clear()}
+    eng.snapshotGaps.clear()
+    if !eng.markers.is_empty() {eng.markers=[]}
+}
+fn finalizeTx(mut eng:Engine,roll:bool) fails {Problem} {
+    if roll || eng.db.wal {expandTx(mut eng)}
+    if roll {
+        if !(rollbackLeaves(mut eng) ?? false) {
+            let db=Database {tables:[]}
+            let msg=decode(eng.snapshot.view_of(),mut db)
+            if msg!="" { fail Problem {message:msg,runtime:true} }
+            if db.cookie==eng.db.cookie {qsRetainLoaded(eng.db,mut db)}
+            eng.db=db
+        }
+        let prior=eng.priorAux.clone()
+        restoreAttached(mut eng,prior,false)?
+        eng.data=std.mem.replace(mut eng.snapshot,std.bytes.Bytes.new())
+    } else if !eng.dirty && eng.state.fk && !eng.db.fkChecks.is_empty() {
+        let _=foreignViolations(eng.db,true,"",true)?
+    } else if eng.dirty {
+        if eng.state.fk {let _=foreignViolations(eng.db,true,"",true)?}
+        if eng.db.autoVac==1 {
+            let msg=trimVacuum(mut eng.db,mut eng.data,eng.db.freepages.len())
+            if msg!="" {fail Problem {message:msg,runtime:true}}
+        }
+        if eng.db.wal {appendCommit(mut eng.log,mut eng.walBase,eng.snapshot.view_of(),eng.data.view_of(),eng.db.pageSize,eng.state.nowMs,eng.walDirty)?
+            autoCheckpoint(mut eng)?
+        }
+        eng.saved=true
+    }
+}
+// A statement journal restores the pages, while the outer transaction
+// still commits its write counter unless the whole transaction rolls back.
+fn retainWriteCounter(mut eng:Engine) {
+    if !eng.tx || eng.dirty || eng.db.wal || eng.data.len()<100 {return}
+    eng.dirty=true
+    // A private memory database has no file change counter to advance.
+    // Preserve the restored header, even after an aborted write.
+    if eng.memoryOnly {return}
+    eng.db.changes=(eng.db.changes+1)%4294967296
+    eng.data.put_u32_be(24,eng.db.changes.to_u32())
+    eng.data.put_u32_be(92,eng.db.changes.to_u32())
+}
+fn transactions(mut c:Cursor,mut eng:Engine) -> bool fails { Problem } {
+    if eat(mut c,"BEGIN") {
+        let _=eat(mut c,"DEFERRED") || eat(mut c,"IMMEDIATE") || eat(mut c,"EXCLUSIVE")
+        if eat(mut c,"TRANSACTION") && !done(c) {let _=ident(mut c)?}
+        finish(c)?
+        beginTx(mut eng)?
+        return true
+    }
+    if eat(mut c,"SAVEPOINT") {
+        let name=ident(mut c)?
+        finish(c)?
+        let outer= !eng.tx
+        if outer {beginTx(mut eng)?}
+        let image=txImage(eng.data)
+        eng.markers.push(Marker {checks:eng.db.fkChecks.clone(),aux:eng.aux.clone(),name,image,dirty:eng.dirty,outer})
+        return true
+    }
+    let roll=eat(mut c,"ROLLBACK")
+    let release=eat(mut c,"RELEASE")
+    if !roll && !release && !eat(mut c,"COMMIT") && !eat(mut c,"END") { return false }
+    if !release && eat(mut c,"TRANSACTION") && !done(c) && peek(c)!="TO" {let _=ident(mut c)?}
+    if release || (roll && eat(mut c,"TO")) {
+        let _=eat(mut c,"SAVEPOINT")
+        let name=ident(mut c)?
+        finish(c)?
+        let j=eng.markers.len()
+        while j>0 && !same(eng.markers[j-1].name,name) {j-=1}
+        if j==0 {fail Problem {message:"no such savepoint: $name",runtime:true}}
+        if roll {
+            let db=Database {tables:[]}
+            let msg=decode(eng.markers[j-1].image.view_of(),mut db)
+            if msg!="" {fail Problem {message:msg,runtime:true}}
+            if db.cookie==eng.db.cookie {qsRetainLoaded(eng.db,mut db)}
+            eng.db=db
+            eng.db.fkChecks=eng.markers[j-1].checks.clone()
+            let prior=eng.markers[j-1].aux.clone()
+            restoreAttached(mut eng,prior,true)?
+            eng.data=txImage(eng.markers[j-1].image)
+            // A savepoint restores pages, but a write transaction remains open.
+            // Retain its pending change counter even when all row edits were undone.
+            let wrote=eng.dirty
+            eng.dirty=eng.markers[j-1].dirty
+            if wrote && eng.db.wal {eng.dirty=true} else if wrote {retainWriteCounter(mut eng)}
+        } else if eng.markers[j-1].outer {finishTx(mut eng,false)?;return true}
+        else { j-=1 }
+        while eng.markers.len()>j { let _=eng.markers.pop() ?? Marker {name:"",image:std.bytes.Bytes.new(),dirty:false,outer:false} }
+        return true
+    }
+    finish(c)?
+    finishTx(mut eng,roll)?
+    true
+}
+fn applyCore(mut c:Cursor,mut eng:Engine) fails { Problem } {
+    if !eng.db.pendingExpiry.is_empty() {expirySchema(c,mut eng)?}
+    if peek(c)=="PRAGMA" || peek(c)=="SELECT" || peek(c)=="WITH" {observeModules(c,mut eng)}
+    if !eng.state.settings.deferFk || eng.tx || eng.state.describe || !fkReadTransaction(c,eng.db) {
+        executeCore(mut c,mut eng)?
+        return
+    }
+    try {executeCore(mut c,mut eng)?}
+    catch {p=>{
+        // Name resolution/syntax errors precede execution, so they cannot
+        // close a read transaction. Runtime failures do close one.
+        if p.runtime {eng.state.settings.deferFk=false}
+        fail p
+    }}
+    eng.state.settings.deferFk=false
+}
+// A read-only write still binds its targets before SQLite starts the VM.
+// Describe in detached state so a name error leaves changes() untouched.
+fn readonlyDml(c:Cursor,db:Database,mut session:Session) fails {Problem} {
+    let source=c.clone()
+    let schema=db.clone()
+    let state=session
+    state.queryOnly=false
+    state.describe=true
+    let result=ResultSet {names:[]}
+    try {let _=executeWrite(mut source,mut schema,mut state,mut result,0)?}
+    catch {p=>{if !p.runtime {fail p}}}
+    session.changes=0
+}
+fn executeCore(mut c:Cursor,mut eng:Engine) fails { Problem } {
+    if std.os.target_os()!=3u8 && eng.state.hostSource!=0 && eng.state.hostSource!=std.u64.MAX {diskNamespace(eng)}
+    if eat(mut c,".") { dotCmd(mut c,mut eng)?; return }
+    if eat(mut c,"EXPLAIN") {
+        if peek(c)=="SELECT" || peek(c)=="INSERT" || peek(c)=="REPLACE" || peek(c)=="UPDATE" || peek(c)=="DELETE" {
+            let code=if peek(c)=="SELECT" {explainCode(mut c,eng.db,eng.state)?} else if peek(c)=="UPDATE" || peek(c)=="DELETE" {bcMutation(mut c,eng.db,eng.state)?} else {bcInsert(mut c,eng.db,eng.state)?}
+            if eng.rawPlan || eng.capture {
+                let rows=bcRows(code)
+                emitResult(mut eng,move rows)?
+            } else {eng.out.push_str(bcListing(code))}
+            return
+        }
+        need(mut c,"QUERY")?;need(mut c,"PLAN")?
+        if eng.rawPlan || eng.capture {
+            let result=qnRaw(mut c,eng.db,eng.state)?
+            emitResult(mut eng,move result)?
+        } else {eng.out.push_str(qExplain(mut c,eng.db,eng.state)?)}
+        return
+    }
+    if (peek(c)=="SELECT" || peek(c)=="VALUES" || peek(c)=="WITH") &&
+       !eng.state.describe && !eng.state.evalSnapshot && eng.state.digestCalls==0 && (hasTryEval(c) || (eng.state.settings.trusted && usesStoredView(c,eng.db))) {
+        let read=true
+        if peek(c)=="WITH" {
+            let outer=Statement {source:c.clone()}
+            read=outer.is_readonly()
+        }
+        if read {
+            c.direct=true
+            let rs=queryWithEval(mut c,mut eng)?
+            emitResult(mut eng,move rs)?
+            return
+        }
+    }
+    if peek(c)=="SELECT" || peek(c)=="VALUES" {
+        if peek(c)=="SELECT" {
+            if !eng.capture {
+                let direct=literalProjection(c)
+                if direct is .Some(rowset) {
+                    c.at=c.ts.len()-1
+                    emitResult(mut eng,move rowset)?
+                    return
+                }
+            }
+            let scanned=try {directAggregates(c,eng.db,eng.state)?} catch {_=>.None}
+            if scanned is .Some(rs) {
+                c.at=c.ts.len()-1
+                emitResult(mut eng,move rs)?
+                return
+            }
+        }
+        c.direct=true
+        let rs=runQuery(mut c,eng.db,eng.state,0)?
+        emitResult(mut eng,move rs)?
+        return
+    }
+    if peek(c)=="INSERT" || peek(c)=="REPLACE" {checkInsertTarget(c)?}
+    if transactions(mut c,mut eng)? {return}
+    let pragma=eat(mut c,"PRAGMA")
+    if pragma && eat(mut c,"DATABASE_LIST") {
+        finish(c)?
+        let rs=ResultSet {names:["seq","name","file"],rows:[Row {id:1,cells:[intv(0),txt("main"),txt(eng.mainPath)]}]}
+        for k in 0..eng.aux.len() {
+            if k==0 && !eng.tempOpened && eng.aux[k].db.tables.is_empty() && eng.aux[k].db.objects.is_empty() {continue}
+            let no=k.to_i64()+1
+            rs.rows.push(Row {id:no+1,cells:[intv(no),txt(eng.aux[k].name),txt(eng.aux[k].path)]})
+        }
+        emitResult(mut eng,move rs)?
+        return
+    }
+    if pragma && eng.memoryOnly && peek(c)=="JOURNAL_MODE" {
+        let rs=single("journal_mode",txt("memory"))
+        emitResult(mut eng,move rs)?
+        return
+    }
+    if pragma && peek(c)=="WAL_CHECKPOINT" {checkpointPragma(mut c,mut eng)?;return}
+    let compact= !pragma && eat(mut c,"VACUUM")
+    if compact && eng.mountsEnabled && exportCompact(mut c,mut eng)? {return}
+    let stats= !pragma && !compact && eat(mut c,"ANALYZE")
+    let reindex= !pragma && !compact && !stats && eat(mut c,"REINDEX")
+    let withClause=eat(mut c,"WITH")
+    if !pragma && !compact && !stats && !reindex && !withClause && peek(c)!="INSERT" && peek(c)!="UPDATE" && peek(c)!="DELETE" && peek(c)!="CREATE" && peek(c)!="REPLACE" && peek(c)!="DROP" && peek(c)!="ALTER" { fail syntax(c) }
+    if !pragma && !withClause && (eng.opt.readonly!=0 || eng.state.queryOnly) {
+        if !compact && !stats && !reindex && (peek(c)=="INSERT" || peek(c)=="UPDATE" || peek(c)=="REPLACE" || peek(c)=="DELETE") {
+            readonlyDml(c,eng.db,mut eng.state)?
+        }
+        fail Problem {message:"attempt to write a readonly database",runtime:true}
+    }
+    if eng.state.statementSource==0 && !withClause && !pragma && !stats && !compact && !reindex && peek(c)=="INSERT" {
+        if appendBatch(mut c,mut eng) {return}
+        let appended=!hasTryEval(c) && (try {appendSimple(mut c,mut eng)?} catch {_=>false})
+        if appended {return}
+    }
+    if eng.state.statementSource==0 && !withClause && !pragma && !stats && !compact && !reindex && peek(c)=="DELETE" && !hasTryEval(c) {
+        let deleted=try {deleteSimple(mut c,mut eng)?} catch {_=>false}
+        if deleted {return}
+    }
+    if eng.state.statementSource==0 && !withClause && !pragma && !stats && !compact && !reindex && peek(c)=="UPDATE" && !hasTryEval(c) {
+        let updated=try {updateSimple(mut c,mut eng)?} catch {_=>false}
+        if updated {return}
+    }
+    // A failed statement discards its complete candidate, preserving earlier transactions.
+    let mayBeIdentical=peek(c)=="UPDATE"
+    let directInsert=false
+    let candidate=eng.db.clone()
+    let state=eng.state
+    let output=ResultSet {names:[]}
+    let changed=false
+    let clearedStats=std.bytes.Bytes.new()
+    let pending=Problem {message:""}
+    let originalCount=candidate.tables.len()
+    if withClause {
+        readWith(mut c,mut candidate,state,0)?
+        if peek(c)=="SELECT" || peek(c)=="VALUES" {
+            c.direct=true
+            let rs=runQuery(mut c,candidate,state,0)?
+            emitResult(mut eng,move rs)?
+            return
+        }
+        if peek(c)!="UPDATE" && peek(c)!="INSERT" && peek(c)!="REPLACE" && peek(c)!="DELETE" {fail syntax(c)}
+        if (eng.opt.readonly!=0 || eng.state.queryOnly) {readonlyDml(c,candidate,mut eng.state)?;fail Problem {runtime:true,message:"attempt to write a readonly database"}}
+        for j in 0..originalCount {
+            if candidate.tables[j].sql=="" {fail Problem {message:"ambiguous write target in WITH"}}
+        }
+        let target=c.clone()
+        let _=ident(mut target)?
+        if eat(mut target,"OR") {let _=readPolicy(mut target)?}
+        let _=eat(mut target,"INTO") || eat(mut target,"FROM")
+        let name=dbName(mut target)?
+        if tableIndex(eng.db,name)==originalCount {fail Problem {message:"no such table: $name"}}
+    }
+    if state.describe && (compact || stats || reindex) {return}
+    if compact {
+        if state.settings.pendingVacuum>=0 {candidate.autoVac=state.settings.pendingVacuum.to_u64()}
+        vacuum(mut c,mut candidate,eng.tx)?
+        if candidate.blankFormat && eng.data.len()>=100 {candidate.headerEncoding=be(eng.data,56,4)}
+        changed=true
+    }
+    else if reindex {changed=rebuildKeys(mut c,mut candidate)?}
+    else if stats {
+        candidate.clearMode=state.settings.secure
+        changed=analyze(mut c,mut candidate,state.settings.analysis,eng.data.view_of(),mut clearedStats)?
+        if !changed {qsReloadLoaded(mut eng.db)}
+    }
+    else if pragma {
+        let pragmaAt=c.at
+        output=pragImage(mut c,mut candidate,mut state,eng.tx,mut changed,!eng.capture,eng.data.view_of())?
+        // An explicit OFF clears the pending counter, even when the flag
+        // was already off. Existing savepoints preserve their own counters.
+        if eng.tx && !state.settings.deferFk && !eng.db.fkChecks.is_empty() {
+            for j in pragmaAt..c.at {
+                if same(c.ts[j].value,"defer_foreign_keys") && (c.ts[j+1].key=="=" || c.ts[j+1].key=="(") {
+                    eng.db.fkChecks=[]
+                    break
+                }
+            }
+        }
+        if state.describe && changed {eng.result=output;return}
+        if !changed && eng.db.pages==0 {eng.db.pageSize=candidate.pageSize;eng.db.encoding=candidate.encoding}
+        if changed && (eng.opt.readonly!=0 || eng.state.queryOnly) {fail Problem {runtime:true,message:"attempt to write a readonly database"}}
+    } else {
+        directInsert=peek(c)=="INSERT" || peek(c)=="REPLACE"
+        let updating=peek(c)=="UPDATE"
+        let localLookup=state.schemaSource==0 && needsSchemaLookup(c)
+        if localLookup {state.schemaSource=describeLookup(c,eng.db,state)}
+        try {
+            changed=executeWrite(mut c,mut candidate,mut state,mut output,0)?
+            if localLookup {closeLookup(state.schemaSource);state.schemaSource=0}
+        }
+        catch {p=>{
+            if localLookup {closeLookup(state.schemaSource);state.schemaSource=0}
+            if p.rollback && eng.tx {finishTx(mut eng,true)?}
+            if !p.keep {
+                if p.runtime {
+                    if !eng.tx {eng.state.settings.deferFk=false}
+                    if p.touched {retainWriteCounter(mut eng)}
+                    eng.state.changes=0
+                    eng.state.last=state.last
+                    eng.state.total=state.total
+                }
+                fail p
+            }
+            pending=p
+            changed=true
+            output=ResultSet {}
+        }}
+        while candidate.tables.len()>originalCount && withClause {let _=candidate.tables.pop() ?? emptyTable()}
+        if state.describe {eng.result=output;return}
+        if changed {
+            checkIndexes(candidate)?
+            if state.fk && (!eng.tx || !state.settings.deferFk) {
+                try {let _=foreignViolations(candidate,!eng.tx,"",true)?}
+                catch {p=>{
+                    if p.runtime {
+                        eng.state.changes=0
+                        if !eng.tx {eng.state.settings.deferFk=false}
+                        // A single simple insert can fail before storing the row.
+                        // Deferred and multi-row checks run at statement end.
+                        eng.state.total=state.total-state.changes
+                        if !directInsert || state.changes>1 || p.deferredFk || state.settings.deferFk || !output.names.is_empty() {
+                            eng.state.last=state.last
+                            if !updating || !candidate.identicalUpdate {retainWriteCounter(mut eng)}
+                        }
+                    }
+                    fail p
+                }}
+            }
+        }
+    }
+    if changed {
+        if stats {qsReloadLoaded(mut candidate)}
+        else if compact {qsResetLoaded(mut candidate)}
+        else {qsRetainLoaded(eng.db,mut candidate)}
+        candidate.memoryJournal=eng.memoryOnly
+        candidate.clearMode=state.settings.secure
+        let walWrite=eng.db.wal && candidate.wal
+        if mayBeIdentical && candidate.identicalUpdate {
+            if eng.tx {eng.db.fkChecks=candidate.fkChecks.clone()}
+            if !output.names.is_empty() {emitResult(mut eng,move output)?}
+            if !eng.tx {state.settings.deferFk=false}
+            eng.state=state
+            return
+        }
+        if eng.db.wal && !candidate.wal {let _=flushWal(mut eng,true)?}
+        if (!eng.tx || !eng.dirty) && !walWrite {candidate.changes=(candidate.changes+1)%4294967296}
+        let image=std.bytes.Bytes.new()
+        let error=if candidate.vacSteps>0 {
+                if eng.data.len()<candidate.pageSize {fail Problem {message:"missing auto-vacuum image",runtime:true}}
+                image.push_bytes(eng.data.view_of())
+                image.put_u32_be(24,candidate.changes.to_u32())
+                image.put_u32_be(92,candidate.changes.to_u32())
+                ""
+            } else if compact {encode(candidate,mut image)}
+            else if !clearedStats.is_empty() {commitCandidate(mut candidate,clearedStats.view_of(),mut image)}
+            else {commitCandidate(mut candidate,eng.data.view_of(),mut image)}
+        if error!="" { fail Problem {message:error,runtime:true} }
+        if candidate.autoVac!=0 {
+            if !candidate.tables.is_empty() || !candidate.objects.is_empty() {candidate.blankFormat=false}
+            if !compact && candidate.vacSteps==0 {
+                let err=refreshVacuum(mut candidate,eng.data.view_of(),mut image)
+                if err!="" {fail Problem {message:err,runtime:true}}
+                if eng.tx && eng.dirty {restoreDisplacedRootPadding(eng,candidate,mut image)}
+            }
+            let steps=if candidate.autoVac==1 && !eng.tx {candidate.freepages.len()} else {candidate.vacSteps}
+            candidate.vacSteps=0
+            let err=trimVacuum(mut candidate,mut image,steps)
+            if err!="" {fail Problem {message:err,runtime:true}}
+        }
+        if (image.len()/candidate.pageSize).to_i64()>state.settings.maxPages {
+            if eng.tx {finishTx(mut eng,true)?}
+            // On a failed insert the attempted row id remains visible.
+            // No rows from this statement contribute to the change count.
+            if directInsert {eng.state.last=state.last;eng.state.changes=0}
+            fail Problem {code:13,message:"database or disk is full",runtime:true}
+        }
+        if walWrite {
+            let width=candidate.pageSize
+            if image.len()>=width && eng.data.len()>=width && !std.bytes.eq(eng.data.view_range(0,width),image.view_range(0,width)) {
+                let seq=(eng.db.changes+1)%4294967296
+                candidate.changes=seq
+                image.put_u32_be(24,seq.to_u32())
+                image.put_u32_be(92,seq.to_u32())
+            }
+            if !eng.tx {appendCommit(mut eng.log,mut eng.walBase,eng.data.view_of(),image.view_of(),width,eng.state.nowMs,[])?}
+            else {
+                // A page touched in the transaction remains dirty after
+                // ROLLBACK TO even if its final bytes match the snapshot.
+                for k in 0..image.len()/width {
+                    if eng.walDirty.len()<=k {eng.walDirty.push(false)}
+                    let at=k*width
+                    if eng.data.len()<at+width || !std.bytes.eq(eng.data.view_range(at,at+width),image.view_range(at,at+width)) {
+                        eng.walDirty[k]=true
+                    }
+                }
+            }
+        }
+        eng.data=image
+        if reindex {
+            for o in mut candidate.objects {o.rebuild=false}
+            for t in mut candidate.tables {t.primary.rebuild=false}
+        }
+        candidate.pages=eng.data.len()/candidate.pageSize
+        candidate.identicalUpdate=false
+        if !eng.tx {candidate.fkChecks=[]}
+        eng.db=candidate
+        if eng.tx { eng.dirty=true } else { eng.saved=true }
+        if !walWrite {eng.priorCheckpoint=0}
+        else if !eng.tx {autoCheckpoint(mut eng)?}
+    }
+    if !output.names.is_empty() || !output.rows.is_empty() {emitResult(mut eng,move output)?}
+    if !eng.tx && !pragma && (!reindex || changed) {state.settings.deferFk=false}
+    eng.state=state
+    if pending.keep {fail pending}
+}
+fn report(p:Problem,c:Cursor,mut eng:Engine) {
+    let a=eng.opt.source
+    let location=if a==0 { "near line ${c.line}" } else {
+        let suffix=if a==1 {"st"} else if a==2 {"nd"} else if a==3 {"rd"} else {"th"}
+        "in $a${suffix} command line argument"
+    }
+    if p.runtime { eng.errors.push("Error $location: ${p.message}\n") }
+    else { eng.errors.push("Parse error $location: ${p.message}\n") }
+    if p.pos>=0 {
+        let at=std.num.min(c.sql.len(),p.pos.to_u64())
+        let start=if at>50 {at-50} else {0u64}
+        while !c.sql.is_char_boundary(start) {start+=1}
+        let stop=std.num.min(c.sql.len(),start+78)
+        while !c.sql.is_char_boundary(stop) {stop-=1}
+        let brief=c.sql[start..stop].clone().replace("\n"," ").replace("\r"," ").replace("\t"," ")
+        eng.errors.push("  $brief\n  ")
+        let reverse=at-start>=25
+        let pad=if reverse {at-start-14} else {at-start}
+        for j in 0..pad {eng.errors.push(" ")}
+        eng.errors.push(if reverse {"error here ---^\n"} else {"^--- error here\n"})
+    }
+}
+fn executePart(script:str,mut eng:Engine) -> i64 {
+    if eng.echo && eng.opt.source!=0 && !eng.startup && !echoLine(script,mut eng) {return 2}
+    if eng.opt.source!=0 && eng.outputOnce && script.is_empty() {endOnce(mut eng)}
+    if !validateDot(script,mut eng) {return 1}
+    let echoed:u64=0
+    let off:u64=0
+    let line:u64=1
+    let code:i64=0
+    loop (idx:u64=0) {
+        if off>=script.len() || eng.halt { break }
+        if !eng.echo && !eng.keysOnly && !eng.checks.capture && eng.db.pendingExpiry.is_empty() {appendLiterals(script,mut off,mut line,mut eng)}
+        if off>=script.len() {break}
+        let origin=off
+        let dot=false
+        let c=shellInput(script,mut off,mut line,eng.opt.source!=0,mut dot)
+        let misplaced= !dot && !done(c) && peek(c)=="."
+        if misplaced {misplacedDot(script,origin,mut c,mut off,mut line,eng.opt.source!=0)}
+        if eng.echo && eng.opt.source==0 {
+            if !echoInput(script,mut echoed,off,mut eng) {return 2}
+        } else {echoed=off}
+        if done(c) {
+            let emptyStmt=off>0 && script.byte(off-1)==59
+            if emptyStmt {eng.opened=true}
+            if eng.outputOnce && (emptyStmt || eng.opt.source!=0) && outputAtEnd(script,off,eng.opt.source!=0) {endOnce(mut eng)}
+            continue(idx+1)
+        }
+        if misplaced || peek(c)!="." {eng.opened=true}
+        else {
+            let cmd=c.ts[1].key
+            if cmd=="DUMP" || cmd=="TABLES" || cmd=="SCHEMA" || cmd=="INDEXES" || cmd=="DATABASES" || cmd=="DBINFO" || cmd=="FULLSCHEMA" {eng.opened=true}
+        }
+        let priorOut=eng.out.len()
+        let priorErrors=eng.errors.len()
+        let collecting=eng.checks.capture
+        let once=eng.outputOnce
+        if dot && checkControl(c,script,mut off,mut line,mut eng) {
+            if once {endOnce(mut eng)}
+            // Here-document lines consumed by .check are not commands.
+            echoed=off
+            if eng.out.len()>67108864 || eng.errors.len()+eng.checks.diagnostics.len()>4194304 {return 2}
+            continue(idx+1)
+        }
+        let sink=eng.outputMount
+        eng.outputHandled=false
+        eng.checks.shown=false
+        eng.state.encoding=eng.db.encoding
+        let succeeded=true
+        let prompt=if !dot && c.sql.len()>=17 {promptContext(c,eng)} else {0u64}
+        let hosted=std.os.target_os()!=3u8 && eng.state.hostSource!=0 && eng.state.hostSource!=std.u64.MAX
+        if hosted {beginShellExports(c,eng.state)}
+        eng.state.promptSource=prompt
+        try {
+            if misplaced {fail syntax(c)}
+            shellBind(mut c,eng)?
+            if !eng.keysOnly || !applyDeferred(mut c,mut eng)? {apply(mut c,mut eng)?}
+        } catch {
+            p => {
+                code=1
+                if hosted && !p.runtime {cancelShellExports(eng.state)}
+                succeeded=false
+                if !p.names.is_empty() {try {shellRender(ResultSet {names:p.names.clone()},eng.opt,mut eng.out,eng.shell)?} catch {_=>{}}}
+                if off>0 && off<script.len() && script.byte(off-1)!=10 {
+                    // SQL execution stops for the whole incomplete group,
+                    // even if the first statement failed before a newline.
+                    let end=off-1
+                    if eng.opt.source!=0 || !scanSqlCompletion(script,mut end,true) {end=script.len()}
+                    if end>off && eng.opt.source==0 && script.byte(end-1)==10 {end-=1}
+                    if end>off && eng.opt.source==0 && script.byte(end-1)==13 {end-=1}
+                    if end>off && p.pos>=0 {c.sql.push(script[off..end])}
+                    if eng.opt.source==0 && end>off {
+                        for i in off..end {if script.byte(i)==10 {line+=1}}
+                        off=end
+                    }
+                }
+                report(p,c,mut eng)
+                if eng.opt.bail!=0 || eng.opt.source!=0 {eng.halt=true}
+            }
+        }
+        if prompt!=0 {
+            eng.state.promptSource=0
+            let _=std.hot.try_box_drop<ShellPrompt>(prompt)
+        }
+        if eng.displayChanges && !c.sql.starts_with(".") && succeeded {
+            let atEnd=off>=script.len() || (eng.opt.source==0 && (script.byte(off)==10 || script.byte(off-1)==10))
+            if atEnd {eng.out.push_str("changes: ${eng.state.changes}   total_changes: ${eng.state.total}\n")}
+        }
+        if !eng.outputHandled {
+            if collecting && eng.checks.capture {
+                let captureStart=if eng.checks.shown {eng.out.len()} else {priorOut}
+                if !collectCheck(captureStart,priorErrors,mut eng) {return 2}
+            }
+            if (sink!=0 || eng.outputOnce) && !routeOutput(mut eng,sink,priorOut,script,off,c.sql.starts_with(".")) {return 2}
+        }
+        if eng.out.len()>67108864 || eng.errors.len()+eng.checks.diagnostics.len()>4194304 { return 2 }
+        continue(idx+1)
+    }
+    if code==0 {eng.shellStatus} else {code}
+}
+fn runScript(script:str,mut eng:Engine) -> i64 {
+    let code=executePart(script,mut eng)
+    finishScript(code,mut eng)
+}
+fn runBatch(script:str,frames:[i64],mut eng:Engine) -> i64 {
+    if frames.len()==0 {return runScript(script,mut eng)}
+    if frames.len()%2!=0 {return 2}
+    let offset:u64=0
+    let j:u64=0
+    let code:i64=0
+    // Ordered CLI batches keep option bytes separate from SQL. Ordinary
+    // callers retain the public (signed argv index, SQL size) protocol.
+    let ordered=eng.mountsEnabled && frames[0]==std.i64.MIN+21
+    let values=if ordered {std.mem.replace(mut eng.shell.separator,"")} else {""}
+    let used:u64=0
+    if ordered {
+        if frames[1]!=values.len().to_i64() {return 2}
+        j=2
+    }
+    while j<frames.len() {
+        let src=frames[j]
+        let bytes=frames[j+1]
+        if ordered && (src<=std.i64.MIN+20 || src==std.i64.MIN+22) {
+            if bytes<0 || bytes.to_u64()>values.len()-used {return 2}
+            let stop=used+bytes.to_u64()
+            if !values.is_char_boundary(stop) || !batchSetting(src-std.i64.MIN,values[used..stop].clone(),mut eng) {return 2}
+            used=stop
+            j+=2
+            continue
+        }
+        if bytes<0 || src==std.i64.MIN || bytes.to_u64()>script.len()-offset {return 2}
+        let end=offset+bytes.to_u64()
+        if !script.is_char_boundary(end) {return 2}
+        eng.startup=src<0
+        eng.opt.source=if src<0 {-src} else {src}
+        eng.shellStatus=0
+        code=executePart(script[offset..end],mut eng)
+        if code==2 {return 2}
+        if code!=0 && src<0 && eng.opt.bail==0 {eng.halt=false;code=0}
+        if code!=0 || eng.halt {break}
+        j+=2
+        offset=end
+    }
+    if j==frames.len() && (offset!=script.len() || used!=values.len()) {return 2}
+    finishScript(code,mut eng)
+}
+fn finishScript(code:i64,mut eng:Engine) -> i64 {
+    if eng.tx {expandTx(mut eng);eng.data=std.mem.replace(mut eng.snapshot,std.bytes.Bytes.new())}
+    if eng.log.len()>0 {
+        try {let _=flushWal(mut eng,true)?} catch {p=>{eng.errors.push(p.message);return 2}}
+    }
+    if eng.checks.total!=0 {return finishChecks(mut eng)}
+    if code==0 {eng.shellStatus} else {code}
+}
+fn copyBytes(src:[u8],mut dest:[u8]) {
+    for i in 0..src.len() { dest[i]=src[i] }
+}
+@export("bl_run")
+pub fn bl_run(sql:[u8],data:[u8],mut result:[u8],mut errors:[u8],mut image:[u8],mut status:Status) -> i64 {
+    bl_run_at(sql,data,mut result,mut errors,mut image,mut status,0)
+}
+@export("bl_run_at")
+pub fn bl_run_at(sql:[u8],data:[u8],mut result:[u8],mut errors:[u8],mut image:[u8],mut status:Status,nowMs:i64) -> i64 {
+    let empty:[u8]=sql[0..0]
+    bl_run_session(sql,data,mut result,mut errors,mut image,mut status,nowMs,empty,empty,empty,0)
+}
+@export("bl_run_session")
+pub fn bl_run_session(sql:[u8],data:[u8],mut result:[u8],mut errors:[u8],mut image:[u8],mut status:Status,nowMs:i64,sep:[u8],nulltext:[u8],lineend:[u8],memoryOnly:i64) -> i64 {
+    let empty:Vec<i64> = []
+    bl_run_batch(sql,data,mut result,mut errors,mut image,mut status,nowMs,sep,nulltext,lineend,memoryOnly,empty[0..0],sql[0..0])
+}
+@export("bl_run_batch")
+pub fn bl_run_batch(sql:[u8],data:[u8],mut result:[u8],mut errors:[u8],mut image:[u8],mut status:Status,nowMs:i64,sep:[u8],nulltext:[u8],lineend:[u8],memoryOnly:i64,frames:[i64],path:[u8]) -> i64 {
+    let info=BatchInfo {}
+    bl_run_batch_info(sql,data,mut result,mut errors,mut image,mut status,nowMs,sep,nulltext,lineend,memoryOnly,frames,path,mut info)
+}
+
+@repr(C) @derive(Copy)
+pub struct BatchInfo { opened:i64=0 }
+@export("bl_run_batch_info")
+pub fn bl_run_batch_info(sql:[u8],data:[u8],mut result:[u8],mut errors:[u8],mut image:[u8],mut status:Status,nowMs:i64,sep:[u8],nulltext:[u8],lineend:[u8],memoryOnly:i64,frames:[i64],path:[u8],mut info:BatchInfo) -> i64 {
+    let io=MountInfo {}
+    let empty:Vec<u8> = []
+    bl_run_mounted(sql,data,mut result,mut errors,mut image,mut status,nowMs,sep,nulltext,lineend,memoryOnly,frames,path,mut info,sql[0..0],mut empty,mut io)
+}
+
+@export("bl_run_mounted")
+pub fn bl_run_mounted(sql:[u8],data:[u8],mut result:[u8],mut errors:[u8],mut image:[u8],mut status:Status,nowMs:i64,sep:[u8],nulltext:[u8],lineend:[u8],memoryOnly:i64,frames:[i64],path:[u8],mut info:BatchInfo,files:[u8],mut saved:[u8],mut io:MountInfo) -> i64 {
+    info.opened=0
+    status.stdout_n=0
+    status.stderr_n=0
+    status.image_n=0
+    if data.len()>67108864 || sql.len()>8388608 { return 2 }
+    let script=try { std.text.from_utf8_slice(sql)? } catch { _ => { return 2 } }
+    let elastic=io.enabled==4 || io.enabled==5 || io.enabled==6
+    if data.is_empty() && files.is_empty() && status.mode==0 && status.headers==0 &&
+        sep.is_empty() && nulltext.is_empty() && lineend.is_empty() &&
+        (frames.is_empty() || (frames.len()==2 && frames[0]>=0 && frames[1]==script.len().to_i64())) {
+        let out=std.bytes.Bytes.new()
+        if constantScript(script,mut out) {
+            io.size=0
+            if out.len()>result.len() {
+                if !elastic {return 2}
+                let reply=PendingReply {out,opened:1,code:0}
+                return holdReply(move reply,mut info,mut status)
+            }
+            copyBytes(out.view_of(),mut result)
+            info.opened=1
+            status.stdout_n=out.len().to_i64()
+            return 0
+        }
+    }
+    let eng=Engine {state:Session {nowMs},opt:status,data:std.bytes.Bytes.new(),snapshot:std.bytes.Bytes.new()}
+    if status.headers<0 {eng.opt.headers=0;eng.shell.customHeader=true}
+    eng.shell.separator=std.text.from_utf8_slice(sep) ?? ""
+    eng.shell.nullValue=std.text.from_utf8_slice(nulltext) ?? ""
+    eng.shell.lineEnd=std.text.from_utf8_slice(lineend) ?? ""
+    shellPaths(path,io.enabled!=0,mut eng)
+    eng.memoryOnly=memoryOnly!=0
+    eng.mountsEnabled=io.enabled!=0
+    if eng.mountsEnabled && std.os.target_os()!=3u8 {eng.state.hostSource=std.u64.MAX}
+    eng.nativeText=io.enabled==2 || io.enabled==3 || io.enabled==5 || io.enabled==6
+    if eng.nativeText {eng.prompt.color=false}
+    io.size=0
+    if !files.is_empty() && !readMounts(files,mut eng.mounts) {return 2}
+    let source:u64=0
+    if std.os.target_os()!=3u8 && wantsRandom(sql) {
+        provide {std.sys.Random.Live} {source=openSqlRandom()}
+    }
+    eng.state.randomSource=source
+    let points:Vec<Cursor> = []
+    let repeated=eng.mounts.is_empty() && (try {repeatPoint(script,frames,data,mut eng)?} catch {_=>false})
+    let sparse=!repeated && eng.mounts.is_empty() && pointOpen(script,frames,data,mut eng.db,mut points)
+    let streamed=if repeated {true} else if sparse {try {pointSeries(points,mut eng)?} catch {_=>false}}
+        else {eng.mounts.is_empty() && narrowRead(script,frames,data,mut eng)}
+    if !sparse && !streamed && eng.mounts.is_empty() && !eng.memoryOnly {
+        eng.keysOnly=openDeferred(script,data,mut eng.db) ?? false
+    }
+    let error=if sparse || streamed || eng.keysOnly {""} else {decode(data,mut eng.db)}
+    if std.os.target_os()!=3u8 && source==0 && !streamed && storedRandom(eng.db) {
+        provide {std.sys.Random.Live} {source=openSqlRandom()}
+        eng.state.randomSource=source
+    }
+    defer closeSqlRandom(source)
+    let code:i64=2
+    if streamed {code=0}
+    else if error!="" {
+        let diagnostic=error=="invalid cell offset" || error=="incorrect page fragment count" || error=="overlap or gap in page cells" || error=="truncated record"
+        if diagnostic && (reportIntegrity(script,frames,data,mut eng) ?? false) {code=0}
+        else {eng.errors="BloodLite: $error\n"}
+    }
+    else {
+        if sparse {eng.state.queryOnly=true} else {eng.data.push_bytes(data)}
+        if std.os.target_os()!=3u8 && eng.mountsEnabled && needsHostServices(sql,eng.db) {
+            provide {std.sys.SystemFs,std.sys.Clock.Live,std.sys.SystemEnv,std.sys.Random.Live,std.os.Libc} {code=runHostedBatch(script,frames,mut eng)}
+        } else {code=runBatch(script,frames,mut eng)}
+    }
+    if eng.requestPath!="" {
+        if eng.requestPath.len()>errors.len() {
+            if !elastic {return 2}
+            let reply=PendingReply {code:3}
+            reply.diagnostic.push_str(eng.requestPath)
+            return holdReply(move reply,mut info,mut status)
+        }
+        copyBytes(std.bytes.of_str(eng.requestPath),mut errors)
+        status.stderr_n=eng.requestPath.len().to_i64()
+        return 3
+    }
+    if !eng.mounts.is_empty() {
+        io.size=encodeMounts(mut eng,mut saved)
+        if io.size<0 {return 2}
+    }
+    if !finishStream(mut eng) {return 2}
+    // Protocol 6 reserves bit 27 above the 64 MiB prefix length to
+    // request raw stderr after Blood has applied its independent modes.
+    if io.enabled==6 && !eng.checks.errorSwitches.is_empty() {
+        if !finishErrorStream(mut eng) {return 2}
+        let prefix=if eng.checks.binaryFrom>=0 {eng.checks.binaryFrom} else {eng.out.len().to_i64()}
+        io.enabled= -1-prefix-134217728
+    } else if (io.enabled==3 || io.enabled==5 || io.enabled==6) && eng.checks.binaryFrom>=0 {
+        io.enabled= -1-eng.checks.binaryFrom
+    }
+    if eng.out.len()>result.len() || eng.errors.len()+eng.checks.diagnostics.len()>errors.len() || (eng.saved && eng.data.len()>image.len()) {
+        if elastic {return holdEngineReply(mut eng,code,mut info,mut status)}
+        return 2
+    }
+    copyBytes(eng.out.view_of(),mut result)
+    if eng.checks.diagnostics.is_empty() {copyBytes(std.bytes.of_str(eng.errors),mut errors)}
+    else {
+        eng.checks.diagnostics.push_str(eng.errors)
+        copyBytes(eng.checks.diagnostics.view_of(),mut errors)
+    }
+    info.opened=if eng.opened {1} else {0}
+    status.stdout_n=eng.out.len().to_i64()
+    status.stderr_n=if eng.checks.diagnostics.is_empty() {eng.errors.len().to_i64()} else {eng.checks.diagnostics.len().to_i64()}
+    if eng.saved && code<2 {
+        copyBytes(eng.data.view_of(),mut image)
+        status.image_n=eng.data.len().to_i64()
+    }
+    code
+}
+test "transaction and on-disk reopen" {
+    let eng=Engine {data:std.bytes.Bytes.new(),snapshot:std.bytes.Bytes.new()}
+    let rc=runScript("CREATE TABLE t(id INTEGER PRIMARY KEY, label TEXT);INSERT INTO t VALUES(1,'ok'); BEGIN; DELETE FROM t; ROLLBACK;SELECT * FROM t;",mut eng)
+    assert rc==0
+    assert eng.out.to_str()?=="1|ok\n"
+    let db=Database {tables:[]}
+    assert decode(eng.data.view_of(),mut db)==""
+    assert db.tables[0].rows[0].cells[1].text=="ok"
+}

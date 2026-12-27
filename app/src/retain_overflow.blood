@@ -1,0 +1,82 @@
+namespace bloodlite
+
+// Rebuilding an unchanged leaf in a packed file visits its overflow pages
+// in numeric order. A recycled chain can instead run backwards or span
+// multiple old trunks. Keep its page numbers and unused final bytes if all
+// live bytes agree and the planned pages are the same set.
+fn retainOverflowLeaf(prior:[u8],mut dst:std.bytes.Bytes,width:u64,root:u64) -> str fails {std.Malformed} {
+    let base=(root-1)*width
+    let old=prior[base..base+width]
+    if (old[0]!=13 && old[0]!=10) || old[0]!=dst.byte(base) {return ""}
+    let cells:Vec<PageCell> = []
+    let packed:Vec<PageCell> = []
+    let blocks:Vec<FreeBlock> = []
+    if inspect_leaf(old,0,mut cells,mut blocks)?!="" {return "invalid old leaf"}
+    let any=false
+    for cell in cells {if cell.spilled {any=true;break}}
+    if !any {return ""}
+    blocks.clear()
+    if inspect_leaf(dst.view_range(base,base+width),0,mut packed,mut blocks)?!="" {return "invalid new leaf"}
+    let oldPages:Vec<u64> = []
+    let newPages:Vec<u64> = []
+    let links:Vec<(u64,u64)> = []
+    for c in cells {
+        if !c.spilled {continue}
+        let at=locate_cell(packed,c.key)
+        if old[0]==13 && (at==packed.len() || !packed[at].spilled) {continue}
+        if at==packed.len() || !packed[at].spilled || packed[at].size!=c.size {return ""}
+        let piece=packed[at]
+        let pointer=base+piece.pos+piece.size-4
+        if !std.bytes.eq(old[c.pos..c.pos+c.size-4],dst.view_range(base+piece.pos,pointer)) {return ""}
+        let cursor=c.pos
+        let n=read_var(old,mut cursor)?
+        let left=n-payloadBytes(width,n,old[0]==10)
+        let a=be(old,c.pos+c.size-4,4)
+        let b=be(dst,pointer,4)
+        links.push((pointer,a))
+        while left!=0 {
+            if a<2 || a>prior.len()/width || b<2 || b>dst.len()/width {return "invalid overflow reference"}
+            let pa=(a-1)*width
+            let pb=(b-1)*width
+            let chunk=std.num.min(left,width-4)
+            if !std.bytes.eq(prior[pa+4..pa+4+chunk],dst.view_range(pb+4,pb+4+chunk)) {return ""}
+            oldPages.push(a)
+            newPages.push(b)
+            a=be(prior,pa,4)
+            b=be(dst,pb,4)
+            left-=chunk
+        }
+        if a!=0 || b!=0 {return "invalid overflow length"}
+    }
+    oldPages.sort_by {a,b=>a.cmp(b)}
+    newPages.sort_by {a,b=>a.cmp(b)}
+    if oldPages!=newPages {return ""}
+    for p in oldPages {
+        let start=(p-1)*width
+        dst.copy_from_slice(start,prior,start,width)
+    }
+    for link in links {dst.put_u32_be(link.0,link.1.to_u32())}
+    ""
+}
+fn retainOverflow(db:Database,old:Database,prior:[u8],mut dst:std.bytes.Bytes) -> str fails {std.Malformed} {
+    let width=db.pageSize
+    if old.pages<3 {return ""}
+    for t in db.tables {
+        if t.root<2 || t.rows.is_empty() || t.root>old.pages {continue}
+        let i=tableIndex(old,t.name)
+        if i>=old.tables.len() || old.tables[i].root!=t.root {continue}
+        let problem=retainOverflowLeaf(prior,mut dst,width,t.root)?
+        if problem!="" {return problem}
+    }
+    for obj in db.objects {
+        if obj.kind!="index" || obj.root<2 || obj.root>old.pages || obj.rebuild {continue}
+        for before in old.objects {
+            if before.kind=="index" && before.root==obj.root && before.name==obj.name {
+                let problem=retainOverflowLeaf(prior,mut dst,width,obj.root)?
+                if problem!="" {return problem}
+                break
+            }
+        }
+    }
+    ""
+}

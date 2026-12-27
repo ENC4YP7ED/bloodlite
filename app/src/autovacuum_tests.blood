@@ -1,0 +1,43 @@
+namespace bloodlite
+
+test "auto-vacuum validates overflow ownership and the second pointer map" {
+    let c=Connection.new()
+    c.exec("PRAGMA page_size=512")?
+    c.exec("PRAGMA auto_vacuum=INCREMENTAL")?
+    c.exec("CREATE TABLE a(x)")?
+    c.exec("INSERT INTO a VALUES(zeroblob(54000))")?
+    let image=c.snapshot()
+    assert be(image,52,4)==3 && be(image,64,4)==1
+    assert image[512]==1 && image[517]==3 && be(image,518,4)==3
+    assert image[104*512]==4 && be(image,104*512+1,4)==104
+    let db=Database {tables:[]}
+    assert decode(image,mut db)=="" && db.autoVac==2
+    image[518]=1
+    assert decode(image,mut db)=="inconsistent pointer map"
+    c.exec("DELETE FROM a")?
+    c.exec("PRAGMA incremental_vacuum")?
+    let small=c.snapshot()
+    assert small.len()==3*512 && be(small,36,4)==0
+}
+
+test "vacuum defers moving the last frame until commit and preserves a rollback image" {
+    let c=Connection.new()
+    c.exec("PRAGMA auto_vacuum=FULL")?
+    c.exec("CREATE TABLE a(x)")?
+    c.exec("CREATE TABLE b(y)")?
+    c.exec("INSERT INTO b VALUES(27)")?
+    let initial=c.snapshot()
+    assert be(initial,52,4)==4
+    c.exec("BEGIN")?
+    c.exec("DROP TABLE a")?
+    c.exec("ROLLBACK")?
+    assert std.bytes.eq(c.snapshot(),initial)
+    c.exec("BEGIN")?
+    c.exec("DROP TABLE a")?
+    c.exec("COMMIT")?
+    let image=c.snapshot()
+    assert be(image,52,4)==3 && be(image,28,4)==3 && be(image,36,4)==0
+    let db=Connection.open(image)?
+    let stmt=db.prepare("SELECT y FROM b")?
+    assert stmt.step(mut db)? && stmt.column(0)?.num==27
+}

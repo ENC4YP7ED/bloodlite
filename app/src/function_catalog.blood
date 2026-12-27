@@ -1,0 +1,100 @@
+namespace bloodlite
+
+// Expose the functions the engine actually accepts. The public arity is
+// derived from the same validation used by SELECT and OVER. No statement
+// executes to obtain metadata. Extension names belong to the SQL profile,
+// never to the platform's installed tools.
+fn catalogAccepts(name:str,argc:u64) -> bool {
+    if qWindowBuiltin(name) {return windowCallArity(name,name,argc,0) ?? false}
+    callArity(name,name,argc,0) ?? false
+}
+fn addCatalogFamily(mut rs:ResultSet,functions:[str],builtin:bool,flags:i64) {
+    for name in functions {
+        let op=upper(name)
+        let windowed=qWindowBuiltin(op) || aggregation(op)
+        let variable= !windowed && catalogAccepts(op,4) && catalogAccepts(op,5)
+        let bucket=if builtin {(name.byte(0).to_u64()+name.len())%23} else {23u64}
+        let id=bucket.to_i64()*10000+rs.rows.len().to_i64()
+        if op=="MAX" || op=="MIN" {
+            // These share a name with scalar overloads for multiple inputs.
+            rs.rows.push(Row {id,cells:[txt(name),flag(builtin),txt("s"),txt("utf8"),intv(-3),intv(2099200)]})
+        }
+        // Window predecessor/successor calls expose the one-argument
+        // form first, then the optional forms in reverse registration order.
+        // Most shell overloads are newest first. The pinned shell
+        // registers stmtrand(seed) before its zero-argument overload.
+        for slot in 0..4 {
+            let argc=if !builtin && !variable && op!="STMTRAND" {3-slot}
+                else if (op=="LAG" || op=="LEAD") && slot>=2 {5-slot}
+                else {slot}
+            if (op=="MAX" || op=="MIN") && argc!=1 {continue}
+            if !catalogAccepts(op,argc) {continue}
+            let n=if variable {if argc==0 {-1i64} else {-2-argc.to_i64()}} else {argc.to_i64()}
+            let kind=if op=="SHA3_AGG" {"a"} else if windowed {"w"} else {"s"}
+            let seq=bucket.to_i64()*10000+rs.rows.len().to_i64()
+            rs.rows.push(Row {id:seq,cells:[txt(name),flag(builtin),txt(kind),txt("utf8"),intv(n),intv(flags)]})
+            if variable {break}
+        }
+    }
+}
+fn functionCatalog(hosted:bool) -> ResultSet {
+    let rs=ResultSet {names:["name","builtin","type","enc","narg","flags"]}
+    let deterministic:i64=2048
+    let direct:i64=524288
+    let subtype:i64=1048576
+    let innocuous:i64=2097152
+    let pure=innocuous+deterministic
+    // The pinned profile preserves registration order within each bucket.
+    // Keep distinct registrations for functions whose flags differ.
+    addCatalogFamily(mut rs,["group_concat","sum","total","avg","string_agg","count","random","last_insert_rowid"],true,innocuous)
+    addCatalogFamily(mut rs,["nullif","quote","printf","likelihood","sign","round","rtrim","substr","replace","unhex","upper",
+        "unistr","abs","octet_length","substring","char","concat","if","coalesce","glob","zeroblob","hex","iif","instr",
+        "ifnull","like","lower","ltrim","length","likely"],true,pure)
+    addCatalogFamily(mut rs,["randomblob","sqlite_compileoption_get","sqlite_compileoption_used","total_changes","changes",
+        "sqlite_source_id","max","min"],true,innocuous)
+    addCatalogFamily(mut rs,["sqlite_log"],true,direct)
+    addCatalogFamily(mut rs,["trim","unicode","unlikely","unistr_quote","concat_ws","format"],true,pure)
+    addCatalogFamily(mut rs,["sqlite_version"],true,innocuous)
+    addCatalogFamily(mut rs,["json_type","json_valid","json_remove","json_pretty","jsonb_patch"],true,pure)
+    addCatalogFamily(mut rs,["subtype","json_quote","jsonb_set","json_object","json_insert","json_replace","jsonb_replace",
+        "json_group_object","jsonb_group_array","jsonb_group_object","jsonb_array_insert"],true,pure+subtype)
+    addCatalogFamily(mut rs,["typeof","json_patch","->","->>","jsonb_remove","jsonb_extract","json_array_length",
+        "json_error_position","json","jsonb"],true,pure)
+    addCatalogFamily(mut rs,["json_array","jsonb_array","jsonb_object","jsonb_insert","json_group_array","json_array_insert",
+        "json_set"],true,pure+subtype)
+    addCatalogFamily(mut rs,["json_extract","julianday","time","strftime","timediff","unixepoch","date","datetime"],true,pure)
+    addCatalogFamily(mut rs,["current_timestamp","current_date","current_time","ntile","last_value","rank","nth_value",
+        "percent_rank","row_number","cume_dist","dense_rank","lag","lead","first_value"],true,innocuous)
+
+    // Shell registration is separate from the built-in hash table.
+    if hosted {addCatalogFamily(mut rs,["usleep"],false,0)}
+    addCatalogFamily(mut rs,["shell_format_schema","dtostr","shell_add_schema","strtod"],false,0)
+    if hosted {addCatalogFamily(mut rs,["realpath"],false,0)}
+    addCatalogFamily(mut rs,["lsmode"],false,0)
+    if hosted {addCatalogFamily(mut rs,["writefile"],false,direct)}
+    if hosted {addCatalogFamily(mut rs,["shell_temp_filename"],false,0)}
+    addCatalogFamily(mut rs,["shell_putsnl"],false,0)
+    addCatalogFamily(mut rs,["expire"],false,deterministic)
+    addCatalogFamily(mut rs,["tryeval","strdup"],false,0)
+    addCatalogFamily(mut rs,["sha1_query"],false,direct)
+    addCatalogFamily(mut rs,["decimal_mul"],false,pure)
+    addCatalogFamily(mut rs,["ieee754_from_int","ieee754_inc"],false,innocuous)
+    addCatalogFamily(mut rs,["shell_module_schema","match"],false,0)
+    addCatalogFamily(mut rs,["sha1","sha3","sha3_agg","is_base85","regexpi"],false,pure)
+    addCatalogFamily(mut rs,["sha3_query"],false,direct)
+    addCatalogFamily(mut rs,["ieee754_from_blob"],false,innocuous)
+    addCatalogFamily(mut rs,["dualrep","stmtrand","shell_complete_sql"],false,0)
+    addCatalogFamily(mut rs,["sha1b","decimal","decimal_exp"],false,pure)
+    addCatalogFamily(mut rs,["ieee754_to_blob"],false,innocuous)
+    addCatalogFamily(mut rs,["base85"],false,pure+direct)
+    addCatalogFamily(mut rs,["decimal_cmp","decimal_add","decimal_pow2"],false,pure)
+    addCatalogFamily(mut rs,["base64"],false,pure+direct)
+    addCatalogFamily(mut rs,["decimal_sum","regexp"],false,pure)
+    addCatalogFamily(mut rs,["ieee754_to_int"],false,innocuous)
+    addCatalogFamily(mut rs,["shell_prompt_test","capable"],false,0)
+    addCatalogFamily(mut rs,["decimal_sub"],false,pure)
+    addCatalogFamily(mut rs,["ieee754_exponent","ieee754","ieee754_mantissa"],false,innocuous)
+    if hosted {addCatalogFamily(mut rs,["readfile","diskused"],false,direct)}
+    rs.rows.sort_by {a,b=>a.id.cmp(b.id)}
+    rs
+}

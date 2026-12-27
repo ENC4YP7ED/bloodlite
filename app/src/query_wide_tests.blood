@@ -1,0 +1,22 @@
+namespace bloodlite
+
+test "wide join evaluates equalities as each aliased input becomes available" {
+    let eng=Engine {data:std.bytes.Bytes.new(),snapshot:std.bytes.Bytes.new()}
+    let sql="CREATE TABLE t(a INTEGER PRIMARY KEY, b INTEGER); INSERT INTO t VALUES(1,2),(2,3),(3,1),(4,NULL); SELECT z.a,x.a,v.a,y.a FROM t z,t x,t v,t y WHERE y.a=x.b AND z.a=y.b AND x.a=1 AND v.a=z.b; SELECT count(*) FROM t p,t q,t r WHERE p.b=q.a AND r.a=q.b AND p.b IS NULL;"
+    assert runScript(sql,mut eng)==0
+    assert eng.out.to_str()?=="3|1|1|2\n0\n"
+}
+
+test "OR scans preserve predicate order and emit each row once" {
+    let eng=Engine {data:std.bytes.Bytes.new(),snapshot:std.bytes.Bytes.new()}
+    let sql="CREATE TABLE t(a,b); CREATE INDEX ta ON t(a); CREATE INDEX tb ON t(b); INSERT INTO t VALUES(4,1),(3,9),(1,2),(2,5); SELECT a FROM t WHERE 3=a OR (b=2 OR b=9) OR a IN (4,1,2);"
+    assert runScript(sql,mut eng)==0
+    assert eng.out.to_str()?=="3\n1\n2\n4\n"
+}
+
+test "indexed loops preserve descending IN order across a three-way join" {
+    let eng=Engine {data:std.bytes.Bytes.new(),snapshot:std.bytes.Bytes.new()}
+    let sql="CREATE TABLE a(k INTEGER,v TEXT);CREATE INDEX ak ON a(k);CREATE TABLE b(j INTEGER,w TEXT);CREATE INDEX bj ON b(j DESC);CREATE TABLE d(n INTEGER);INSERT INTO a VALUES(3,'c'),(1,'a'),(2,'b');INSERT INTO b VALUES(1,'L'),(2,'R');INSERT INTO d VALUES(5),(2),(3);SELECT v,w,n FROM a,b,d WHERE k IN (2,3,1) AND j IN (1,2) AND n=3;"
+    assert runScript(sql,mut eng)==0
+    assert eng.out.to_str()?=="a|R|3\nb|R|3\nc|R|3\na|L|3\nb|L|3\nc|L|3\n"
+}

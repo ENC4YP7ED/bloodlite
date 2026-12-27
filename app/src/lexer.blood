@@ -1,0 +1,234 @@
+namespace bloodlite
+
+pub struct Problem { message: str, code:i64=0, keep:bool=false, rollback:bool=false, skipped:bool=false, touched:bool=false, deferredFk:bool=false, pos: i64 = -1, runtime: bool = false, names:Vec<str> = [] }
+struct Token { key: str = "", value: str = "", start: u64 = 0, end: u64 = 0, tag: i64 = 0, bound:Value=Value {} }
+// Only a directly requested SELECT may deliver rows before an error.
+// Slices start with both flags clear, isolating nested query consumers.
+struct Cursor { replaySchema:bool=false, expirySource:u64=0, trustedSchema:bool=false, syntaxOnly:bool=false, direct:bool=false, scalar:bool=false, sql: str, ts: Vec<Token>, at: u64 = 0, line: u64 = 1, input:Vec<InsertInput> = [] }
+fn ch(s: str, i: u64) -> u8 { if i < s.len() { s.byte(i) } else { 0 } }
+fn digit(b: u8) -> bool { b >= 48 && b <= 57 }
+fn letter(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b >= 128 || b == 36
+}
+// Consume a digit sequence without eating the next operator or decimal
+// point. Misplaced underscores get a diagnostic without an offset. An
+// identifier tail, by contrast, makes the whole token invalid at its start.
+fn digitSequence(s:str,start:u64,hex:bool,mut bad:bool) -> u64 {
+    loop (i:u64=start) {
+        let c=ch(s,i)
+        if c==95 {
+            let next=ch(s,i+1)
+            if i==start || !(if hex {std.text.is_ascii_hexdigit(next)} else {digit(next)}) {bad=true}
+        } else if !(if hex {std.text.is_ascii_hexdigit(c)} else {digit(c)}) {return i}
+        continue(i+1)
+    }
+}
+fn numberEnd(s:str,start:u64,mut tag:i64) -> u64 {
+    let bad=false
+    let x=ch(s,start+1)
+    let hex=ch(s,start)==48 && (x==88 || x==120) && std.text.is_ascii_hexdigit(ch(s,start+2))
+    let i=digitSequence(s,if hex {start+2} else {start},hex,mut bad)
+    if !hex {
+        if ch(s,i)==46 {i=digitSequence(s,i+1,false,mut bad)}
+        if ch(s,i)==101 || ch(s,i)==69 {
+            let first=i+1
+            if ch(s,first)==43 || ch(s,first)==45 {first=first+1}
+            if digit(ch(s,first)) {i=digitSequence(s,first,false,mut bad)}
+        }
+    }
+    if letter(ch(s,i)) {
+        tag=5
+        return loop (j:u64=i) {
+            if !letter(ch(s,j)) && !digit(ch(s,j)) {break j}
+            continue(j+1)
+        }
+    }
+    tag=if bad {7} else {4}
+    i
+}
+fn foldToken(s:str) -> str {
+    for k in 0..s.len() {
+        let c=s.byte(k)
+        if c>=97 && c<=122 {return upper(s)}
+    }
+    s.clone()
+}
+fn scan(s: str, mut off: u64, mut line: u64) -> Cursor {
+    let pending:Vec<Row> = []
+    scanCollect(s,mut off,mut line,mut pending,false)
+}
+// Prepared statements may keep a validated literal list until its first step.
+// A normal scan stores only the byte span and may freely clone the cursor.
+fn scanCollect(s:str,mut off:u64,mut line:u64,mut pending:Vec<Row>,collect:bool) -> Cursor {
+    let c = Cursor { sql: "", ts: Vec.with_capacity<Token>(if s.len()>=off+24 {16} else {6}) }
+    let base: u64 = off
+    let dot = false
+    let highest:u64=0
+    let names:Vec<str> = []
+    loop (i: u64 = off) {
+        if i >= s.len() { off = i; break }
+        let b = s.byte(i)
+        let d = ch(s,i+1)
+        if b <= 32 {
+            if b == 10 { line = line + 1; if dot { off = i+1; break } }
+            continue(i+1)
+        }
+        if !dot && b == 45 && d == 45 {
+            let j = loop (k: u64 = i+2) { if k >= s.len() || s.byte(k)==10 { break k }; continue(k+1) }
+            continue(j)
+        }
+        if b == 47 && d == 42 {
+            let j = loop (k: u64 = i+2) {
+                if k >= s.len() { break k }
+                if s.byte(k) == 10 { line = line+1 }
+                if s.byte(k)==42 && ch(s,k+1)==47 { break k+2 }
+                continue(k+1)
+            }
+            continue(j)
+        }
+        if c.ts.is_empty() { base = i; c.line = line; dot = b==46 && letter(d) }
+        if b==59 {
+            let count=c.ts.len()
+            let inTrigger=count>=2 && c.ts[0].key=="CREATE" && c.ts[1].key=="TRIGGER"
+            if !inTrigger || (count>=2 && c.ts[count-1].key=="END" && c.ts[count-2].key==";") { off=i+1; break }
+        }
+        if b==40 && bulkHeader(c) {
+            let stop=i
+            let lines:u64=0
+            let rows:Vec<Row> = []
+            let capture=collect && c.ts.len()==4 && c.ts[0].key=="INSERT"
+            let width=bulkSpan(s,mut stop,mut lines,mut rows,capture)
+            if width>0 {
+                if capture {pending=rows}
+                let end=if stop==s.len() && s.byte(stop-1)==10 {stop-1} else {stop}
+                c.ts.push(Token {key:"VALUES-LIST",tag:9,start:i-base,end:end-base,bound:intv(width.to_i64())})
+                line+=lines
+                continue(stop)
+            }
+        }
+        let j = i+1
+        let tag: i64 = 0
+        let val = ""
+        if b == 39 || b == 34 || b == 96 || b == 91 {
+            let q: u8 = if b==91 { 93 } else { b }
+            tag = if b==39 { 2 } else { 3 }
+            let closed = false
+            loop (k: u64=i+1, part: u64=i+1) {
+                if k >= s.len() { j = k; break }
+                if s.byte(k)==10 { line=line+1 }
+                if s.byte(k)==q {
+                    val.push(s[part..k])
+                    if q!=93 && ch(s,k+1)==q { continue(k+2,k+1) }
+                    j=k+1; closed=true; break
+                }
+                continue(k+1,part)
+            }
+            if !closed { tag=5; val=s[i..j].clone() }
+        } else if b==63 || ((b==58 || b==64 || b==36) && (letter(d)||digit(d))) {
+            tag=6
+            j=loop (k:u64=i+1) {
+                let x=ch(s,k)
+                if b!=63 && x==58 && ch(s,k+1)==58 {continue(k+2)}
+                if b!=63 && x==40 {
+                    let end=loop (step:u64=k+1) {
+                        let y=ch(s,step)
+                        if y==41 {break step+1}
+                        if y<=32 {tag=5;break step}
+                        continue(step+1)
+                    }
+                    break end
+                }
+                if !digit(x) && !(b!=63 && letter(x)) { break k }
+                continue(k+1)
+            }
+        } else if b==58 || b==64 || b==36 || b==94 || (b==33 && d!=61) || b==92 || b==123 || b==125 {tag=5
+        } else if letter(b) {
+            tag=1
+            j=loop (k: u64=i+1) { let z=ch(s,k); if !letter(z) && !digit(z) { break k }; continue(k+1) }
+        } else if digit(b) || (b==46 && digit(d)) {
+            j=numberEnd(s,i,mut tag)
+        } else if b==45 && d==62 { j=if ch(s,i+2)==62 {i+3} else {i+2}
+        } else if (b==d && (b==60 || b==62)) || ((b==60 || b==62 || b==33 || b==61) && d==61) || (b==60 && d==62) || (b==124 && d==124) {
+            j=i+2
+        }
+        if tag!=2 && tag!=3 { val=s[i..j].clone() }
+        if tag==6 {
+            if b==63 && val.len()>1 {
+                let idx=std.num.parse_u64(val[1..val.len()]) ?? 0
+                if idx>highest {highest=idx}
+            } else {
+                let seen=false
+                if b!=63 {
+                    for name in names {if name==val {seen=true;break}}
+                    if !seen {names.push(val.clone())}
+                }
+                if !seen {
+                    if highest>=32766 {tag=8} else {highest=highest+1}
+                }
+            }
+        }
+        let key = if tag==2 || tag==3 { "'" } else { foldToken(val) }
+        c.ts.push(Token { key, value: val, start:i-base, end:j-base, tag })
+        continue(j)
+    }
+    let stop = if off>base && s.byte(off-1)==10 { off-1 } else { off }
+    c.sql=s[base..stop].clone()
+    // An unterminated quoted token can include the shell's final newline.
+    // Keep diagnostic spans within the statement, relative to its own base.
+    if !c.ts.is_empty() {
+        let last=c.ts.len()-1
+        if c.ts[last].end>c.sql.len() {
+            c.ts[last].end=c.sql.len()
+            let raw=c.sql[c.ts[last].start..c.sql.len()].clone()
+            c.ts[last].key=upper(raw)
+            c.ts[last].value=raw
+        }
+    }
+    c.ts.push(Token {start:stop-base,end:stop-base})
+    c
+}
+fn peek(c: Cursor) -> view str { c.ts[c.at].key }
+fn done(c: Cursor) -> bool { c.at+1 >= c.ts.len() }
+fn eat(mut c: Cursor, word: str) -> bool {
+    if !done(c) && peek(c)==word { c.at=c.at+1; return true }
+    false
+}
+fn syntax(c: Cursor) -> Problem {
+    if done(c) {
+        let pos=c.ts[c.at].start
+        if pos>0 && pos<=c.sql.len() && c.sql.byte(pos-1)==59 {
+            return Problem {message:"near \";\": syntax error",pos:(pos-1).to_i64()}
+        }
+        return Problem { message:"incomplete input" }
+    }
+    let t=c.ts[c.at]
+    let text=c.sql[t.start..t.end]
+    if t.tag==8 {return Problem {message:"too many SQL variables",pos:t.start.to_i64()}}
+    if t.tag==7 { return Problem {message:"unrecognized token: \"$text\""} }
+    if t.tag==5 { return Problem {message:"unrecognized token: \"$text\"", pos:t.start.to_i64()} }
+    Problem { message:"near \"$text\": syntax error", pos:t.start.to_i64() }
+}
+fn need(mut c: Cursor, k: str) fails { Problem } {
+    if !eat(mut c,k) { fail syntax(c) }
+}
+fn ident(mut c: Cursor) -> str fails { Problem } {
+    let t=c.ts[c.at]
+    if t.tag!=1 && t.tag!=3 && t.tag!=2 { fail syntax(c) }
+    let v=t.value.clone()
+    c.at=c.at+1
+    v
+}
+fn finish(c: Cursor) fails { Problem } {
+    if !done(c) { fail syntax(c) }
+}
+fn same(a: str,b: str) -> bool { std.text.eq_ignore_ascii_case(a,b) }
+
+test "lexer preserves strings, comments and quoted semicolons" {
+    let p:u64=0
+    let ln:u64=1
+    let cur=scan("-- Hello\n select 'a;''b', [q];",mut p,mut ln)
+    assert peek(cur)=="SELECT"
+    assert cur.ts[1].value=="a;'b"
+    assert cur.ts[3].value=="q"
+    assert cur.line==2
+}

@@ -1,0 +1,288 @@
+namespace bloodlite
+
+// Resolve repeated parameter projections, primary-key probes and single-row
+// appends once. Plans own identifiers and ordinals only. They never hold
+// borrowed database pages, bound values, or earlier result rows.
+struct BoundPlan {
+    kind:u64=0, ti:u64=0, cookie:u64=0, root:u64=0, sql:str="", name:str=""
+    affinities:Vec<i64> = [], pk:u64=std.u64.MAX
+    columns:Vec<u64> = [], shortNames:bool=false, fullNames:bool=false
+    aggregateNonReal:bool=false, aggregateOp:u8=0
+}
+
+fn boundMain(eng:Engine) -> bool {
+    eng.aux.is_empty() || (eng.aux.len()==1 && eng.aux[0].db.tables.is_empty() && eng.aux[0].db.objects.is_empty())
+}
+fn boundSchema(p:BoundPlan,eng:Engine) -> bool {
+    if p.kind==1 {return true}
+    let i=p.ti
+    if !boundMain(eng) || eng.db.cookie!=p.cookie || i>=eng.db.tables.len() {return false}
+    if p.shortNames!=eng.state.settings.shortNames || p.fullNames!=eng.state.settings.fullNames {return false}
+    eng.db.tables[i].root==p.root && eng.db.tables[i].sql==p.sql && eng.db.tables[i].name==p.name
+}
+fn boundTable(t:Table,ti:u64,eng:Engine) -> BoundPlan {
+    BoundPlan {ti,cookie:eng.db.cookie,root:t.root,sql:t.sql.clone(),name:t.name.clone(),
+        shortNames:eng.state.settings.shortNames,fullNames:eng.state.settings.fullNames}
+}
+fn boundAppendable(t:Table,eng:Engine) -> bool {
+    if eng.state.describe || eng.state.fk || eng.state.inTrigger || eng.state.settings.countRows {return false}
+    if eng.state.queryOnly || eng.opt.readonly!=0 || eng.db.autoVac!=0 || eng.db.wal || eng.db.blankFormat {return false}
+    if !eng.db.objects.is_empty() || t.auto || t.without || !t.refs.is_empty() || !t.checks.is_empty() {return false}
+    for col in t.cols {if !col.generated.is_empty() || !col.dflt.is_empty() {return false}}
+    true
+}
+
+// Expression keywords can be literals or modifiers even when a column
+// with that name exists. Only accept an ordinary identifier here.
+fn bareBoundColumn(arg:Token) -> bool {
+    if arg.tag==3 {return true}
+    if arg.tag!=1 {return false}
+    let k=arg.key
+    if qReserved(k) || k=="SELECT" || k=="THEN" || k=="WHEN" || k=="ELSE" || k=="AND" ||
+       k=="OR" || k=="AS" || k=="CASE" || k=="CURRENT_DATE" || k=="CURRENT_TIME" ||
+       k=="CURRENT_TIMESTAMP" || k=="NULL" || k=="ALL" || k=="DISTINCT" {return false}
+    true
+}
+
+// A single unaliased field identified by an explicit rowid-alias column
+// has known metadata. Borrow tokens and columns, retain just the ordinal
+// in the usual schema-checked point plan. Ambiguous forms, implicit rowids
+// and nondefault naming rules still use the projection parser below.
+fn preparePointColumn(eng:Engine,mut st:Statement) -> bool {
+    let c=st.source
+    if c.ts.len()!=9 || c.ts[2].key!="FROM" || c.ts[4].key!="WHERE" || c.ts[7].tag!=6 {return false}
+    let op=c.ts[6].key
+    if op!="=" && op!="==" && op!="IS" {return false}
+    if !eng.state.settings.shortNames || eng.state.settings.fullNames {return false}
+    if !bareBoundColumn(c.ts[1]) || !bareBoundColumn(c.ts[5]) {return false}
+    let src=c.ts[3]
+    if (src.tag!=1 && src.tag!=3) || upper(src.value).starts_with("SQLITE_") {return false}
+    let i=tableIndex(eng.db,src.value)
+    if i==eng.db.tables.len() {return false}
+    let t=eng.db.tables[i]
+    if t.sql.is_empty() || t.without || hasVirtualFields(t) {return false}
+    let key=colIndex(t,c.ts[5].value)
+    if key==t.cols.len() || !t.cols[key].pk || t.cols[key].hidden {return false}
+    let col=colIndex(t,c.ts[1].value)
+    if col==t.cols.len() || t.cols[col].hidden {return false}
+    let p=boundTable(t,i,eng)
+    p.kind=2
+    p.columns.push(col)
+    let shape=ResultSet {names:[t.cols[col].name.clone()],declarations:[t.cols[col].decl.clone()]}
+    st.compiled=p
+    st.meta=shape
+    true
+}
+
+// One unfiltered COUNT, SUM, MIN or MAX on a main table can bind
+// without cloning the database. Keep only the resolved column ordinal.
+// All other shapes go through the full projection and query planners.
+fn plainAggregateSource(eng:Engine) -> bool {
+    !eng.state.describe && !eng.state.inTrigger && !eng.state.queryOnly &&
+        !eng.state.settings.reverseScan && eng.db.objects.is_empty() && boundMain(eng)
+}
+// Classify a supported scalar once. The plan holds no row or prior result.
+// A new schema binding always classifies the operation afresh.
+fn boundFoldCode(op:str) -> u8 {
+    if op=="COUNT" {return 1}
+    if op=="SUM" {return 2}
+    if op=="MIN" {return 3}
+    if op=="MAX" {return 4}
+    0
+}
+fn prepareAggregate(eng:Engine,mut st:Statement) -> bool fails {Problem} {
+    let c=st.source
+    if c.ts.len()!=8 || peek(c)!="SELECT" || c.ts[2].key!="(" || c.ts[4].key!=")" || c.ts[5].key!="FROM" {return false}
+    let op=c.ts[1].key
+    let code=boundFoldCode(op)
+    if code==0 {return false}
+    let src=c.ts[6]
+    if (src.tag!=1 && src.tag!=3) || upper(src.value).starts_with("SQLITE_") || !plainAggregateSource(eng) {return false}
+    let i=tableIndex(eng.db,src.value)
+    if i==eng.db.tables.len() {return false}
+    let t=eng.db.tables[i]
+    if t.sql.is_empty() || t.without || hasVirtualFields(t) {return false}
+    let bound=boundTable(t,i,eng)
+    let arg=c.ts[3]
+    if arg.key=="*" {
+        if op!="COUNT" {return false}
+    } else {
+        if !bareBoundColumn(arg) {return false}
+        let e=bindCol(t,"",arg.value,arg.start.to_i64())?
+        if e.op!="COL" || !e.collate.is_empty() {return false}
+        bound.columns.push(e.index)
+        // The declaration is stable as long as boundSchema succeeds. Avoid
+        // allocating an uppercased type on every scalar reset. A rowid alias
+        // outside the column array must still use the ordinary fallback.
+        if e.index<t.cols.len() {bound.aggregateNonReal=!real_decl(t.cols[e.index].decl)}
+    }
+    bound.kind=4
+    bound.aggregateOp=code
+    let shape=ResultSet {names:[sliceSql(c,1,5)],declarations:[""]}
+    st.compiled=bound
+    st.meta=shape
+    true
+}
+fn boundAggregateExpr(st:Statement) -> Expr {
+    let e=Expr {op:st.source.ts[1].key.clone()}
+    if !st.compiled.columns.is_empty() {e.args.push(Expr {op:"COL",index:st.compiled.columns[0]})}
+    e
+}
+
+fn prepareBoundInsert(eng:Engine,mut c:Cursor,slots:u64) -> Option<BoundPlan> fails {Problem} {
+    c.at+=1
+    if !eat(mut c,"INTO") {return .None}
+    let name=dbName(mut c)?
+    if upper(name).starts_with("SQLITE_") {return .None}
+    let i=findTable(eng.db,name)?
+    if !boundAppendable(eng.db.tables[i],eng) || slots!=eng.db.tables[i].cols.len() {return .None}
+    if !eat(mut c,"VALUES") || !eat(mut c,"(") {return .None}
+    for j in 0..slots {
+        if j>0 && !eat(mut c,",") {return .None}
+        if c.ts[c.at].tag!=6 {return .None}
+        c.at+=1
+    }
+    if !eat(mut c,")") || !done(c) {return .None}
+    let plan=boundTable(eng.db.tables[i],i,eng)
+    plan.kind=3
+    for j in 0..eng.db.tables[i].cols.len() {
+        if eng.db.tables[i].cols[j].pk {plan.pk=j}
+        plan.affinities.push(affinityKind(eng.db.tables[i].cols[j].decl))
+    }
+    .Some(plan)
+}
+
+fn prepareBound(eng:Engine,mut st:Statement) -> bool fails {Problem} {
+    if st.slots.is_empty() {return prepareAggregate(eng,mut st)?}
+    if st.source.ts.len()>128 || !boundMain(eng) {return false}
+    let key=peek(st.source)
+    if key!="SELECT" && key!="INSERT" {return false}
+    if key=="SELECT" && st.slots.len()==1 && preparePointColumn(eng,mut st) {return true}
+    if key=="INSERT" {
+        // Only the cursor position changes during this parse. Restore
+        // it for execution or for the ordinary planner on a miss.
+        let at=st.source.at
+        let n=st.slots.len()
+        let candidate=try {prepareBoundInsert(eng,mut st.source,n)?} catch {_=>.None}
+        st.source.at=at
+        st.compiled=candidate ?? {return false}
+        return true
+    }
+    let c=st.source.clone()
+    c.at+=1
+    let shape=ResultSet {}
+    if c.ts[c.at].tag==6 {
+        for j in 0..st.slots.len() {
+            if j>0 && !eat(mut c,",") {return false}
+            if c.ts[c.at].tag!=6 {return false}
+            let label=c.ts[c.at].value.clone()
+            c.at+=1
+            if eat(mut c,"AS") {label=ident(mut c)?}
+            shape.names.push(label)
+            shape.declarations.push("")
+        }
+        if !done(c) {return false}
+        st.compiled.kind=1
+        st.meta=shape
+        return true
+    }
+    if st.slots.len()!=1 {return false}
+    let from=c.at
+    while from<c.ts.len() && c.ts[from].key!="FROM" {from+=1}
+    if from+2>=c.ts.len() {return false}
+    c.at=from+1
+    let name=dbName(mut c)?
+    if upper(name).starts_with("SQLITE_") {return false}
+    let i=findTable(eng.db,name)?
+    if eng.db.tables[i].without || eng.db.tables[i].sql.is_empty() {return false}
+    if !eat(mut c,"WHERE") {return false}
+    if c.ts[c.at].tag!=1 && c.ts[c.at].tag!=3 {return false}
+    let lhs=ident(mut c)?
+    let field=bindCol(eng.db.tables[i],"",lhs,0)?
+    if !qePrimary(eng.db.tables[i],field) || !(eat(mut c,"=") || eat(mut c,"==") || eat(mut c,"IS")) {return false}
+    if c.ts[c.at].tag!=6 || c.at+2!=c.ts.len() {return false}
+    c.at=1
+    let plan=QPlan {source:name,shortNames:eng.state.settings.shortNames,fullNames:eng.state.settings.fullNames}
+    qSelectTerms(mut c,eng.db.tables[i],mut plan)?
+    if c.at!=from || plan.terms.is_empty() {return false}
+    let bound=boundTable(eng.db.tables[i],i,eng)
+    for term in plan.terms {
+        if term.op!="COL" && term.op!="ROWID" {return false}
+        bound.columns.push(if term.op=="ROWID" {std.u64.MAX} else {term.index})
+        shape.names.push(term.label.clone())
+        shape.declarations.push(term.decl.clone())
+    }
+    bound.kind=2
+    st.compiled=bound
+    st.meta=shape
+    true
+}
+
+// For rows whose values already have the desired storage classes, there
+// is no further conversion to do. All other types, strict declarations and
+// default/conflict behavior go through the full validator.
+fn exactBoundRow(t:Table,p:BoundPlan,mut row:Row,high:i64) -> bool {
+    if t.strict || row.cells.len()!=p.affinities.len() {return false}
+    for j in 0..row.cells.len() {
+        let kind=row.cells[j].kind
+        if kind==0 {
+            if t.cols[j].required && j!=p.pk {return false}
+        } else if p.affinities[j]!=0 && p.affinities[j]!=4 && p.affinities[j]!=kind {return false}
+    }
+    if p.pk<row.cells.len() && row.cells[p.pk].kind!=0 {
+        if row.cells[p.pk].kind!=1 {return false}
+        row.id=row.cells[p.pk].num
+    } else {
+        if high==std.i64.MAX {return false}
+        row.id=high+1
+        if p.pk<row.cells.len() {row.cells[p.pk]=intv(row.id)}
+    }
+    true
+}
+
+fn stepBound(mut st:Statement,mut eng:Engine) -> bool fails {Problem} {
+    if st.compiled.kind==0 || !boundSchema(st.compiled,eng) {return false}
+    let i=st.compiled.ti
+    if st.compiled.kind==4 {
+        if !plainAggregateSource(eng) {return false}
+        let term=boundAggregateExpr(st)
+        let v=scanInteger(eng.db.tables[i],term,Expr {val:intv(1)}) ?? {return false}
+        st.result.rows.push(Row {id:1,cells:[v]})
+        return true
+    }
+    if st.compiled.kind==3 {
+        if !boundAppendable(eng.db.tables[i],eng) || eng.db.pages<2 || eng.db.pages.to_i64()>eng.state.settings.maxPages {return false}
+        if eng.db.pages*eng.db.pageSize!=eng.data.len() {return false}
+        let place=appendSlot(eng.data.view_of(),eng.db.pageSize,st.compiled.root) ?? .None
+        let slot=place ?? {return false}
+        if (slot.count==0)!=eng.db.tables[i].rows.is_empty() {return false}
+        let row=Row {id:0,cells:Vec.with_capacity<Value>(st.slots.len())}
+        for k in st.slots {row.cells.push(st.values[k].clone())}
+        let high=slot.high
+        if !exactBoundRow(eng.db.tables[i],st.compiled,mut row,high) {
+            if !validateRow(eng.db.tables[i],mut row,mut high,true,"",eng.state)? {return false}
+        }
+        let last=row.id
+        let secure=eng.state.settings.secure
+        if !storeAppend(mut eng,i,slot,move row,secure) {return false}
+        eng.state.last=last
+        finishAppend(mut eng)
+        return true
+    }
+    let out=Row {id:1,cells:[]}
+    if st.compiled.kind==1 {
+        for k in st.slots {out.cells.push(st.values[k].clone())}
+    } else {
+        let k=st.slots[0]
+        if st.values[k].kind==0 {return true}
+        if st.values[k].kind!=1 {return false}
+        let j=qSeekIndex(eng.db.tables[i],st.values[k].num)
+        if j==eng.db.tables[i].rows.len() {return true}
+        for col in st.compiled.columns {
+            if col==std.u64.MAX {out.cells.push(intv(eng.db.tables[i].rows[j].id))}
+            else {out.cells.push(eng.db.tables[i].rows[j].cells[col].clone())}
+        }
+    }
+    st.result.rows.push(out)
+    true
+}

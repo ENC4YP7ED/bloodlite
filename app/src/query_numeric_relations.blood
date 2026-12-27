@@ -1,0 +1,311 @@
+namespace bloodlite
+
+// GROUP BY shares a sort with an equivalent ORDER BY. A rowid or a
+// prefix of an ordered index can supply the groups directly.
+fn qnrStats(db:Database,name:str) -> Vec<QStatKey> {
+    let stats=qsRead(db,name)
+    if stats.is_empty() {stats.push(QStatKey {name:"",counts:[200]})}
+    stats
+}
+fn qnrUsed(p:QPlan) -> Set<u64> {
+    let used=Set.new<u64>()
+    for e in p.terms {qNeeds(e,mut used)}
+    for e in p.groups {qNeeds(e,mut used)}
+    for sort in p.sorts {qNeeds(sort.expr,mut used)}
+    qNeeds(p.filters,mut used)
+    qNeeds(p.having,mut used)
+    used
+}
+fn qnrGroupOrder(p:QPlan) -> Vec<QSort> {
+    let order:Vec<QSort> = []
+    for e in p.groups {order.push(QSort {expr:e.clone()})}
+    order
+}
+fn qnrDeferred(db:Database,r:QStatRoute) -> u64 {
+    if !r.cover && r.index<db.objects.len() {return 1}
+    0
+}
+// The grouping loop starts with the key registers and the accumulator
+// reset subroutine. Numeric plan IDs count the setup, loop instructions
+// and (when needed) the sorter drain before the subsequent output sort.
+fn qnrGroupEnd(mut out:ResultSet,p:QPlan,at:u64,temporary:bool) {
+    if temporary {qnPut(mut out,at,0,0,"USE TEMP B-TREE FOR GROUP BY")}
+    let sorted=!p.sorts.is_empty() && !qeMatches(p.groups,p.sorts)
+    let position=at+24
+    if temporary {position+=8}
+    let fields:u64=0
+    let calls:u64=0
+    for term in p.terms {
+        if aggregation(term.op) {
+            calls+=1
+            position+=term.args.len()
+            if temporary {position+=term.args.len()}
+        } else {fields+=1}
+    }
+    if fields>0 {position+=2+fields}
+    if p.groups.len()>1 {position+=2*(p.groups.len()-1)}
+    if calls>1 {position+=3*(calls-1)}
+    position+=qnOperands(p.having)
+    for term in p.terms {
+        if !term.distinct {continue}
+        let name=std.text.ascii_lower_str(term.op)
+        position+=if sorted {2u64} else {1u64}
+        if p.groups.len()==1 && term.args.len()==1 && p.groups[0].op=="COL" && term.args[0].op=="COL" && p.groups[0].index==term.args[0].index {
+            position-=if temporary {2u64} else {1u64}
+        }
+        qnPut(mut out,position,0,0,"USE TEMP B-TREE FOR $name(DISTINCT)")
+        position+=3
+    }
+    if !sorted {return}
+    if p.limit!=std.u64.MAX {position+=5}
+    qnPut(mut out,position,0,0,"USE TEMP B-TREE FOR ORDER BY")
+}
+fn qnrGroup(mut out:ResultSet,t:Table,db:Database,p:QPlan,start:u64) fails {Problem} {
+    let order=qnrGroupOrder(p)
+    let stats=qnrStats(db,p.source)
+    let used=qnrUsed(p)
+    let path=qsSingle(t,db,p.source,p.hint,p.filters,used,order,stats,false)
+    // Even when only the first term is ordered, the leading key can
+    // justify an index traversal. The remaining terms still need a sorter.
+    if path.ordered==0 && path.bounds=="" && order.len()>1 && p.hint=="" {
+        let first=qsSingle(t,db,p.source,"",p.filters,used,[order[0].clone()],stats,false)
+        if first.ordered>0 {path=first}
+    }
+    if p.hint=="-" {
+        let n=stats[0].counts[0]
+        path=QStatRoute {cost:n+16,rows:n}
+    }
+    if path.cost==std.u64.MAX {fail qnUnsupported()}
+    let direct=path.ordered==order.len()
+    let fixed=true
+    for term in p.groups {
+        if term.op!="COL" || !qeBounds(t,p.filters,term.index).eq || qsProbes(p.filters,term.index)>1 {fixed=false;break}
+    }
+    let pc=start+5+qnrDeferred(db,path)
+    if !qsRowValue(p.filters) && !truth(p.filters.val) {pc+=1}
+    qnPut(mut out,pc,0,path.cost,qsDescribe(t,db,path))
+    let body=qnLoop(p.filters,path)
+    if path.bounds=="" {
+        body+=qnrDeferred(db,path)
+        // BETWEEN shares the input register. A short IN list uses
+        // comparisons, while longer lists build an ephemeral lookup.
+        if p.filters.op=="BETWEEN" {body-=1}
+        if p.filters.op=="IN" {
+            let count=qnIn(p.filters)
+            if count==2 {body+=1} else if count>2 {body+=6+3*count}
+        }
+    }
+    qnrGroupEnd(mut out,p,pc+1+body,!direct && !fixed)
+}
+
+struct QNInput {
+    tab:Table, name:str, offset:u64, key:u64=std.u64.MAX
+    scan:QStatRoute=QStatRoute {}, seek:QStatRoute=QStatRoute {}
+    total:u64=200, extra:u64=0, automatic:bool=false, inherited:bool=false, predicate:Expr=Expr {val:Value {kind:1,num:1}}
+}
+fn qnrLocal(e:Expr,offset:u64,width:u64) -> Expr {
+    if e.op=="AND" {
+        let x=qnrLocal(e.args[0],offset,width)
+        let y=qnrLocal(e.args[1],offset,width)
+        if x.op=="" {return y}
+        if y.op=="" {return x}
+        return Expr {op:"AND",args:[x,y]}
+    }
+    if e.args.len()>0 && e.args[0].op=="COL" && e.args[0].index>=offset && e.args[0].index<offset+width {
+        for k in 1..e.args.len() {if qsRowValue(e.args[k]) {return Expr {val:intv(1)}}}
+        let result=e.clone()
+        result.args[0].index-=offset
+        return result
+    }
+    Expr {val:intv(1)}
+}
+fn qnrPrice(mut side:QNInput,p:QPlan,db:Database,needs:Set<u64>,automatic:bool) {
+    let stats=qnrStats(db,side.name)
+    let total=stats[0].counts[0]
+    side.total=total
+    let used=Set.new<u64>()
+    for j in 0..side.tab.cols.len() {
+        if j==side.key || needs.contains(j+side.offset) {
+            let _=used.insert(j)
+            if j!=side.key && !side.tab.cols[j].pk && !side.tab.cols[j].hidden {side.extra+=1}
+        }
+    }
+    side.predicate=qnrLocal(p.filters,side.offset,side.tab.cols.len())
+    let terms=if p.groups.is_empty() {p.sorts.clone()} else {qnrGroupOrder(p)}
+    let order:Vec<QSort> = []
+    for term in terms {
+        let e=term.expr
+        if e.op!="COL" || e.index<side.offset || e.index>=side.offset+side.tab.cols.len() {break}
+        let item=term.clone()
+        item.expr.index-=side.offset
+        order.push(item)
+    }
+    side.scan=qsSingle(side.tab,db,side.name,"",side.predicate,used,order,stats,false)
+    if side.predicate.args.len()==2 && side.predicate.op=="=" {
+        let v=side.predicate.args[1].val
+        let delta=if v.kind==1 && v.num>=-1 && v.num<=1 {10u64} else {20u64}
+        side.scan.rows=std.num.min(side.scan.rows,qsDecr(total,delta))
+    }
+    if side.scan.bounds=="rowid=?" {side.scan.cost=qCostPlus(qsDepth(total),16)}
+    if side.key==std.u64.MAX {side.seek=side.scan.clone();return}
+    let key=colExpr(side.tab,side.key)
+    let filter=Expr {op:"=",args:[key,Expr {val:intv(1)}]}
+    side.seek=qsSingle(side.tab,db,side.name,"",filter,used,[],stats,false)
+    if side.seek.bounds=="rowid=?" {side.seek.cost=qCostPlus(qsDepth(total),16)}
+    let rowid=qeBounds(side.tab,side.predicate,std.u64.MAX)
+    if (rowid.low || rowid.high) && side.seek.index<db.objects.len() {
+        let obj=db.objects[side.seek.index]
+        // A rowid index ends with its table key. Once all declared
+        // columns are bound, the final range can use that key too.
+        if side.seek.nEq==obj.columns.len() {
+            let weight=qsWidth(side.tab,obj,used,mut side.seek)
+            side.seek.rows=qsRange(side.seek.rows,rowid,false)
+            side.seek.cost=qCostPlus(qsDepth(total),side.seek.rows+weight)
+            if !side.seek.cover {side.seek.cost=qCostPlus(side.seek.cost,side.seek.rows+16)}
+            side.seek.bounds.push(" AND ")
+            side.seek.bounds.push(qeCondition(rowid,"rowid"))
+        }
+    }
+    if side.seek.bounds=="" && automatic && total>43 {
+        side.automatic=true
+        side.seek=QStatRoute {cost:53,rows:43,cover:true}
+    }
+}
+fn qnrPairCost(a:QNInput,b:QNInput,p:QPlan) -> u64 {
+    let price=a.scan.rows+b.seek.cost
+    if b.automatic {
+        price=if a.scan.rows==0 {b.scan.cost} else {qCostPlus(price,b.total+qsDepth(b.total)+28)}
+    }
+    let cost=qCostPlus(qsDecr(a.scan.cost,2),price)
+    let terms=if p.groups.is_empty() {p.sorts.len()} else {p.groups.len()}
+    if a.scan.ordered<terms {
+        let rows=a.scan.rows+b.seek.rows
+        let sorted=if p.limit==std.u64.MAX {rows} else {std.num.min(rows,qProbeCost(p.limit))}
+        // A bounded top-N sort pays comparisons and heap updates per
+        // incoming row even if only a few results survive.
+        let work=if p.limit==std.u64.MAX {10u64} else {20u64}
+        cost=qCostPlus(cost,rows+qsDepth(sorted)+work)
+    }
+    cost
+}
+fn qnrJoinPlan(mut out:ResultSet,a:QNInput,b:QNInput,db:Database,p:QPlan,start:u64,left:bool) {
+    let grouped=!p.groups.is_empty()
+    let pc=start+2+qnrDeferred(db,a.scan)
+    if grouped {pc+=4} else if p.combine {pc+=1}
+    let seek=b.seek.clone()
+    let auto=b.automatic
+    if auto && a.scan.rows==0 {auto=false;seek=b.scan.clone()}
+    let deferred=qnrDeferred(db,seek)
+    pc+=deferred
+    qnPut(mut out,pc,0,a.scan.cost,qsDescribe(a.tab,db,a.scan))
+    pc+=2
+    if a.inherited {pc+=if a.scan.bounds=="" {4u64} else {5u64}}
+    else if a.scan.bounds=="rowid=?" {pc+=1}
+    else if a.scan.bounds.contains("rowid>") {if qeBounds(a.tab,a.predicate,std.u64.MAX).high {pc+=3}}
+    else if a.scan.bounds!="" {pc+=qnLoop(a.predicate,a.scan)-1}
+    else {pc+=2*qnOperands(a.predicate)}
+    let suffix=if left {" LEFT-JOIN"} else {""}
+    let body=if seek.bounds=="rowid=?" {3u64} else if seek.bounds=="" {if b.key==std.u64.MAX {2u64} else {5u64}} else {6u64+deferred}
+    if auto {
+        let target=b.tab.name
+        let key=b.tab.cols[b.key].name
+        pc+=2
+        qnPut(mut out,pc,0,0,"BLOOM FILTER ON $target ($key=?)")
+        pc+=9+b.extra
+        let partial=a.inherited || b.inherited
+        if partial {pc+=if a.inherited {2u64} else {4u64}}
+        let kind=if partial {"PARTIAL "} else {""}
+        qnPut(mut out,pc,0,seek.cost,"SEARCH $target USING AUTOMATIC ${kind}COVERING INDEX ($key=?)$suffix")
+        body=7
+    } else {
+        qnPut(mut out,pc,0,seek.cost,"${qsDescribe(b.tab,db,seek)}$suffix")
+    }
+    if left {body+=2}
+    if grouped {qnrGroupEnd(mut out,p,pc+body,a.scan.ordered<p.groups.len());return}
+    if !p.combine && a.scan.ordered<p.sorts.len() {
+        let fields=p.terms.len()
+        for term in p.sorts {
+            let present=false
+            for e in p.terms {if e.op==term.expr.op && e.index==term.expr.index {present=true;break}}
+            if !present {fields+=1}
+        }
+        let end=pc+body+fields+4
+        if p.limit!=std.u64.MAX {end+=5}
+        qnPut(mut out,end,0,0,"USE TEMP B-TREE FOR ORDER BY")
+    }
+}
+// Propagate a constant equality across an inner join, preserving
+// which side must still read and compare the original expression.
+fn qnrInherit(mut side:QNInput) {
+    side.inherited=true
+    if !side.automatic && side.seek.bounds!="" {side.scan=side.seek.clone()}
+    side.scan.rows=std.num.min(side.scan.rows,qsDecr(side.total,20))
+}
+fn qnrJoin(mut out:ResultSet,c:Cursor,t:Table,db:Database,s:Session,p:QPlan,start:u64) fails {Problem} {
+    let scan=qSlice(c,p.from+1,p.after)
+    let a=QNInput {tab:qSource(mut scan,db,s,0)?,name:p.source.clone(),offset:0}
+    qExposeRowid(mut a.tab)
+    let left=false
+    let cross=false
+    let natural=false
+    while !done(scan) {
+        if eat(mut scan,"JOIN") || eat(mut scan,",") {break}
+        if peek(scan)=="RIGHT" || peek(scan)=="FULL" {fail qnUnsupported()}
+        if peek(scan)=="LEFT" {left=true}
+        if peek(scan)=="CROSS" {cross=true}
+        if peek(scan)=="NATURAL" {natural=true}
+        scan.at+=1
+    }
+    if done(scan) {fail qnUnsupported()}
+    let source=scan.ts[scan.at].value.clone()
+    let b=QNInput {tab:qSource(mut scan,db,s,0)?,name:source,offset:a.tab.cols.len()}
+    qExposeRowid(mut b.tab)
+    if a.tab.without || b.tab.without {fail qnUnsupported()}
+    let keys:Vec<QProbe> = []
+    if eat(mut scan,"ON") {
+        let on=parseExpr(mut scan,t,1,0)?
+        qProbeCondition(on,b.offset,mut keys)
+    } else if natural || eat(mut scan,"USING") {
+        let name=""
+        if !natural {need(mut scan,"(")?;name=ident(mut scan)?;need(mut scan,")")?}
+        for j in 0..b.tab.cols.len() {
+            if b.tab.cols[j].hidden || (!natural && !same(name,b.tab.cols[j].name)) {continue}
+            let i=qVisible(a.tab,b.tab.cols[j].name)
+            if i<a.tab.cols.len() {keys.push(QProbe {a:colExpr(a.tab,i),b:colExpr(b.tab,j),seq:""})}
+        }
+    }
+    if !done(scan) {fail qnUnsupported()}
+    if keys.is_empty() && !left {qProbeCondition(p.filters,b.offset,mut keys)}
+    if keys.len()>1 {fail qnUnsupported()}
+    if !keys.is_empty() {a.key=keys[0].a.index;b.key=keys[0].b.index}
+    let used=qnrUsed(p)
+    qnrPrice(mut a,p,db,used,s.settings.automatic)
+    qnrPrice(mut b,p,db,used,s.settings.automatic)
+    if !left && !keys.is_empty() {
+        if qeBounds(a.tab,a.predicate,a.key).eq {qnrInherit(mut b)}
+        else if qeBounds(b.tab,b.predicate,b.key).eq {qnrInherit(mut a)}
+    }
+    let forward=qnrPairCost(a,b,p)
+    let backward=qnrPairCost(b,a,p)
+    // When the propagated equality is still estimated at the index's
+    // normal fanout, it binds the join key before the original probe.
+    // If both sides are clipped by a stronger row estimate, retain FROM order.
+    let first=backward==forward && b.inherited && b.scan.bounds!="" && b.scan.rows==b.seek.rows
+    let flip=!left && !cross && (backward<forward || first)
+    if flip {qnrJoinPlan(mut out,b,a,db,p,start,false)}
+    else {qnrJoinPlan(mut out,a,b,db,p,start,left)}
+}
+
+test "numeric join aliases keep both source names and estimate covering seeks" {
+    let eng=Engine {data:std.bytes.Bytes.new(),snapshot:std.bytes.Bytes.new()}
+    let sql=".explain off\nCREATE TABLE stock(id INTEGER PRIMARY KEY, category TEXT); CREATE INDEX by_name ON stock(category); EXPLAIN QUERY PLAN SELECT x.id FROM stock x JOIN stock y USING(category);"
+    assert runScript(sql,mut eng)==0
+    assert eng.out.to_str()?=="3|0|216|SCAN x\n5|0|56|SEARCH y USING COVERING INDEX by_name (category=?)\n"
+}
+
+test "numeric groups avoid a temporary sorter when the index supplies every key" {
+    let eng=Engine {data:std.bytes.Bytes.new(),snapshot:std.bytes.Bytes.new()}
+    let sql=".explain off\nCREATE TABLE people(id INTEGER PRIMARY KEY, surname TEXT); EXPLAIN QUERY PLAN SELECT surname,count(*) FROM people GROUP BY surname; CREATE INDEX family ON people(surname); EXPLAIN QUERY PLAN SELECT surname,count(*) FROM people GROUP BY surname;"
+    assert runScript(sql,mut eng)==0
+    assert eng.out.to_str()?=="6|0|216|SCAN people\n8|0|0|USE TEMP B-TREE FOR GROUP BY\n6|0|216|SCAN people USING COVERING INDEX family\n"
+}

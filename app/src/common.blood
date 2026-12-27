@@ -1,0 +1,53 @@
+namespace bloodlite
+
+pub struct Value {
+    kind: i64 = 0, num: i64 = 0, real: f64 = 0.0, text: str = ""
+}
+pub struct Row {
+    id: i64, cells: Vec<Value>, stored:u64=0, legacy:bool=false
+}
+pub struct Column {
+    name: str, decl: str, pk: bool, required: bool
+    qualifier:str="", hidden:bool=false, collate:str="", ordinal:u64=0
+    dflt:str="", policy:str="", generated:str="", virtual:bool=false
+}
+pub struct Table {
+    name: str, sql: str, cols: Vec<Column>, rows: Vec<Row>
+    root:u64=0, seq:u64=0, auto:bool=false, strict:bool=false
+    without:bool=false, primary:SchemaObject=SchemaObject {kind:"index",name:"",tbl:"",sql:""}
+    // Statement-local edit order. Never serialized as schema metadata.
+    // Only sqlite_stat1 uses this connection-local snapshot. SQL reads see rows.
+    plannerLoaded:bool=false, plannerRows:Vec<Row> = []
+    individualDelete:bool=false, replacementRows:Vec<Row> = []
+    keyEdits:Vec<(i64,i64)> = [], rewriteKeys:bool=false
+    checks:Vec<CheckRule> = [], refs:Vec<Reference> = []
+}
+pub struct Reference {
+    columns:Vec<u64>, parent:str, names:Vec<str> = []
+    ondelete:str="NO ACTION", onupdate:str="NO ACTION", deferred:bool=false
+}
+pub struct CheckRule { name:str, sql:str }
+pub struct SchemaObject {
+    kind:str, name:str, tbl:str, sql:str, root:u64=0, seq:u64=0, unique:bool=false
+    columns:Vec<u64> = [], descending:Vec<bool> = [], collations:Vec<str> = []
+    expressions:Vec<str> = [], predicate:str=""
+    policy:str="", origin:str="c", active:bool=false, rebuild:bool=false, legacy:bool=false, physical:Vec<i64> = []
+}
+pub struct ForeignTouch {root:u64,id:i64,relation:u64}
+pub struct Database {
+    pendingExpiry:str=""
+    autoVac:u64=0, vacSteps:u64=0, blankFormat:bool=false, headerEncoding:u64=0
+    modules:Vec<str> = [], memoryJournal:bool=false
+    fkChecks:Vec<ForeignTouch> = [], implicitDrop:u64=0, identicalUpdate:bool=false
+    changes: u64 = 0, cookie: u64 = 0, tables: Vec<Table>
+    objects:Vec<SchemaObject> = [], userver:u64=0, appid:u64=0, freepages:Vec<u64> = [], trunkOffsets:Vec<u64> = [], pages:u64=0, clearMode:i64=0, pageSize:u64=4096, encoding:u64=1, wal:bool=false
+}
+
+pub fn upper(s: str) -> str {
+    let dst = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        dst.push_byte(if c >= 97 && c <= 122 { c - 32 } else { c })
+    }
+    try { dst.to_str()? } catch { std.Malformed {} => "" }
+}

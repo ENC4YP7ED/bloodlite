@@ -1,0 +1,111 @@
+namespace bloodlite
+
+@repr(C) @derive(Copy)
+pub struct Status {
+    stdout_n:i64=0, stderr_n:i64=0, image_n:i64=0, mode:i64=0
+    headers:i64=0, source:i64=0, bail:i64=0, readonly:i64=0
+}
+// A top-level read can return complete rows before a later step fails.
+struct ResultSet { printSource:u64=0, pending:Problem=Problem {message:""}, names: Vec<str> = [], rows: Vec<Row> = [], declarations:Vec<str> = [], collations:Vec<str> = [] }
+fn quote(v:Value) -> str {
+    if v.kind==2 && v.real.is_infinite() {return if v.real<0.0 {"-9.0e+999"} else {"9.0e+999"}}
+    if v.kind==0 { return "NULL" }
+    if v.kind==4 { let h=std.text.ascii_lower_str(v.text); return "x'$h'" }
+    if v.kind==3 { let s=v.text.replace("'","''")
+        for i in 0..s.len() {
+            if s.byte(i)<32 {
+                let b=""
+                for j in 0..s.len() {
+                    let x=s.byte(j)
+                    if x==92 { b.push("\\\\") }
+                    else if x<32 { b.push("\\u"); b.push(std.text.fmt_hex_u64(x.to_u64(),4)) }
+                    else if s.is_char_boundary(j) {
+                        let z=loop (k:u64=j+1) { if s.is_char_boundary(k) { break k };continue(k+1) }
+                        b.push(s[j..z])
+                    }
+                }
+                return "unistr('$b')"
+            }
+        }
+        return "'$s'" }
+    plain(v)
+}
+fn bufferCell(v:Value,mode:i64,mut buf:std.bytes.Bytes) {
+    if rawText(v) {buf.push_bytes(rawOutputBytes(v,mode));return}
+    if v.kind==3 && beforeZero(v.text).len()!=v.text.len() {bufferCell(txt(beforeZero(v.text)),mode,mut buf);return}
+    if mode==2 || mode==3 {
+        buf.push_str(renderCell(v,mode))
+        return
+    }
+    if v.kind==0 { return }
+    let bytes=if v.kind==4 { std.text.from_hex(v.text) ?? [] } else { std.bytes.of_str(plain(v)) }
+    if mode==1 || mode==4 {
+        let protect=bytes.is_empty() && v.kind!=4
+        for b in bytes { if b<=32 || b==34 || b==39 || (mode==1 && b==44) || b>=127 { protect=true; break } }
+        if protect { buf.push_byte(34) }
+        for b in bytes { if b==34 { buf.push_byte(34) }; buf.push_byte(b) }
+        if protect { buf.push_byte(34) }
+    } else {
+        for j in 0..bytes.len() {
+            let b=bytes[j]
+            let crlf=b==13 && j+1<bytes.len() && bytes[j+1]==10
+            if b<32 && b!=9 && b!=10 && !crlf { buf.push_byte(94); buf.push_byte(64+b) }
+            else { buf.push_byte(b) }
+        }
+    }
+}
+fn renderCell(v:Value, mode:i64) -> str {
+    if mode==3 { return quote(v) }
+    if mode==2 {
+        if v.kind==0 { return "null" }
+        if v.kind==3 { return std.json.encode(v.text) }
+        if v.kind==4 {
+            let raw=std.text.from_hex(v.text) ?? []
+            let s="\""
+            for b in raw { s.push("\\u00"); s.push(std.text.fmt_hex_u64(b.to_u64(),2)) }
+            s.push("\""); return s
+        }
+    }
+    plain(v)
+}
+fn render(r:ResultSet, opt:Status, mut dst:std.bytes.Bytes) fails { Problem } {
+    if r.rows.is_empty() && (opt.headers==0 || opt.mode==2) { return }
+    let mode=opt.mode
+    let sep=if mode==0 { "|" } else if mode==4 { "\t" } else { "," }
+    let newline=if mode==1 { "\r\n" } else { "\n" }
+    if mode==2 { dst.push_str("[") }
+    else if opt.headers!=0 {
+        for j in 0..r.names.len() {
+            if j>0 { dst.push_str(sep) }
+            bufferCell(txt(r.names[j]),mode,mut dst)
+        }
+        dst.push_str(newline)
+    }
+    for i in 0..r.rows.len() {
+        if r.printSource!=0 && i!=0 && mode!=2 {shellPrintDrain(r.printSource,i,mut dst)}
+        let row=r.rows[i]
+        if mode==2 { if i>0 { dst.push_str(",\n") }; dst.push_str("{") }
+        for j in 0..row.cells.len() {
+            if j>0 { dst.push_str(sep) }
+            if mode==2 { dst.push_str(std.json.encode(r.names[j])); dst.push_str(":") }
+            bufferCell(row.cells[j],mode,mut dst)
+            if dst.len()>67108864 { fail Problem {message:"output exceeds limit",runtime:true} }
+        }
+        // The JSON writer closes a row when the next step arrives.
+        if r.printSource!=0 && mode==2 {shellPrintDrain(r.printSource,i+1,mut dst)}
+        if mode==2 { dst.push_str("}") } else { dst.push_str(newline) }
+    }
+    if mode==2 { dst.push_str("]\n") }
+}
+fn single(name:str,v:Value) -> ResultSet {
+    ResultSet {names:[name.clone()],rows:[Row {id:1,cells:[v.clone()]}]}
+}
+test "json and csv" {
+    let s=std.bytes.Bytes.new()
+    let r=single("word",txt("hi there"))
+    render(r,Status {mode:2},mut s)?
+    assert s.to_str()?=="[{\"word\":\"hi there\"}]\n"
+    let x=std.bytes.Bytes.new()
+    render(r,Status {mode:1,headers:1},mut x)?
+    assert x.to_str()?=="word\r\n\"hi there\"\r\n"
+}

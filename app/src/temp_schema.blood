@@ -1,0 +1,42 @@
+namespace bloodlite
+
+fn tempCatalog(name:str) -> bool {same(name,"sqlite_temp_schema") || same(name,"sqlite_temp_master")}
+fn mainCatalog(name:str) -> bool {same(name,"sqlite_schema") || same(name,"sqlite_master")}
+fn tempAccess(c:Cursor) -> bool {
+    for k in c.at..c.ts.len()-1 {
+        if tempCatalog(c.ts[k].value) || (same(c.ts[k].value,"temp") && c.ts[k+1].key==".") {return true}
+    }
+    false
+}
+fn attachedReadScope(eng:Engine) -> Database {
+    let scope=eng.db.clone()
+    for i in 0..eng.aux.len() {
+        for t in eng.aux[i].db.tables {
+            if i==0 || tableIndex(scope,t.name)==scope.tables.len() {expiryName(eng.state,t.name,i+1);addBinding(mut scope,t)}
+        }
+    }
+    scope
+}
+// A temporary table may read from the main schema even when the target
+// schema is empty. Source tables must never be copied into the destination.
+fn createTemporaryAs(mut c:Cursor,mut eng:Engine) -> bool fails {Problem} {
+    let q=c.clone()
+    if !eat(mut q,"CREATE") || !eat(mut q,"TABLE") {return false}
+    let quiet=eat(mut q,"IF")
+    if quiet {need(mut q,"NOT")?;need(mut q,"EXISTS")?}
+    let pos=q.ts[q.at].start
+    let name=dbName(mut q)?
+    if !eat(mut q,"AS") {return false}
+    let temp=eng.aux[0].db.clone()
+    if tableIndex(temp,name)<temp.tables.len() || hasObject(temp,"view",name) {
+        if quiet {return true}
+        fail Problem {message:"table $name already exists",pos:pos.to_i64()}
+    }
+    let source=attachedReadScope(eng)
+    let _=createFromQuery(mut q,mut temp,source,eng.state,name)?
+    temp.cookie+=1
+    eng.aux[0].db=temp
+    eng.tempOpened=true
+    c=q
+    true
+}

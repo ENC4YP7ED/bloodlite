@@ -1,0 +1,39 @@
+namespace bloodlite
+
+test "packed literals retain statement boundaries and can be stepped after reset" {
+    let db=Connection.new()
+    db.exec("CREATE TABLE t(v TEXT)")?
+    let sql="-- head\n INSERT INTO t VALUES ('A;''B'),('λ\nx'),(NULL); SELECT count(*) FROM t;"
+    let off:u64=0
+    let st=db.prepare_next(sql,mut off)? ?? {fail Problem {message:"missing insert"}}
+    assert st.parameter_count()==0
+    let c=cursorOf(sql)
+    assert c.ts[4].tag==9
+    assert sql[off..sql.len()]==" SELECT count(*) FROM t;"
+    assert !st.step(mut db)?
+    assert db.changes()==3
+    st.reset()
+    assert !st.step(mut db)?
+    assert db.total_changes()==6
+    assert db.last_insert_rowid()==6
+    let read=db.prepare("SELECT v FROM t ORDER BY rowid")?
+    assert read.step(mut db)?
+    assert read.column(0)?.text=="A;'B"
+    assert read.step(mut db)?
+    assert read.column(0)?.text=="λ\nx"
+    assert read.step(mut db)?
+    assert read.column(0)?.kind==0
+}
+
+test "packed list probe leaves unsupported expressions and bindings alone" {
+    let db=Connection.new()
+    db.exec("CREATE TABLE t(x)")?
+    let stmt=db.prepare("INSERT INTO t VALUES (1),(2),(?1+?2)")?
+    assert stmt.parameter_count()==2
+    stmt.bind(1,intv(3))?
+    stmt.bind(2,intv(5))?
+    assert !stmt.step(mut db)?
+    let sum=db.prepare("SELECT sum(x) FROM t")?
+    assert sum.step(mut db)?
+    assert sum.column(0)?.num==11
+}

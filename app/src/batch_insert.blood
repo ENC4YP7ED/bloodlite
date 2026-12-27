@@ -1,0 +1,267 @@
+namespace bloodlite
+
+// A terminal literal VALUES span has already passed lexical validation,
+// including every tuple's width. Resolve only bare positional INSERTs.
+// This is also a complete metadata check for an unbound statement with
+// no RETURNING clause. The target is checked again on every execution.
+fn batchTarget(c:Cursor,eng:Engine) -> Option<u64> {
+    if c.at!=0 || c.ts.len()!=6 || c.ts[4].tag!=9 || !c.input.is_empty() {return .None}
+    if c.ts[0].key!="INSERT" || c.ts[1].key!="INTO" || c.ts[3].key!="VALUES" {return .None}
+    let token=c.ts[2]
+    if token.tag!=1 && token.tag!=3 {return .None}
+    if token.tag==1 && bareInsertForbidden(token.key) {return .None}
+    if !boundMain(eng) || (token.value.len()>=7 && upper(token.value).starts_with("SQLITE_")) {return .None}
+    let i=tableIndex(eng.db,token.value)
+    if i>=eng.db.tables.len() {return .None}
+    let t=eng.db.tables[i]
+    if t.sql.is_empty() || t.strict || !boundAppendable(t,eng) {return .None}
+    if t.cols.len().to_i64()!=c.ts[4].bound.num {return .None}
+    .Some(i)
+}
+
+// Only the provisional page image and new rows change while decoding.
+// A non-increasing key, coercion, fragmentation, unsupported split or
+// oversized record discards both and retries the ordinary statement.
+fn appendBatch(mut c:Cursor,mut eng:Engine) -> bool {
+    if batchTarget(c,eng) is .None {return false}
+    let rows=try {bulkRows(c,4,false)?} catch {_=>{return false}}
+    if !stageLiteralRows(c,mut eng,move rows) {return false}
+    c.at=c.ts.len()-1
+    true
+}
+
+fn stageLiteralRows(c:Cursor,mut eng:Engine,move rows:Vec<Row>) -> bool {
+    let ti=batchTarget(c,eng) ?? {return false}
+    stageBatchTarget(ti,mut eng,move rows)
+}
+
+fn stageBatchTarget(ti:u64,mut eng:Engine,move rows:Vec<Row>) -> bool {
+    let plan=BoundPlan {ti}
+    literalTypes(eng.db.tables[ti],mut plan)
+    stagePlannedRows(plan,mut eng,move rows)
+}
+
+fn literalTypes(t:Table,mut plan:BoundPlan) {
+    for j in 0..t.cols.len() {
+        let col=t.cols[j]
+        if col.pk {plan.pk=j}
+        let kind=if same(col.decl,"INTEGER") || same(col.decl,"INT") {1i64}
+            else if same(col.decl,"TEXT") {3i64} else {affinityKind(col.decl)}
+        plan.affinities.push(kind)
+    }
+}
+
+fn stagePlannedRows(plan:BoundPlan,mut eng:Engine,move rows:Vec<Row>) -> bool {
+    let ti=plan.ti
+    let width=eng.db.pageSize
+    if eng.db.pages<2 || eng.db.pages*width!=eng.data.len() || !eng.db.freepages.is_empty() {return false}
+    if eng.db.pages.to_i64()>eng.state.settings.maxPages {return false}
+    let root=eng.db.tables[ti].root
+    let place=appendSlot(eng.data.view_of(),width,root) ?? .None
+    let slot=place ?? {return false}
+    if (slot.count==0)!=eng.db.tables[ti].rows.is_empty() {return false}
+    if rows.len()==1 {
+        let row=rows.pop() ?? {return false}
+        if !exactBoundRow(eng.db.tables[ti],plan,mut row,slot.high) {return false}
+        let last=row.id
+        let secure=eng.state.settings.secure
+        if !storeAppend(mut eng,ti,slot,move row,secure) {return false}
+        eng.state.last=last
+        finishAppend(mut eng)
+        return true
+    }
+    let secure=eng.state.settings.secure
+    let enc=eng.db.encoding
+    // A literal list changes just the last leaf until its first split.
+    // Allocate and journal more pages only when a split is necessary.
+    let first=slot.start
+    let data=std.bytes.Bytes.with_capacity(width)
+    if slot.fragmented {data=eng.data.clone()}
+    else {
+        data.push_bytes(eng.data.view_range(first,first+width))
+        slot.start=0
+    }
+    let pages=eng.db.pages
+    let last:i64=0
+    let resume=rows.len()
+    let fresh=eng.db.tables[ti].rows.is_empty() && eng.db.autoVac==0
+    for i in 0..rows.len() {
+        if !exactBoundRow(eng.db.tables[ti],plan,mut rows[i],slot.high) {return false}
+        let row=rows[i]
+        last=row.id
+        if slot.count!=0 && row.id<=slot.high {
+            if row.id==slot.high {return false}
+            if !slot.fragmented {
+                let isRoot=data.len()==width && first==(root-1)*width
+                if stageCompactBelow(mut data,mut slot,row,eng.db.tables[ti].cols,enc,width,isRoot) ?? false {continue}
+            }
+            // Keep the ordinary leaf writer until the actual first split.
+            // A wide cell can reject compact packing without filling the
+            // root. Promoting it then would retain the wrong unused bytes.
+            if fresh && i+1<rows.len() && data.len()>width && data.byte((root-1)*width)==5 {
+                resume=i
+                break
+            }
+            let next=stageBelow(eng,ti,first,row,mut data) ?? {return false}
+            slot=next
+            pages=data.len()/width
+            continue
+        }
+        if slot.fragmented {
+            let filled=stageGap(mut data,slot,row,eng.db.tables[ti].cols,width,enc) ?? {return false}
+            if filled {
+                let right=appendSlot(data.view_of(),width,root) ?? .None
+                slot=right ?? {return false}
+                continue
+            }
+        }
+        if !compactAppend(mut data,slot,row,eng.db.tables[ti].cols,enc) {
+            if !growBatch(eng,first,root,mut slot,mut pages,mut data) {return false}
+            slot.start=data.len()-width
+            slot.top=width
+            slot.count=0
+            slot.fragmented=false
+            if !compactAppend(mut data,slot,row,eng.db.tables[ti].cols,enc) {return false}
+        }
+        slot.count+=1
+        slot.high=row.id
+        slot.top=contentTop(data.view_range(slot.start,slot.start+width),0)
+    }
+    if resume<rows.len() {
+        let high=slot.high
+        for i in resume+1..rows.len() {
+            if !exactBoundRow(eng.db.tables[ti],plan,mut rows[i],high) {return false}
+            last=rows[i].id
+            if last>high {high=last}
+        }
+        if !(stageMixedBatch(mut data,eng.db.tables[ti],rows,resume,enc,width,secure) ?? false) {return false}
+        pages=data.len()/width
+        if data.len()%width!=0 || pages.to_i64()>eng.state.settings.maxPages {return false}
+        data.put_u32_be(28,pages.to_u32())
+    }
+    let count=rows.len().to_i64()
+    if eng.db.tables[ti].rows.is_empty() {eng.db.tables[ti].rows=rows}
+    else {for row in move rows {eng.db.tables[ti].rows.push(row)}}
+    if data.len()==width {eng.data.copy_from_slice(first,data,0,width)}
+    else {
+        // A three-leaf balance can return one page even on an INSERT.
+        // Publish the remaining trunk only after the statement succeeds.
+        if be(data,36,4)==1 {eng.db.freepages.push(be(data,32,4))}
+        eng.data=data
+        eng.db.pages=pages
+    }
+    if !eng.tx || !eng.dirty {eng.db.changes=(eng.db.changes+1)%4294967296}
+    eng.db.memoryJournal=eng.memoryOnly
+    eng.db.clearMode=secure
+    if !eng.memoryOnly {
+        eng.data.put_u32_be(24,eng.db.changes.to_u32())
+        eng.data.put_u32_be(92,eng.db.changes.to_u32())
+        eng.data.put_u32_be(96,FORMAT_VERSION)
+    }
+    eng.state.last=last
+    finishAppend(mut eng)
+    eng.state.changes=count
+    eng.state.total+=count-1
+    true
+}
+
+// A sibling redistribution can leave holes in the rightmost leaf. Honor
+// its freeblock chain before reserving another page for a higher key.
+fn stageGap(mut data:std.bytes.Bytes,slot:AppendSlot,row:Row,cols:Vec<Column>,width:u64,enc:u64) -> Option<bool> {
+    let cell=std.bytes.Bytes.new()
+    let extra=std.bytes.Bytes.new()
+    if pack_record(enc,width,row,cols,mut cell,mut extra,[])!="" || !extra.is_empty() {return .None}
+    appendWithHoles(mut data,width,slot,row.id,cell) ?? .None
+}
+
+fn stageBelow(eng:Engine,ti:u64,first:u64,row:Row,mut data:std.bytes.Bytes) -> Option<AppendSlot> {
+    let width=eng.db.pageSize
+    if data.len()==width {
+        let working=eng.data.clone()
+        working.copy_from_slice(first,data,0,width)
+        data=working
+    }
+    let t=eng.db.tables[ti]
+    let ok=insertWindowRow(mut data,t,row,width,eng.db.encoding,eng.state.settings.secure!=0,false,true) ?? false
+    if !ok || data.len()%width!=0 || (data.len()/width).to_i64()>eng.state.settings.maxPages {return .None}
+    data.put_u32_be(28,(data.len()/width).to_u32())
+    let right=appendSlot(data.view_of(),width,t.root) ?? .None
+    let slot=right ?? {return .None}
+    .Some(slot)
+}
+
+fn growBatch(eng:Engine,first:u64,root:u64,mut slot:AppendSlot,mut pages:u64,mut data:std.bytes.Bytes) -> bool {
+    let width=eng.db.pageSize
+    if data.len()==width {
+        let working=eng.data.clone()
+        working.copy_from_slice(first,data,0,width)
+        slot.start=first
+        data=working
+    }
+    if be(data,36,4)!=0 {return false}
+    let trial=Engine {data:std.mem.replace(mut data,std.bytes.Bytes.new()),snapshot:std.bytes.Bytes.new(),state:eng.state,
+        db:Database {tables:[],pageSize:width,pages}}
+    if !splitAppend(mut trial,root,slot,eng.state.settings.secure) {return false}
+    data=trial.data
+    pages=trial.db.pages
+    true
+}
+
+// A compact rightmost leaf has its cell bodies in insertion order and
+// two-byte offsets in key order. Only the offsets after the inserted
+// key need to move. A smaller key outside this leaf, a hole or a split
+// still requires the ordinary sibling search.
+fn stageCompactBelow(mut data:std.bytes.Bytes,mut slot:AppendSlot,row:Row,cols:Vec<Column>,enc:u64,width:u64,isRoot:bool) -> bool fails {std.Malformed} {
+    let page=data.view_range(slot.start,slot.start+width)
+    let low:u64=0
+    let high=slot.count
+    while low<high {
+        let middle=(low+high)/2
+        let pos=be(page,8+2*middle,2)
+        if pos<slot.top || pos>=width {return false}
+        let _=read_var(page,mut pos)?
+        let key=read_var(page,mut pos)?.to_i64()
+        if key==row.id {return false}
+        if key<row.id {low=middle+1} else {high=middle}
+    }
+    if low==0 && !isRoot {return false}
+    if !compactAppend(mut data,slot,row,cols,enc) {return false}
+    let at=slot.start+8+2*low
+    let top=be(data,slot.start+5,2)
+    data.copy_within(at+2,at,2*(slot.count-low))
+    data.put_u16_be(at,top.to_u16())
+    slot.count+=1
+    slot.top=top
+    true
+}
+
+
+// A provisional batch already owns the complete image. Decode each leaf
+// once, retain its physical slots while editing, and validate parent links,
+// ranges and the row count before committing. A deeper tree, overflow cell
+// or unsupported redistribution retries the ordinary statement.
+fn stageMixedBatch(mut image:std.bytes.Bytes,t:Table,rows:Vec<Row>,start:u64,enc:u64,width:u64,secure:i64) -> bool fails {std.Malformed,std.NotFound} {
+    let events:Vec<IndexAllocation> = []
+    let retired=RetiredLeaf {allowed:true,preserve:secure!=1}
+    let wipe=secure!=0
+    let base=(t.root-1)*width
+    let root=catalogNode(image.view_of(),width,t.root,wipe)?
+    if root.page.byte(0)!=5 {return false}
+    let leaves:Vec<SchemaLeaf> = []
+    let n=root.state.entries.len()
+    let count:u64=0
+    for i in 0..n+1 {
+        let slot=if i==n {8u64} else {root.state.entries[i].pos}
+        let page=be(root.page,slot,4)
+        if page<2 || page>image.len()/width {return false}
+        let leaf=catalogNode(image.view_of(),width,page,wipe)?
+        if leaf.page.byte(0)!=13 {return false}
+        for c in leaf.state.entries {if c.spilled {return false}}
+        count+=leaf.state.entries.len()
+        leaves.push(leaf)
+    }
+    if count!=start {return false}
+    let tree=GrowthTree {width,row:start+1}
+    finishMixedRows(enc,width,mut image,base,rows,t.cols,[],false,wipe,mut events,mut retired,
+                    start,mut root,mut leaves,mut tree)?
+}

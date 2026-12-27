@@ -1,0 +1,452 @@
+namespace bloodlite
+fn viewDescription(n:str,db:Database,s:Session) -> Table fails {Problem} {
+    for v in db.objects {
+        if v.kind!="view" || !same(v.name,n) {continue}
+        let q=cursorOf(v.sql)
+        need(mut q,"CREATE")?;need(mut q,"VIEW")?
+        let _=dbName(mut q)?
+        let names=if peek(q)=="(" {namesIn(mut q)?} else {Vec.new<str>()}
+        need(mut q,"AS")?
+        if peek(q)=="SELECT" {
+            let plan=QPlan {}
+            let query=q.clone()
+            let ok=try {let _=qPrepare(mut query,db,s,0,mut plan)?;true} catch {_=>false}
+            if ok {
+                let rs=ResultSet {}
+                for term in plan.terms {
+                    rs.names.push(term.label.clone())
+                    rs.declarations.push(if term.op=="COL" && term.decl=="" {"BLOB"} else {term.decl.clone()})
+                }
+                return materialized(n,names,rs)?
+            }
+        }
+        let data=runQuery(mut q,db,s,0)?
+        return materialized(n,names,data)?
+    }
+    emptyTable()
+}
+fn signedPragma(x:u64) -> Value {
+    let v=x.to_i64()
+    intv(if v>=2147483648 {v-4294967296} else {v})
+}
+fn prag(mut c:Cursor,mut db:Database,mut state:Session,tx:bool,mut changed:bool,defensive:bool) -> ResultSet fails { Problem } {
+    pragImage(mut c,mut db,mut state,tx,mut changed,defensive,[])?
+}
+fn pragImage(mut c:Cursor,mut db:Database,mut state:Session,tx:bool,mut changed:bool,defensive:bool,image:[u8]) -> ResultSet fails { Problem } {
+    let qualified=c.at+1<c.ts.len() && c.ts[c.at+1].key=="."
+    let name=upper(dbName(mut c)?)
+    let parens=eat(mut c,"(")
+    let arg=parens || eat(mut c,"=")
+    let n=""
+    if arg {
+        let minus=eat(mut c,"-")
+        let _=eat(mut c,"+")
+        if done(c) {fail syntax(c)}
+        n=c.ts[c.at].value.clone()
+        c.at+=1
+        if minus {n="-$n"}
+        if parens {need(mut c,")")?}
+    }
+    finish(c)?
+    if name=="TABLE_LIST" {return qTableList(db,n,state,!qualified)}
+    if name=="FUNCTION_LIST" {return functionCatalog(state.hostSource!=0)}
+    if name=="COLLATION_LIST" {
+        let rs=ResultSet {names:["seq","name"]}
+        for k in ["decimal","BINARY","NOCASE","RTRIM","uint"] {
+            let id=rs.rows.len().to_i64()
+            rs.rows.push(Row {id,cells:[intv(id),txt(k)]})
+        }
+        return rs
+    }
+    if name=="QUERY_ONLY" {
+        if !arg {return single("query_only",flag(state.queryOnly))}
+        state.queryOnly=same(n,"true") || same(n,"yes") || same(n,"on") || integerValue(txt(n))!=0
+        return ResultSet {}
+    }
+    if name=="FOREIGN_KEYS" {
+        if !arg {return single("foreign_keys",flag(state.fk))}
+        if !tx {state.fk=same(n,"true") || same(n,"yes") || same(n,"on") || integerValue(txt(n))!=0}
+        return ResultSet {}
+    }
+    if name=="USER_VERSION" || name=="APPLICATION_ID" || name=="SCHEMA_VERSION" {
+        if arg {
+            // The CLI uses defensive mode. Embedded connections retain writable schema cookies.
+            if name=="SCHEMA_VERSION" && defensive {
+                // Starting the write still allocates page one on a new file.
+                changed=db.pages==0
+                return ResultSet {}
+            }
+            let q=cursorOf(n)
+            let v=try {literal(mut q)?} catch {_ => intv(0)}
+            let val=integerValue(v)
+            let num=if val>2147483647 || val< -2147483648 {0u64} else if val<0 {(4294967296+val).to_u64()} else {val.to_u64()}
+            if name=="USER_VERSION" {db.userver=num}
+            else if name=="APPLICATION_ID" {db.appid=num}
+            else {db.cookie=num}
+            changed=true
+            return ResultSet {}
+        }
+        let x=if name=="USER_VERSION" {db.userver} else if name=="APPLICATION_ID" {db.appid} else {db.cookie}
+        return single(std.text.ascii_lower_str(name),signedPragma(x))
+    }
+    if name=="AUTO_VACUUM" {
+        if !arg {return single("auto_vacuum",intv(db.autoVac.to_i64()))}
+        let num=integerValue(txt(n))
+        let mode=if same(n,"FULL") || num==1 {1u64} else if same(n,"INCREMENTAL") || num==2 {2u64} else {0u64}
+        state.settings.pendingVacuum=mode.to_i64()
+        if mode!=0 && (db.pages==0 || db.autoVac!=0) {
+            db.autoVac=mode
+            changed=true
+        }
+        return ResultSet {}
+    }
+    if name=="INCREMENTAL_VACUUM" {
+        let num=integerValue(txt(n))
+        if db.autoVac!=0 && !db.freepages.is_empty() {
+            db.vacSteps=if num>0 {num.to_u64()} else {db.freepages.len()}
+            changed=true
+            let rows=ResultSet {}
+            for k in 0..std.num.min(db.vacSteps,db.freepages.len()) {rows.rows.push(Row {id:k.to_i64()+1,cells:[]})}
+            return rows
+        }
+        return ResultSet {}
+    }
+    if name=="PAGE_COUNT" {return single("page_count",intv(db.pages.to_i64()))}
+    if name=="FREELIST_COUNT" {return single("freelist_count",intv(db.freepages.len().to_i64()))}
+    if name=="FOREIGN_KEY_CHECK" {return foreignViolations(db,true,n,false)?}
+    if name=="FOREIGN_KEY_LIST" {
+        let rs=ResultSet {names:["id","seq","table","from","to","on_update","on_delete","match"]}
+        let ti=tableIndex(db,n)
+        if ti==db.tables.len() {return rs}
+        let t=db.tables[ti]
+        for j in 0..t.refs.len() {
+            let rel=t.refs[t.refs.len()-1-j]
+            for k in 0..rel.columns.len() {
+                let to=if rel.names.is_empty() {Value {}} else {txt(rel.names[k])}
+                rs.rows.push(Row {id:0,cells:[intv(j.to_i64()),intv(k.to_i64()),txt(rel.parent),txt(t.cols[rel.columns[k]].name),to,txt(rel.onupdate),txt(rel.ondelete),txt("NONE")]})
+            }
+        }
+        return rs
+    }
+    if name=="COMPILE_OPTIONS" {
+        let rs=ResultSet {names:["compile_options"]}
+        for opt in compileOptions() {rs.rows.push(Row {id:0,cells:[txt(opt)]})}
+        return rs
+    }
+    if name=="INDEX_LIST" {
+        let rs=ResultSet {names:["seq","name","unique","origin","partial"]}
+        let indexes=db.objects.clone()
+        for t in db.tables {
+            if t.without && same(t.name,n) {
+                let item=t.primary.clone()
+                let order:Vec<SchemaObject> = []
+                let added=false
+                for idx in indexes {
+                    if !added && idx.kind=="index" && same(idx.tbl,t.name) && (idx.origin=="c" || idx.name>item.name) {
+                        order.push(item.clone())
+                        added=true
+                    }
+                    order.push(idx.clone())
+                }
+                if !added {order.push(item)}
+                indexes=order
+            }
+        }
+        for k in 0..indexes.len() {
+            let o=indexes[indexes.len()-1-k]
+            if o.kind=="index" && same(o.tbl,n) {
+                let id=rs.rows.len().to_i64()
+                rs.rows.push(Row {id,cells:[intv(id),txt(o.name),flag(o.unique),txt(o.origin),flag(!o.predicate.is_empty())]})
+            }
+        }
+        return rs
+    }
+    if name=="INDEX_INFO" || name=="INDEX_XINFO" {
+        let ext=name=="INDEX_XINFO"
+        let rs=ResultSet {names:["seqno","cid","name"]}
+        if ext {rs.names.push("desc");rs.names.push("coll");rs.names.push("key")}
+        let indexes=db.objects.clone()
+        for t in db.tables {
+            if t.without {
+                let item=t.primary.clone()
+                if same(t.name,n) {item.name=t.name.clone()}
+                indexes.push(item)
+            }
+        }
+        for raw in indexes {
+            if raw.kind!="index" || !same(raw.name,n) {continue}
+            let ti=findTable(db,raw.tbl)?
+            let o=if ext {storageKey(raw,db.tables[ti])} else {raw.clone()}
+            for k in 0..o.columns.len() {
+                let j=o.columns[k]
+                let expr=j>=db.tables[ti].cols.len()
+                let cid=if expr {-2i64} else {j.to_i64()}
+                let v=if expr {Value {}} else {txt(db.tables[ti].cols[j].name)}
+                let r=Row {id:0,cells:[intv(k.to_i64()),intv(cid),v]}
+                if ext {r.cells.push(flag(o.descending[k]));r.cells.push(txt(o.collations[k]));r.cells.push(flag(k<raw.columns.len()))}
+                rs.rows.push(r)
+            }
+            if ext && !db.tables[ti].without {rs.rows.push(Row {id:0,cells:[intv(o.columns.len().to_i64()),intv(-1),Value {},intv(0),txt("BINARY"),intv(0)]})}
+        }
+        return rs
+    }
+    if name=="TABLE_INFO" || name=="TABLE_XINFO" {
+        let ext=name=="TABLE_XINFO"
+        let rs=ResultSet {names:["cid","name","type","notnull","dflt_value","pk"]}
+        if ext {rs.names.push("hidden")}
+        let i=tableIndex(db,n)
+        let t=emptyTable()
+        if same(n,"sqlite_master") || same(n,"sqlite_schema") {
+            t=catalog(db)
+            for col in mut t.cols {col.decl=if col.name=="rootpage" {"INT"} else {"TEXT"}}
+        } else if i<db.tables.len() {t=db.tables[i].clone()}
+        else if hasObject(db,"view",n) {
+            t=viewDescription(n,db,state)?
+        } else if virtualColumns(n,mut t)? {
+            // Table-valued pragmas and eponymous modules expose typed
+            // metadata without materializing their data or invoking callbacks.
+        } else {return rs}
+        for j in 0..t.cols.len() {
+            let col=t.cols[j]
+            if !ext && (!col.generated.is_empty() || col.policy=="#argument") {continue}
+            let decl=upper(col.decl)
+            let ty=if decl=="TEXT" || decl=="INTEGER" || decl=="BLOB" || decl=="REAL" || decl=="ANY" || decl=="INT" { decl.clone() } else { col.decl.clone() }
+            let d=if col.dflt.is_empty() {Value {}} else {txt(col.dflt)}
+            let row=Row {id:j.to_i64(),cells:[intv(rs.rows.len().to_i64()),txt(col.name),txt(ty),flag(col.required),d,intv(col.ordinal.to_i64())]}
+            if ext {row.cells.push(intv(if col.policy=="#argument" {1} else if col.generated.is_empty() {0} else if col.virtual {2} else {3}))}
+            rs.rows.push(row)
+        }
+        return rs
+    }
+    if name=="JOURNAL_MODE" {
+        if arg && (same(n,"WAL") || same(n,"DELETE")) {
+            let next=same(n,"WAL")
+            if next!=db.wal {
+                if tx {
+                    let dir=if next {"into"} else {"out of"}
+                    fail Problem {runtime:true,message:"cannot change $dir wal mode from within a transaction"}
+                }
+                db.wal=next
+                changed=true
+            }
+        }
+        return single("journal_mode",txt(if db.wal {"wal"} else {"delete"}))
+    }
+    if name=="PAGE_SIZE" {
+        if arg {
+            let v=integerValue(txt(n))
+            if db.pages==0 && v>=512 && v<=65536 && (v & (v-1))==0 {db.pageSize=v.to_u64()}
+            return ResultSet {}
+        }
+        return single("page_size",intv(db.pageSize.to_i64()))
+    }
+    if name=="ENCODING" {
+        if arg {
+            if db.pages==0 {
+                let key=upper(n).replace("-","")
+                if key=="UTF8" {db.encoding=1}
+                else if key=="UTF16LE" || key=="UTF16" {db.encoding=2}
+                else if key=="UTF16BE" {db.encoding=3}
+                else {fail Problem {message:"unsupported encoding: $n"}}
+            }
+            return ResultSet {}
+        }
+        let enc=if db.encoding==2 {"UTF-16le"} else if db.encoding==3 {"UTF-16be"} else {"UTF-8"}
+        return single("encoding",txt(enc))
+    }
+    if name=="INTEGRITY_CHECK" || name=="QUICK_CHECK" {
+        for t in db.tables {checkVirtualTable(t)?}
+        // The live file can be more fragmented than a newly packed
+        // image. Verify its actual links and ownership without repacking.
+        // Expression-only PRAGMA calls may only have the logical schema.
+        let copy=Database {tables:[]}
+        let msg=""
+        if !image.is_empty() {msg=decode(image,mut copy)}
+        else {
+            let temp=std.bytes.Bytes.new()
+            msg=encode(db,mut temp)
+            if msg=="" && !db.tables.is_empty() { msg=decode(temp.view_of(),mut copy) }
+        }
+        return single(std.text.ascii_lower_str(name),txt(if msg=="" {"ok"} else {msg.clone()}))
+    }
+    connectionPragma(name,n,arg,tx,db,mut state.settings)?
+}
+fn dotArg(mut c:Cursor) -> str fails {Problem} {
+    if done(c) {fail syntax(c)}
+    let start=c.at
+    let token=c.ts[start].clone()
+    c.at+=1
+    let arg=token.value.clone()
+    if token.tag!=2 && token.tag!=3 {
+        while !done(c) && c.ts[c.at].start==c.ts[c.at-1].end {c.at+=1}
+        arg=sliceSql(c,start,c.at)
+    }
+    if token.tag==2 {return arg}
+    arg.replace("\\t","\t").replace("\\n","\n").replace("\\r","\r")
+}
+fn dotCmd(mut c:Cursor,mut eng:Engine) fails { Problem } {
+    let k=c.ts[c.at].key.clone()
+    let command=ident(mut c)?
+    if k=="CRLF" || k=="HEL" || k=="HELP" {
+        let end:u64=1
+        while end<c.sql.len() && c.sql.byte(end)>32 {end+=1}
+        let name=c.sql[1..end]
+        if name=="crlf" {shellCrlf(shellDotArgs(c.sql),mut eng);return}
+        if name=="hel" || name=="help" {shellHelp(c.sql,mut eng);return}
+    }
+    if k=="E" || k.starts_with("EC") || k=="O" || k.starts_with("ON") || k.starts_with("OU") {
+        let end:u64=1
+        while end<c.sql.len() && c.sql.byte(end)>32 {end+=1}
+        let n=if end>1 && c.sql.byte(end-1)==59 && c.sql[end..c.sql.len()].trim().is_empty() {end-1} else {end}
+        let name=c.sql[1..n]
+        if !name.is_empty() && "echo".starts_with(name) {
+            let args=shellControlArgs(c.sql)
+            if args.len()!=1 {shellDotError("Usage: .echo on|off\n",mut eng)}
+            else {eng.echo=crlfSwitch(args[0],mut eng)}
+            return
+        }
+        let once=name.len()>=2 && "once".starts_with(name)
+        if eng.mountsEnabled && (once || (!name.is_empty() && "output".starts_with(name))) {
+            outputCommand(c,mut eng,once,end)?
+            return
+        }
+    }
+    if (k=="BACKUP" || k=="SAVE") && eng.mountsEnabled {backupCommand(c,mut eng)?;return}
+    if k=="CLONE" && eng.mountsEnabled {cloneToMount(c,mut eng)?;return}
+    if k=="QUIT" || k=="EXIT" { eng.halt=true; return }
+    if k=="EXPLAIN" {
+        let args=shellControlArgs(c.sql)
+        let raw=!args.is_empty() && !same(args[0],"auto") && !crlfSwitch(args[0],mut eng)
+        eng.rawPlan=raw
+        return
+    }
+    if k=="SHO" || k=="SHOW" || k.starts_with("PAR") {
+        let end:u64=1
+        while end<c.sql.len() && c.sql.byte(end)>32 {end+=1}
+        let name=c.sql[1..end]
+        if name=="sho" || name=="show" {showShell(c.sql,mut eng);return}
+        if name.len()>=3 && "parameter".starts_with(name) {parameterCommand(c,mut eng)?;return}
+    }
+    if k=="NULLVALUE" || k=="SEPARATOR" || k=="MODE" || k=="HEADERS" || k=="HEADER" || k=="WIDTH" {
+        let args=shellControlArgs(c.sql)
+        if k=="WIDTH" {shellWidthArgs(args,mut eng.shell)}
+        else if k=="MODE" {shellMode(c,args,mut eng)}
+        else if k=="NULLVALUE" {
+            if args.len()!=1 {shellDotError("Usage: .nullvalue STRING\n",mut eng);return}
+            eng.shell.nullValue=args[0].clone();eng.shell.customNull=true
+        } else if k=="SEPARATOR" {
+            if !args.is_empty() {eng.shell.separator=args[0].clone();eng.shell.customSep=true}
+            if args.len()>1 {eng.shell.lineEnd=args[1].clone();eng.shell.customEnd=true}
+            if args.is_empty() || args.len()>2 {shellDotError("Usage: .separator COL ?ROW?\n",mut eng)}
+        } else if args.len()!=1 {shellDotError("Usage: .headers off|on|always\n",mut eng)}
+        else {shellTitles(args[0],mut eng)}
+        return
+    }
+    if k=="PROMPT" || k=="PROMP" || k=="PROM" || k=="PR" || k=="P" {promptCommand(c,mut eng);return}
+    if k=="BAIL" || k=="CHANGES" {
+        let args=shellControlArgs(c.sql)
+        if args.len()!=1 {shellDotError("Usage: .$command on|off\n",mut eng)}
+        else if k=="BAIL" {eng.opt.bail=if crlfSwitch(args[0],mut eng) {1} else {0}}
+        else {eng.displayChanges=crlfSwitch(args[0],mut eng)}
+        return
+    }
+    if k=="SCHEMA" {shellSchema(c,mut eng);return}
+    if k=="DUMP" {
+        let patterns:Vec<str> = []
+        let dataOnly=false
+        let noSys=false
+        let rowids=false
+        let args=shellDotArgs(c.sql)
+        for i in 0..args.len() {
+            let token=args[i]
+            if token=="--data-only" || token=="-data-only" {dataOnly=true}
+            else if token=="--nosys" || token=="-nosys" {noSys=true}
+            else if token=="--preserve-rowids" || token=="-preserve-rowids" {rowids=true}
+            else if token.starts_with("-") {catalogArgError(c,i,"unknown option",mut eng);return}
+            else {patterns.push(token.clone())}
+        }
+        if !dataOnly { eng.out.push_str("PRAGMA foreign_keys=OFF;\nBEGIN TRANSACTION;\n") }
+        let writable=false
+        let schema=catalog(eng.db)
+        let order:Vec<str> = ["table","internal","view","trigger","index"]
+        for phase in order {
+            for entry in schema.rows {
+                let typ=entry.cells[0].text
+                let n=entry.cells[1].text
+                let def=entry.cells[4]
+                if def.kind==0 || (noSys && upper(n).starts_with("SQLITE_")) {continue}
+                if !catalogMatch(patterns,n,false) {continue}
+                let internal=same(n,"sqlite_sequence")
+                if phase!="" && !(internal && phase=="internal") && (internal || phase!=typ) {continue}
+                if dataOnly && typ!="table" {continue}
+                if internal {
+                    writable=true
+                    eng.out.push_str("PRAGMA writable_schema=ON;\nCREATE TABLE IF NOT EXISTS sqlite_sequence(name,seq);\nDELETE FROM sqlite_sequence;\n")
+                } else if !dataOnly && same(n,"sqlite_stat1") {
+                    eng.out.push_str("ANALYZE sqlite_schema;\n")
+                } else if !dataOnly {
+                    // In dumps the shell adds a creation guard to table
+                    // definitions whose names start with a quote delimiter.
+                    if (def.text.starts_with("CREATE TABLE \"") || def.text.starts_with("CREATE TABLE '")) {
+                        eng.out.push_str("CREATE TABLE IF NOT EXISTS ")
+                        eng.out.push_str(def.text[13..def.text.len()])
+                    } else {eng.out.push_str(def.text)}
+                    eng.out.push_str(";\n")
+                }
+                if typ!="table" {continue}
+                let ti=findTable(eng.db,n)?
+                let t=eng.db.tables[ti]
+                let rows=t.rows.clone()
+                if t.without {rows.sort_by {a,b=>indexCompare(t.primary,a,b).cmp(0)}}
+                else {rows.sort_by {a,b=>a.id.cmp(b.id)}}
+                let name=shellIdent(n)
+                let includeId=rowids && !t.without
+                for field in t.cols {if field.pk {includeId=false}}
+                let suffix=""
+                if rowids {
+                    let keys:Vec<str> = []
+                    if includeId {
+                        for alias in ["rowid","_rowid_","oid"] {
+                            if colIndex(t,alias)==t.cols.len() {keys.push(alias.clone());break}
+                        }
+                        includeId=!keys.is_empty()
+                    }
+                    for field in t.cols {if field.generated.is_empty() {keys.push(shellIdent(field.name))}}
+                    let fields=std.text.join(keys,",")
+                    suffix="($fields)"
+                }
+                for row in rows {
+                    eng.out.push_str("INSERT INTO $name$suffix VALUES(")
+                    if includeId {eng.out.push_str("${row.id}")}
+                    let first= !includeId
+                    for j in 0..row.cells.len() {
+                        if !t.cols[j].generated.is_empty() {continue}
+                        if !first {eng.out.push_str(",")}
+                        bufferCell(row.cells[j],3,mut eng.out)
+                        first=false
+                    }
+                    eng.out.push_str(");\n")
+                }
+            }
+        }
+        if writable {eng.out.push_str("PRAGMA writable_schema=OFF;\n")}
+        if !dataOnly {eng.out.push_str("COMMIT;\n")}
+        return
+    }
+    if k=="TABLES" || k=="INDEXES" || k=="INDICES" {catalogNames(c,k!="TABLES",mut eng);return}
+    if k.starts_with("DA") {
+        let stop:u64=1
+        while stop<c.sql.len() && c.sql.byte(stop)>32 {stop+=1}
+        let name=c.sql[1..stop]
+        if name.len()>=2 && "databases".starts_with(name) {printDatabases(mut eng);return}
+    }
+    if k=="PRINT" {
+        let parts=shellControlArgs(c.sql)
+        eng.out.push_str(std.text.join(parts," "))
+        eng.out.push_byte(10)
+        return
+    }
+    // Dot-command errors use the original spelling, without a SQL
+    // diagnostic prefix. A startup command can still be followed by SQL.
+    shellDotError("Error: unknown command or invalid arguments:  \"$command\". Enter \".help\" for help\n",mut eng)
+}

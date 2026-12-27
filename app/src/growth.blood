@@ -1,0 +1,322 @@
+namespace bloodlite
+
+// The right edge of a sorted stream. A level retains cell coordinates,
+// holes and the old pointer directory, even when its dividers move up.
+// The end of each sibling range excludes its promoted separator.
+struct GrowthLevel {
+    nodes:Vec<SchemaLeaf> = [], ends:Vec<u64> = []
+    raw:std.bytes.Bytes=std.bytes.Bytes.new(), slots:Vec<PageCell> = []
+    right:u64=0, tag:u8
+}
+struct GrowthTree {
+    wipe:bool=false
+    levels:Vec<GrowthLevel> = [], width:u64, bulk:bool=false
+    stamp:Vec<(u64,u64)> = [], row:u64=0
+}
+
+fn freshGrowthNode(width:u64,base:u64,tag:u8,prior:[u8]) -> SchemaLeaf {
+    let n=blankSchemaLeaf(width,base,0)
+    if prior.len()==width {n.page.copy_from_slice(0,prior,0,width)}
+    page_start(width,mut n.page,0,tag)
+    if tag!=10 {n.state.extra=4}
+    n
+}
+
+fn startGrowth(mut tree:GrowthTree,base:u64,tag:u8,prior:[u8]) {
+    let node=freshGrowthNode(tree.width,base,tag,prior)
+    tree.levels.push(GrowthLevel {nodes:[node],ends:[0],tag})
+}
+
+fn growPage(mut tree:GrowthTree,mut dst:std.bytes.Bytes,roots:[u8]) -> u64 {
+    let at=newPage(tree.width,mut dst,roots)
+    tree.stamp.push((at/tree.width+1,tree.row))
+    at
+}
+
+fn addGrowthCell(mut level:GrowthLevel,record:[u8]) -> bool fails {std.NotFound} {
+    let key=level.slots.len()
+    let slot=PageCell {pos:level.raw.len(),size:record.len(),key:key.to_i64(),spilled:false}
+    level.slots.push(slot.clone())
+    level.raw.push_bytes(record)
+    let last=level.nodes.len()-1
+    if !trySchemaInsert(mut level.nodes[last],level.raw,slot)? {return false}
+    level.ends[last]+=1
+    true
+}
+
+fn trimGrowthSuffix(mut level:GrowthLevel,count:u64) -> bool fails {std.NotFound} {
+    let last=level.nodes.len()-1
+    if count>level.nodes[last].state.entries.len() {return false}
+    for _i in 0..count {
+        let c=level.slots.pop()?
+        level.raw.truncate(c.pos)
+        level.ends[last]-=1
+    }
+    if level.nodes[last].state.wipe {
+        if !releaseWindowCells(mut level.nodes[last],0,level.slots.len().to_i64()-1)? {return false}
+        level.nodes[last].state.rebalancing=false
+    } else {trimSchemaLeaf(mut level.nodes[last],0,level.slots.len().to_i64()-1)}
+    true
+}
+
+// Updating the two or three rightmost siblings can replace the last
+// separators of their parent and in turn split the next interior level.
+fn splitGrowth(mut tree:GrowthTree,mut dst:std.bytes.Bytes,roots:[u8],depth:u64) -> bool fails {std.NotFound} {
+    if depth>16 {return false}
+    let width=tree.width
+    let tag=tree.levels[depth].tag
+    if depth+1==tree.levels.len() {
+        let base=tree.levels[depth].nodes[0].base
+        let child=growPage(mut tree,mut dst,roots)
+        tree.levels[depth].nodes[0].base=child
+        let upper=freshGrowthNode(width,base,if tag==5 {5u8} else {2u8},tree.levels[depth].nodes[0].page)
+        // With secure deletion the old root is cleared when its cells
+        // move to the new child. Keep only the fresh branch header.
+        if tree.wipe {upper=freshGrowthNode(width,base,upper.page.byte(0),[])}
+        upper.state.wipe=tree.wipe
+        // A root copy transfers the header, pointer array and used
+        // tail, leaving the new child's unallocated gap untouched.
+        let prior=tree.levels[depth].nodes[0].state
+        let first=8+prior.extra+prior.entries.len()*2
+        for p in first..prior.top {tree.levels[depth].nodes[0].page.set(p,0)}
+        tree.levels.push(GrowthLevel {nodes:[upper],ends:[0],tag:if tag==5 {5u8} else {2u8}})
+    }
+    let top=depth+1
+    let parent=tree.levels[top].nodes.len()-1
+    let oldCount=tree.levels[depth].nodes.len()
+    let oldDividers=std.num.min(if tree.bulk {1u64} else {2u64},tree.levels[top].nodes[parent].state.entries.len())
+    if oldDividers>=oldCount {return false}
+    let begin=oldCount-oldDividers-1
+    let start=if begin==0 {0u64} else {tree.levels[depth].ends[begin-1]+1}
+    let limit=tree.levels[depth].slots.len()
+    let space=if tag==10 {width} else {width-4}
+    let cuts=indexCuts(space,tree.levels[depth].slots,start,limit,tree.bulk)
+    let newCount=cuts.len()+begin
+    if newCount<oldCount || newCount>oldCount+1 || cuts.len()<2 {return false}
+    if newCount>oldCount {
+        let n=growPage(mut tree,mut dst,roots)
+        let empty=std.bytes.Bytes.new()
+        tree.levels[depth].nodes.push(freshGrowthNode(width,n,tag,empty))
+        tree.levels[depth].ends.push(0)
+    }
+    // Auto-vacuum can move a catalog branch across a sibling. A
+    // redistribution assigns the participating frames in numeric order
+    // while retaining each logical node's page image and free blocks.
+    if tag==5 && tree.levels[top].nodes[parent].state.h==100 {
+        let pages:Vec<u64> = []
+        for j in begin..newCount {pages.push(tree.levels[depth].nodes[j].base)}
+        pages.sort_by {a,b=>a.cmp(b)}
+        for j in begin..newCount {tree.levels[depth].nodes[j].base=pages[j-begin]}
+    }
+    if !trimGrowthSuffix(mut tree.levels[top],oldDividers)? {return false}
+    let from=start
+    let overflow=false
+    for j in 0..cuts.len() {
+        let at=begin+j
+        let end=cuts[j]
+        if end<=from || end>limit {return false}
+        let level=tree.levels[depth]
+        let node=level.nodes[at].clone()
+        // Divider removal can free cells on both sides of a one-to-three
+        // byte fragment. Coalesce those runs before placing incoming keys,
+        // preserving the high end of the resulting block for the first key.
+        node.state.wipe=tree.wipe
+        if tree.wipe {
+            if !releaseWindowCells(mut node,from.to_i64(),end.to_i64()-1)? {return false}
+        } else if node.state.fragments>0 {
+            if !releaseSchemaCells(mut node,from.to_i64(),end.to_i64()-1)? {return false}
+        } else {
+            trimSchemaLeaf(mut node,from.to_i64(),end.to_i64()-1)
+            node.state.rebalancing=true
+        }
+        if !fillSchemaLeaf(mut node,level.raw,level.slots,from,end)? {
+            node=freshGrowthNode(width,node.base,tag,node.page)
+            node.state.wipe=tree.wipe
+            if !fillSchemaLeaf(mut node,level.raw,level.slots,from,end)? {return false}
+        }
+        node.state.rebalancing=false
+        let no=node.base/width+1
+        let child=level.right
+        if end<limit {
+            let c=level.slots[end]
+            let skip:u64=0
+            if tag!=10 {child=be(level.raw,c.pos,4);skip=4}
+            let record=std.bytes.Bytes.new()
+            record.push_u32_be(no.to_u32())
+            record.push_bytes(level.raw.view_range(c.pos+skip,c.pos+c.size))
+            if !addGrowthCell(mut tree.levels[top],record)? {overflow=true}
+        } else {
+            tree.levels[top].right=no
+            let offset=tree.levels[top].nodes[parent].state.h+8
+            tree.levels[top].nodes[parent].page.put_u32_be(offset,no.to_u32())
+        }
+        if tag!=10 {node.page.put_u32_be(8,child.to_u32())}
+        tree.levels[depth].nodes[at]=node
+        tree.levels[depth].ends[at]=end
+        from=end+1
+    }
+    if !overflow && top+1<tree.levels.len() {
+        // Even a growing stream can leave the right parent sparse.
+        // Pull a divider across from its sibling before the next append.
+        let used:u64=12
+        for c in tree.levels[top].nodes[parent].state.entries {used+=c.size+2}
+        if width-used>width*2/3 {overflow=true}
+    }
+    if overflow {return splitGrowth(mut tree,mut dst,roots,top)?}
+    true
+}
+
+fn appendGrowth(mut tree:GrowthTree,mut dst:std.bytes.Bytes,roots:[u8],record:[u8],right:u64) -> bool fails {std.NotFound} {
+    let last=tree.levels[0].nodes.len()-1
+    if right!=0 {
+        tree.levels[0].right=right
+        tree.levels[0].nodes[last].page.put_u32_be(8,right.to_u32())
+    }
+    if addGrowthCell(mut tree.levels[0],record)? {return true}
+    splitGrowth(mut tree,mut dst,roots,0)?
+}
+
+fn flushGrowth(tree:GrowthTree,mut dst:std.bytes.Bytes) {
+    for level in tree.levels {
+        for node in level.nodes {dst.copy_from_slice(node.base,node.page,0,tree.width)}
+    }
+}
+
+// Index pages and overflow chains are allocated at the insertion that
+// triggered them. Record their owners after the last divider has moved.
+fn growthLinks(width:u64,d:[u8],base:u64,mut slots:Map<i64,u64>,depth:u64) -> bool fails {std.Malformed} {
+    if depth>16 || base+width>d.len() {return false}
+    let page=d[base..base+width]
+    let branch=page[0]==2 || page[0]==5
+    let entries:Vec<PageCell> = []
+    let blocks:Vec<FreeBlock> = []
+    if inspect_leaf(page,0,mut entries,mut blocks)?!="" {return false}
+    for c in entries {
+        if c.spilled {
+            let at=base+c.pos+c.size-4
+            let count:u64=0
+            let child=be(d,at,4)
+            while child!=0 {
+                count+=1
+                if count>d.len()/width || child>d.len()/width {return false}
+                slots.insert(child.to_i64(),at)
+                at=(child-1)*width
+                child=be(d,at,4)
+            }
+        }
+        if branch {
+            let child=be(page,c.pos,4)
+            if child<2 {return false}
+            slots.insert(child.to_i64(),base+c.pos)
+            if !growthLinks(width,d,(child-1)*width,mut slots,depth+1)? {return false}
+        }
+    }
+    if branch {
+        let child=be(page,8,4)
+        if child<2 {return false}
+        slots.insert(child.to_i64(),base+8)
+        return growthLinks(width,d,(child-1)*width,mut slots,depth+1)?
+    }
+    true
+}
+
+fn growthEvents(tree:GrowthTree,d:[u8],root:u64,mut events:Vec<IndexAllocation>) -> bool fails {std.Malformed} {
+    let slots=Map.new<i64,u64>()
+    if !growthLinks(tree.width,d,root,mut slots,0)? {return false}
+    for pair in tree.stamp {
+        let at=slots.get(pair.0.to_i64()) ?? 0
+        if at==0 {return false}
+        events.push(IndexAllocation {slot:at,page:pair.0,row:pair.1,priority:0})
+    }
+    true
+}
+
+fn stampChain(mut tree:GrowthTree,start:u64,limit:u64,roots:[u8]) {
+    for k in start/tree.width..limit/tree.width {
+        if roots.len()>0 && roots[0]==2 && reservedFrame(tree.width,k+1) {continue}
+        if k>=roots.len() || roots[k]==0 {tree.stamp.push((k+1,tree.row))}
+    }
+}
+
+fn growIndexStream(encoding:u64,width:u64,mut dst:std.bytes.Bytes,base:u64,obj:SchemaObject,t:Table,order:Vec<u64>,roots:[u8],bulk:bool,mut events:Vec<IndexAllocation>,wipe:bool) -> bool fails {std.Malformed,std.NotFound} {
+    let empty=std.bytes.Bytes.new()
+    seededIndexStream(encoding,width,mut dst,base,obj,t,order,roots,bulk,mut events,empty,wipe)?
+}
+fn seededIndexStream(encoding:u64,width:u64,mut dst:std.bytes.Bytes,base:u64,obj:SchemaObject,t:Table,order:Vec<u64>,roots:[u8],bulk:bool,mut events:Vec<IndexAllocation>,seed:[u8],wipe:bool) -> bool fails {std.Malformed,std.NotFound} {
+    let tree=GrowthTree {width,bulk,wipe}
+    let cell=std.bytes.Bytes.new()
+    startGrowth(mut tree,base,10,seed)
+    for i in order {
+        tree.row+=1
+        if tree.row>obj.physical.len() {tree.bulk=false}
+        if packIndexCell(encoding,mut cell,obj,t,i)!="" {return false}
+        let at:u64=0
+        let n=read_var(cell,mut at)?
+        let used=dst.len()
+        spill(width,mut dst,mut cell,at,n,roots,true)
+        stampChain(mut tree,used,dst.len(),roots)
+        if cell.len()<4 {cell.resize(4,0)}
+        if !appendGrowth(mut tree,mut dst,roots,cell,0)? {return false}
+    }
+    flushGrowth(tree,mut dst)
+    if bulk && order.len()<=obj.physical.len() {return true}
+    if !growthEvents(tree,dst,base,mut events)? {return false}
+    if bulk {
+        for e in mut events {
+            if e.row<=obj.physical.len() {e.row=obj.physical.len();e.bulkBuild=true}
+        }
+    }
+    true
+}
+
+// Active pointers alone do not describe the old bytes below the pointer
+// directory. When an interleaved object owns a deep tree or a spilled
+// index, replay its stream in the assigned slots to retain those bytes.
+fn replayGrowth(db:Database,t:Table,mut dst:std.bytes.Bytes,events:Vec<IndexAllocation>) {
+    if t.without {return}
+    let width=db.pageSize
+    let pool:Vec<u64> = []
+    for e in events {pool.push(e.page)}
+    pool.sort_by {a,b=>a.cmp(b)}
+    let owners:Vec<u64> = []
+    for k in 0..events.len() {
+        let n=events[k].owner
+        if n<2 || pool[k]==events[k].page {continue}
+        let root=(n-1)*width
+        if dst.byte(root)!=2 && dst.byte(root)!=5 {continue}
+        if dst.byte(root)==5 && dst.byte((be(dst,root+8,4)-1)*width)!=5 {continue}
+        let found=false
+        for other in owners {if other==n {found=true;break}}
+        if !found {owners.push(n)}
+    }
+    for n in owners {
+        let roots=std.bytes.Bytes.zeroed(dst.len()/width)
+        for k in 0..roots.len() {roots.set(k,1)}
+        let high=n
+        for k in 0..events.len() {
+            if events[k].owner!=n {continue}
+            roots.set(pool[k]-1,0)
+            high=pool[k]
+        }
+        let base=(n-1)*width
+        let work=std.bytes.Bytes.zeroed(n*width)
+        let status="missing object"
+        if n==t.root {
+            status=emit_page(db.encoding,width,mut work,base,0,t.rows,t.cols,roots)
+        } else {
+            for o in db.objects {
+                if o.kind!="index" || o.root!=n || derivedIndex(o) {continue}
+                let unused:Vec<IndexAllocation> = []
+                status=emitIndex(db.encoding,width,mut work,o,t,roots,mut unused,db.clearMode!=0)
+                break
+            }
+        }
+        if status!="" || work.len()!=high*width {continue}
+        dst.copy_from_slice(base,work,base,width)
+        for k in 0..events.len() {
+            if events[k].owner!=n {continue}
+            let at=(pool[k]-1)*width
+            dst.copy_from_slice(at,work,at,width)
+        }
+    }
+}

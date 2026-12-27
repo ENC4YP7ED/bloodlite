@@ -1,0 +1,169 @@
+namespace bloodlite
+fn addStatistic(mut stats:Table,t:Table,obj:SchemaObject,limit:u64) {
+    if t.rows.is_empty() {return}
+    let order=sortedIndex(obj,t)
+    let population=order.len()
+    // A positive analysis_limit takes one key beyond the requested
+    // sample so a prefix change at its boundary is still counted.
+    let n=if limit==0 {population} else {std.num.min(population,limit+1)}
+    let stat="$population"
+    let idx=if obj.name=="" {Value {}} else if t.without && obj.origin=="pk" {txt(t.name)} else {txt(obj.name)}
+    // Adjacent sorted rows add one distinct prefix at their first
+    // differing key and at every longer prefix. Accumulate the changes
+    // once to keep comparisons linear in the number of indexed columns.
+    let changes:Vec<u64> = []
+    for k in 0..obj.columns.len() {changes.push(0)}
+    for i in 1..n {
+        let a=t.rows[order[i-1]]
+        let b=t.rows[order[i]]
+        for k in 0..obj.columns.len() {
+            let col=obj.columns[k]
+            if compareCollated(a.cells[col],b.cells[col],obj.collations[k])!=0 {
+                changes[k]+=1
+                break
+            }
+        }
+    }
+    let count:u64=1
+    for k in 0..obj.columns.len() {
+        count+=changes[k]
+        // Treat a prefix with at most one duplicate per ten distinct
+        // values as nearly unique. Otherwise round the mean upward.
+        let avg=if n-count<=count/10 {1u64} else {(n+count-1)/count}
+        stat.push(" $avg")
+    }
+    let id=highRow(stats)+1
+    stats.rows.push(Row {id,cells:[txt(t.name),idx,txt(stat)]})
+}
+fn discardStatistics(mut db:Database,name:str,byIndex:bool) {
+    let i=tableIndex(db,"sqlite_stat1")
+    if i>=db.tables.len() {return}
+    let col=if byIndex {1u64} else {0u64}
+    let kept:Vec<Row> = []
+    for row in db.tables[i].rows {
+        if row.cells.len()<=col || !same(row.cells[col].text,name) {kept.push(row.clone())}
+    }
+    db.tables[i].rows=kept
+}
+fn analyze(mut c:Cursor,mut db:Database,sample:i64,prior:[u8],mut cleared:std.bytes.Bytes) -> bool fails {Problem} {
+    let limit=if sample>0 {sample.to_u64()} else {0u64}
+    let name=if done(c) {""} else {dbName(mut c)?}
+    finish(c)?
+    if same(name,"main") {name=""}
+    let reload=same(name,"sqlite_schema") || same(name,"sqlite_master")
+    if !reload && name!="" && tableIndex(db,name)==db.tables.len() && !hasObject(db,"index",name) {
+        fail Problem {message:"no such table: $name"}
+    }
+    let created=tableIndex(db,"sqlite_stat1")==db.tables.len()
+    if created {
+        let q=cursorOf("CREATE TABLE sqlite_stat1(tbl,idx,stat)")
+        need(mut q,"CREATE")?
+        let _=createTable(mut q,mut db,true)?
+        db.cookie=(db.cookie+1)%4294967296
+    }
+    let ix=findTable(db,"sqlite_stat1")?
+    let stats=db.tables[ix].clone()
+    if stats.cols.len()!=3 {fail Problem {message:"malformed sqlite_stat1"}}
+    if reload {return created}
+    let retained:Vec<Row> = []
+    if !name.is_empty() {
+        for r in stats.rows {if !same(r.cells[0].text,name) && !same(r.cells[1].text,name) {retained.push(r.clone())}}
+    }
+    let removed=stats.rows.len()!=retained.len()
+    let remaining=retained.len()
+    stats.rows=retained
+    if removed {
+        // Full ANALYZE clears its b-tree. Targeted ANALYZE removes
+        // individual records. Replay this before reusing a rowid so
+        // that smaller replacement rows do not leave false fragments.
+        stats.individualDelete=name!=""
+        db.tables[ix]=stats.clone()
+        let err=commitCandidate(mut db,prior,mut cleared)
+        if err!="" {fail Problem {message:err,runtime:true}}
+        db.pages=cleared.len()/db.pageSize
+        stats.individualDelete=false
+    }
+    for ii in 0..db.tables.len() {
+        let t=db.tables[db.tables.len()-1-ii]
+        if upper(t.name).starts_with("SQLITE_") || t.rows.is_empty() {continue}
+        let whole=name=="" || same(name,t.name)
+        let full=false
+        for j in 0..db.objects.len() {
+            let o=db.objects[db.objects.len()-1-j]
+            if o.kind!="index" || !same(o.tbl,t.name) || (!whole && !same(o.name,name)) {continue}
+            if o.predicate.is_empty() {full=true}
+            if derivedIndex(o) {addStatistic(mut stats,indexTable(o,t)?,o,limit)}
+            else {addStatistic(mut stats,t,o,limit)}
+        }
+        if whole && t.without {addStatistic(mut stats,t,t.primary,limit)}
+        else if whole && !full {addStatistic(mut stats,t,SchemaObject {kind:"index",name:"",tbl:t.name.clone(),sql:""},limit)}
+    }
+    // Inserting into an empty leaf starts a fresh cell area. Preserve
+    // the unused bytes left by the individual deletes, but discard any
+    // surviving freeblocks and fragment count in the page header.
+    if removed && remaining==0 && !stats.rows.is_empty() && stats.root>0 && stats.root<=db.pages {
+        page_start(db.pageSize,mut cleared,(stats.root-1)*db.pageSize,13)
+    }
+    if !created && name!="" && !removed && stats.rows.len()==remaining {return false}
+    db.tables[ix]=stats
+    true
+}
+fn vacuum(mut c:Cursor,mut db:Database,tx:bool) fails {Problem} {
+    if tx {fail Problem {message:"cannot VACUUM from within a transaction",runtime:true}}
+    if !done(c) {
+        let name=ident(mut c)?
+        if !same(name,"main") {fail Problem {message:"unknown database $name"}}
+    }
+    finish(c)?
+    let root:u64=1
+    let seq:u64=0
+    db.blankFormat=db.tables.is_empty() && db.objects.is_empty()
+    db.pages=0
+    db.freepages=[]
+    db.trunkOffsets=[]
+    for i in 0..db.tables.len() {
+        let t=db.tables[i].clone()
+        root=if db.autoVac==0 {root+1} else {nextVacuumRoot(db.pageSize,root)}
+        seq+=1
+        t.root=root
+        t.seq=seq
+        if t.without {t.primary.root=root}
+        let alias=false
+        for col in t.cols {if col.pk {alias=true}}
+        let indexed=false
+        for o in mut db.objects {
+            if o.kind!="index" || !same(o.tbl,t.name) {continue}
+            indexed=true
+            if o.sql=="" {root=if db.autoVac==0 {root+1} else {nextVacuumRoot(db.pageSize,root)};seq+=1;o.root=root;o.seq=seq}
+        }
+        if t.without {let key=t.primary.clone();t.rows.sort_by {a,b=>indexCompare(key,a,b).cmp(0)}}
+        else {t.rows.sort_by {a,b=>a.id.cmp(b.id)}}
+        for j in 0..t.rows.len() {
+            if !alias && !indexed && !t.without {t.rows[j].id=j.to_i64()+1}
+            t.rows[j].stored=0
+            t.rows[j].legacy=false
+        }
+        db.tables[i]=t
+    }
+    for o in mut db.objects {
+        if o.kind!="index" {continue}
+        o.physical=[]
+        if o.sql!="" {
+            root=if db.autoVac==0 {root+1} else {nextVacuumRoot(db.pageSize,root)}
+            seq+=1
+            o.root=root
+            o.seq=seq
+            for t in db.tables {
+                if !same(t.name,o.tbl) || derivedIndex(o) {continue}
+                let order=storageSorted(db.encoding,storageKey(o,t),t)
+                for j in order {o.physical.push(t.rows[j].id)}
+            }
+        }
+    }
+    for o in mut db.objects {
+        if o.kind=="index" {continue}
+        seq+=1
+        o.seq=seq
+    }
+    db.cookie=(db.cookie+1)%4294967296
+}

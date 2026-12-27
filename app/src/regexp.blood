@@ -1,0 +1,254 @@
+namespace bloodlite
+
+// Shell REGEXP. Parse into a tree, then lower to a Thompson automaton.
+// Each state can be visited once at a given text offset, including epsilon
+// transitions. There is no recursive retry of matching prefixes.
+struct ReTerm {
+    op:str="char", cp:u32=0, ranges:Vec<u32> = [], parts:Vec<ReTerm> = []
+    lower:u64=1, upper:u64=1
+}
+struct ReState {op:str, cp:u32=0, ranges:Vec<u32> = [], target:u64=0, other:u64=0}
+struct ReProgram {states:Vec<ReState> = [], remaining:u64=16384}
+
+fn reError(reason:str) -> Problem {Problem {message:reason.clone(),runtime:true}}
+fn reLimit() -> Problem {reError("REGEXP pattern too big")}
+fn reAt(p:Vec<u32>,i:u64) -> u32 {if i>=p.len() {return 0};p[i]}
+fn reFold(cp:u32,fold:bool) -> u32 {if fold && cp>=65 && cp<=90 {return cp+32};cp}
+fn reDigit(cp:u32) -> bool {cp>=48 && cp<=57}
+fn reWord(cp:u32) -> bool {
+    reDigit(cp) || (cp>=65 && cp<=90) || (cp>=97 && cp<=122) || cp==95
+}
+fn reEscape(p:Vec<u32>,mut at:u64) -> u32 fails {Problem} {
+    let c=reAt(p,at)
+    if c==0 {fail reError("unknown \\ escape")}
+    at=at+1
+    if c==97 {return 7}
+    if c==102 {return 12}
+    if c==110 {return 10}
+    if c==114 {return 13}
+    if c==116 {return 9}
+    if c==118 {return 11}
+    if c==120 || c==117 {
+        let n:u64=if c==120 {2} else {4}
+        let v:u32=0
+        for i in 0..n {
+            let digit=reFold(reAt(p,at),true)
+            if reDigit(digit) {v=v*16+(digit-48)}
+            else if digit>=97 && digit<=102 {v=v*16+(digit-87)}
+            else {fail reError("unknown \\ escape")}
+            at=at+1
+        }
+        return v
+    }
+    if c<128 && "\\.^$|()[]{}*+?-".contains(std.text.from_scalar(c)) {return c}
+    fail reError("unknown \\ escape")
+}
+fn reChar(p:Vec<u32>,mut at:u64,fold:bool) -> u32 fails {Problem} {
+    if at>=p.len() {fail reError("unclosed '['")}
+    let cp=p[at]
+    at=at+1
+    if cp==92 {return reEscape(p,mut at)?}
+    reFold(cp,fold)
+}
+fn reClass(p:Vec<u32>,mut at:u64,fold:bool) -> ReTerm fails {Problem} {
+    let t=ReTerm {op:"set"}
+    if reAt(p,at)==94 {t.op="exclude";at=at+1}
+    loop (i:u64=0) {
+        if at>=p.len() {fail reError("unclosed '['")}
+        if p[at]==93 && i>0 {at=at+1;break}
+        if p[at]==91 && reAt(p,at+1)==58 {fail reError("POSIX character classes not supported")}
+        let a=reChar(p,mut at,fold)?
+        let b=a
+        if reAt(p,at)==45 {at=at+1;b=reChar(p,mut at,fold)?}
+        t.ranges.push(a)
+        t.ranges.push(b)
+        continue(i+1)
+    }
+    t
+}
+fn reNumber(p:Vec<u32>,mut at:u64) -> u64 fails {Problem} {
+    loop (v:u64=0) {
+        if v>16384 {fail reLimit()}
+        if !reDigit(reAt(p,at)) {return v}
+        let d=p[at]-48
+        at=at+1
+        continue(v*10+d.to_u64())
+    }
+}
+fn reRepeat(p:Vec<u32>,mut at:u64,mut t:ReTerm) fails {Problem} {
+    let code=p[at]
+    at=at+1
+    if code==42 {t.lower=0;t.upper=std.u64.MAX;return}
+    if code==43 {t.lower=1;t.upper=std.u64.MAX;return}
+    if code==63 {t.lower=0;t.upper=1;return}
+    t.lower=reNumber(p,mut at)?
+    t.upper=t.lower
+    if reAt(p,at)==44 {
+        at=at+1
+        t.upper=if reAt(p,at)==125 {std.u64.MAX} else {reNumber(p,mut at)?}
+    }
+    if reAt(p,at)!=125 {fail reError("unmatched '{'")}
+    at=at+1
+    if t.upper<t.lower {fail reError("n less than m in '{m,n}'")}
+    if t.upper==0 {fail reError("both m and n are zero in '{m,n}'")}
+}
+fn reQuantifier(cp:u32) -> bool {cp==42 || cp==43 || cp==63 || cp==123}
+fn reParse(p:Vec<u32>,mut at:u64,fold:bool,depth:u64) -> ReTerm fails {Problem} {
+    if depth>64 {fail reLimit()}
+    let alternatives=ReTerm {op:"alt"}
+    let sequence=ReTerm {op:"seq"}
+    loop (n:u64=0) {
+        let c=reAt(p,at)
+        if c==0 || c==41 || c==124 {
+            alternatives.parts.push(sequence)
+            if c!=124 {break}
+            at=at+1
+            sequence=ReTerm {op:"seq"}
+            continue(n+1)
+        }
+        let atom=ReTerm {}
+        at=at+1
+        if c==40 {
+            atom=reParse(p,mut at,fold,depth+1)?
+            if reAt(p,at)!=41 {fail reError("unmatched '('")}
+            at=at+1
+        } else if c==91 {atom=reClass(p,mut at,fold)?}
+        else if c==46 {atom.op="any"}
+        else if c==94 {atom.op="start"}
+        else if c==36 {atom.op="end"}
+        else if c==92 {
+            let next=reAt(p,at)
+            if next==98 || next==100 || next==68 || next==115 || next==83 || next==119 || next==87 {
+                atom.op=std.text.from_scalar(next)
+                at=at+1
+            } else {atom.cp=reEscape(p,mut at)?}
+        } else if reQuantifier(c) {
+            let name=if c==123 {"{m,n}"} else {std.text.from_scalar(c)}
+            fail reError("'$name' without operand")
+        } else {atom.cp=reFold(c,fold)}
+        loop (k:u64=0) {
+            if !reQuantifier(reAt(p,at)) {break}
+            // A second quantifier on a repeated literal retains the first
+            // character as mandatory in the shell's regular expression dialect.
+            if k>0 && atom.op=="char" && atom.upper==std.u64.MAX && reAt(p,at)!=123 {
+                atom.lower=1
+                at=at+1
+                continue(k+1)
+            }
+            if k>0 {
+                if k>=8 {fail reLimit()}
+                let sub:Vec<ReTerm> = []
+                sub.push(atom)
+                atom=ReTerm {op:"seq",parts:sub}
+            }
+            reRepeat(p,mut at,mut atom)?
+            continue(k+1)
+        }
+        sequence.parts.push(atom)
+        continue(n+1)
+    }
+    alternatives
+}
+fn reEmit(mut program:ReProgram,state:ReState) -> u64 fails {Problem} {
+    let idx=program.states.len()
+    if idx>=16384 {fail reLimit()}
+    program.states.push(state.clone())
+    idx
+}
+fn reOne(term:ReTerm,next:u64,mut program:ReProgram) -> u64 fails {Problem} {
+    if program.remaining==0 {fail reLimit()}
+    program.remaining=program.remaining-1
+    if term.op=="seq" {
+        let head=next
+        for j in 0..term.parts.len() {
+            head=reCompile(term.parts[term.parts.len()-1-j],head,mut program)?
+        }
+        return head
+    }
+    if term.op=="alt" {
+        let head=next
+        for j in 0..term.parts.len() {
+            let branch=reCompile(term.parts[j],next,mut program)?
+            if j==0 {head=branch}
+            else {head=reEmit(mut program,ReState {op:"split",target:branch,other:head})?}
+        }
+        return head
+    }
+    if term.ranges.len()>program.remaining {fail reLimit()}
+    program.remaining=program.remaining-term.ranges.len()
+    reEmit(mut program,ReState {op:term.op.clone(),cp:term.cp,ranges:term.ranges.clone(),target:next})?
+}
+fn reCompile(term:ReTerm,next:u64,mut program:ReProgram) -> u64 fails {Problem} {
+    let head=next
+    if term.upper==std.u64.MAX {
+        let again=reEmit(mut program,ReState {op:"split",other:head})?
+        let target=reOne(term,again,mut program)?
+        program.states[again].target=target
+        head=again
+    } else {
+        for j in term.lower..term.upper {
+            let at=reOne(term,head,mut program)?
+            head=reEmit(mut program,ReState {op:"split",target:at,other:head})?
+        }
+    }
+    for j in 0..term.lower {head=reOne(term,head,mut program)?}
+    head
+}
+fn reAccept(st:ReState,c:u32) -> bool {
+    let op=st.op
+    if op=="char" {return st.cp==c}
+    if op=="any" {return true}
+    if op=="d" || op=="D" {return reDigit(c)==(op=="d")}
+    if op=="w" || op=="W" {return reWord(c)==(op=="w")}
+    if op=="s" || op=="S" {return (c==32 || (c>=9 && c<=13))==(op=="s")}
+    for i in 0..st.ranges.len()/2 {
+        if st.ranges[i*2]<=c && c<=st.ranges[i*2+1] {return op=="set"}
+    }
+    op=="exclude"
+}
+fn reSearch(pattern:str,input:str,fold:bool) -> bool fails {Problem} {
+    if pattern.len()>16384 || input.len()>4194304 {fail reLimit()}
+    let p=asScalars(pattern)
+    let at:u64=0
+    let tree=reParse(p,mut at,fold,0)?
+    if at!=p.len() {fail reError("unrecognized character")}
+    let program=ReProgram {}
+    program.states.push(ReState {op:"accept"})
+    let start=reCompile(tree,0,mut program)?
+    let seen:Vec<u64> = []
+    for i in 0..program.states.len() {seen.push(0)}
+    let active:Vec<u64> = []
+    let work:u64=0
+    loop (i:u64=0,prior:u32=0) {
+        let done=i>=input.len() || input.byte(i)==0
+        let c=if done {0u32} else {reFold(std.text.scalar_at(input,i),fold)}
+        active.push(start)
+        let next:Vec<u64> = []
+        loop (j:u64=0) {
+            if j>=active.len() {break}
+            let idx=active[j]
+            if seen[idx]==i+1 {continue(j+1)}
+            seen[idx]=i+1
+            if idx==0 {return true}
+            let st=program.states[idx]
+            work=work+1+st.ranges.len()/2
+            if work>16000000 {fail reLimit()}
+            if st.op=="split" {active.push(st.target);active.push(st.other)}
+            else if st.op=="start" {if i==0 {active.push(st.target)}}
+            else if st.op=="end" {if done {active.push(st.target)}}
+            else if st.op=="b" {if reWord(prior)!=reWord(c) {active.push(st.target)}}
+            else if !done && reAccept(st,c) {next.push(st.target)}
+            continue(j+1)
+        }
+        if done {break}
+        active=next
+        continue(i+std.text.scalar_len(input.byte(i)),c)
+    }
+    false
+}
+test "REGEXP has bounded active state matching and Unicode input" {
+    assert reSearch("^(a|ab)+c$","aababc",false)?
+    assert !reSearch("^(a|aa)*b$",std.text.repeat("a",4096),false)?
+    assert reSearch("\\bcat\\b","a CAT!",true)?
+    assert reSearch("^.[A-Z]{2,3}\\d+$","🐸AB12",false)?
+}

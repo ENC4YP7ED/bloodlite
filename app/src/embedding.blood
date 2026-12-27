@@ -1,0 +1,240 @@
+namespace bloodlite
+
+// The native interface shares the parser and transaction engine with the
+// shell. Values never pass through the shell's formatting or SQL quoting.
+fn emitResult(mut eng:Engine,move rs:ResultSet) fails {Problem} {
+    if eng.capture {eng.result=rs;return}
+    if eng.state.statementSource!=0 {
+        rs.printSource=eng.state.statementSource
+        let buffered=eng.opt.mode==15 || (eng.opt.mode>=5 && eng.opt.mode<=8) || eng.opt.mode==13
+        shellPrintDrain(rs.printSource,if buffered {std.u64.MAX} else {0u64},mut eng.out)
+    }
+    shellRender(rs,eng.opt,mut eng.out,eng.shell)?
+    if !rs.pending.message.is_empty() {fail rs.pending}
+}
+
+pub struct Connection {priv engine:Engine}
+pub struct Statement {
+    priv source:Cursor
+    priv literalRows:Vec<Row> = []
+    priv compiled:BoundPlan=BoundPlan {}
+    priv original:str="", priv prefix:u64=0
+    priv meta:ResultSet=ResultSet {}
+    priv slots:Vec<u64> = []
+    priv names:Vec<str> = []
+    priv values:Vec<Value> = []
+    priv zeroes:Vec<i64> = []
+    priv result:ResultSet=ResultSet {}
+    priv started:bool=false, priv failed:bool=false
+    priv position:u64=0
+}
+pub fn Value.from_int(n:i64) -> Value {intv(n)}
+pub fn Value.from_real(n:f64) -> Value {realv(n)}
+pub fn Value.from_text(s:str) -> Value {txt(s)}
+pub fn Value.from_blob(data:[u8]) -> Value {Value {kind:4,text:std.enc.hex_str_in(data,.Upper)}}
+pub fn Value.bytes(v:Value) -> Vec<u8> {valueBytes(v)}
+
+pub fn Connection.new() -> Connection {
+    Connection {engine:Engine {capture:true,data:std.bytes.Bytes.new(),snapshot:std.bytes.Bytes.new()}}
+}
+pub fn Connection.open(data:[u8]) -> Connection fails {Problem} {
+    let db=Connection.new()
+    let message=decode(data,mut db.engine.db)
+    if message!="" {fail Problem {message,runtime:true}}
+    db.engine.data.push_bytes(data)
+    db
+}
+/// Independent copy of the main database. Never exposes uncommitted changes.
+pub fn Connection.snapshot(db:Connection) -> Vec<u8> {
+    let out=std.bytes.Bytes.new()
+    if db.engine.tx {out=originalTx(db.engine)}
+    else {out.push_bytes(db.engine.data.view_of())}
+    out.into_vec()
+}
+pub fn Connection.changes(db:Connection) -> i64 {db.engine.state.changes}
+pub fn Connection.total_changes(db:Connection) -> i64 {db.engine.state.total}
+pub fn Connection.last_insert_rowid(db:Connection) -> i64 {db.engine.state.last}
+pub fn Connection.in_transaction(db:Connection) -> bool {db.engine.tx}
+pub fn Connection.set_now_ms(mut db:Connection,now:i64) {db.engine.state.nowMs=now}
+
+// A ?NNN occurrence references the existing Nth slot (even a named one).
+// An anonymous ? allocates one past the highest slot used so far.
+fn recordSlot(mut st:Statement,t:Token) fails {Problem} {
+    let id=st.names.len()+1
+    let name=t.value.clone()
+    if name=="?" {name=""}
+    else if name.starts_with("?") {
+        id=std.num.parse_u64(name[1..name.len()]) ?? 0
+        if id==0 || id>32766 {fail Problem {message:"variable number must be between ?1 and ?32766",pos:t.start.to_i64()}}
+    } else {
+        for j in 0..st.names.len() {if st.names[j]==name {id=j+1;break}}
+    }
+    if id>32766 {fail Problem {message:"too many SQL variables",pos:t.start.to_i64()}}
+    while st.names.len()<id {st.names.push("");st.values.push(Value {})}
+    if st.names[id-1]=="" {st.names[id-1]=name}
+    st.slots.push(id-1)
+}
+/// Return the next nonempty statement, advancing by its exact UTF-8 byte length.
+/// Leading comments and empty statements belong to the returned SQL text.
+pub fn Connection.prepare_next(db:Connection,sql:str,mut off:u64) -> Option<Statement> fails {Problem} {
+    if off>sql.len() || !sql.is_char_boundary(off) {fail Problem {message:"invalid script offset",code:25}}
+    let start=off
+    let line:u64=1
+    let literalRows:Vec<Row> = []
+    let source=if ch(sql,off)==73 || ch(sql,off)==105 {
+        scanLiteralInsert(sql,mut off,mut literalRows) ?? scanCollect(sql,mut off,mut line,mut literalRows,true)
+    } else {scanCollect(sql,mut off,mut line,mut literalRows,true)}
+    while done(source) && off<sql.len() {source=scanCollect(sql,mut off,mut line,mut literalRows,true)}
+    if done(source) {return .None}
+    let end=if off>start && sql.byte(off-1)==10 {off-1} else {off}
+    let prefix=end-start-source.sql.len()
+    let st=Statement {source,literalRows,original:sql[start..off].clone(),prefix}
+    if !st.literalRows.is_empty() && batchTarget(st.source,db.engine) is .Some(_) {return .Some(st)}
+    try {describeStatement(db,mut st)?} catch {p=>{
+        let err=p
+        if err.pos>=0 {err.pos+=prefix.to_i64()}
+        fail err
+    }}
+    .Some(st)
+}
+/// Prepare exactly one SQL statement, resolving schema and column metadata.
+/// The first step plans again against the current schema.
+pub fn Connection.prepare(db:Connection,sql:str) -> Statement fails {Problem} {
+    let off:u64=0
+    let st=db.prepare_next(sql,mut off)? ?? {fail Problem {message:"expected one SQL statement"}}
+    let line:u64=1
+    while off<sql.len() {
+        let tail=scan(sql,mut off,mut line)
+        if !done(tail) {fail Problem {message:"expected one SQL statement"}}
+    }
+    st
+}
+fn describeStatement(db:Connection,mut st:Statement) fails {Problem} {
+    if peek(st.source)=="." {fail syntax(st.source)}
+    for t in st.source.ts {
+        if t.tag==5 || t.tag==7 || t.tag==8 {
+            let at=st.source.clone()
+            for j in 0..at.ts.len() {if at.ts[j].start==t.start {at.at=j;break}}
+            fail syntax(at)
+        }
+        if t.tag==6 {recordSlot(mut st,t)?}
+    }
+    let key=peek(st.source)
+    if key=="BEGIN" || key=="END" || key=="COMMIT" || key=="ROLLBACK" || key=="SAVEPOINT" || key=="RELEASE" || key=="ATTACH" || key=="DETACH" {return}
+    let ready=try {prepareBound(db.engine,mut st)?} catch {_=>false}
+    if ready {return}
+    let c=st.source.clone()
+    // Resolve in a private schema. Do not write pages, run triggers, or touch
+    // transaction state. Runtime exceptions remain the responsibility of step.
+    let probe=Engine {capture:true,db:db.engine.db.clone(),aux:db.engine.aux.clone(),state:db.engine.state,
+        data:std.bytes.Bytes.new(),snapshot:std.bytes.Bytes.new(),memoryOnly:db.engine.memoryOnly}
+    probe.state.describe=true
+    probe.state.queryOnly=false
+    probe.state.encoding=probe.db.encoding
+    try {apply(mut c,mut probe)?} catch {p=>{
+        if !p.runtime {fail p}
+        st.meta.names=p.names
+        return
+    }}
+    st.meta.names=probe.result.names
+    st.meta.declarations=probe.result.declarations
+}
+pub fn Statement.parameter_count(st:Statement) -> u64 {st.names.len()}
+pub fn Statement.parameter_name(st:Statement,i:u64) -> str fails {Problem} {
+    if i==0 || i>st.names.len() {fail Problem {message:"parameter index out of range",code:25}}
+    st.names[i-1].clone()
+}
+pub fn Statement.parameter_index(st:Statement,name:str) -> u64 {
+    if name!="" {for i in 0..st.names.len() {if st.names[i]==name {return i+1}}}
+    0
+}
+/// Bind by one-based slot. Value {} denotes NULL.
+pub fn Statement.bind(mut st:Statement,i:u64,v:Value) fails {Problem} {
+    if st.started {fail Problem {message:"reset before binding",code:21}}
+    if i==0 || i>st.values.len() {fail Problem {message:"parameter index out of range",code:25}}
+    if v.kind<0 || v.kind>4 {fail Problem {message:"invalid value type"}}
+    if v.kind==4 || rawText(v) {
+        let _=std.text.from_hex(v.text) ?? {fail Problem {message:"invalid binary value"}}
+    }
+    if i<=st.zeroes.len() {st.zeroes[i-1]= -1}
+    st.values[i-1]=if v.kind==2 {realv(v.real)} else {v.clone()}
+}
+pub fn Statement.bind_named(mut st:Statement,name:str,v:Value) fails {Problem} {
+    let slot=st.parameter_index(name)
+    if slot==0 {fail Problem {message:"unknown parameter: $name"}}
+    st.bind(slot,v)?
+}
+pub fn Statement.clear_bindings(mut st:Statement) fails {Problem} {
+    if st.started {fail Problem {message:"reset before binding",code:21}}
+    st.zeroes=[]
+    for v in mut st.values {v=Value {}}
+}
+/// Rewind and release buffered rows while retaining bound values.
+pub fn Statement.reset(mut st:Statement) {
+    st.result=ResultSet {}
+    st.started=false
+    st.failed=false
+    st.position=0
+}
+/// Materialize once, then walk rows. False means done until reset.
+pub fn Statement.step(mut st:Statement,mut db:Connection) -> bool fails {Problem} {
+    if st.failed {fail Problem {message:"reset after a failed step"}}
+    if !st.started {
+        st.started=true
+        st.failed=true
+        db.engine.state.encoding=db.engine.db.encoding
+        if !st.literalRows.is_empty() {
+            // Generated keys must never be reused after reset or a failed
+            // candidate. Later executions re-decode the owned SQL text.
+            let rows=std.mem.replace(mut st.literalRows,[])
+            if stageLiteralRows(st.source,mut db.engine,move rows) {
+                if !st.meta.names.is_empty() {st.meta=ResultSet {}}
+                st.position=1
+                st.failed=false
+                return false
+            }
+        }
+        let hit=try {stepBound(mut st,mut db.engine)?} catch {_=>false}
+        if hit {
+            st.failed=false
+            st.position=1
+            return !st.result.rows.is_empty()
+        }
+        let c=st.source.clone()
+        let j:u64=0
+        for t in mut c.ts {
+            if t.tag==6 {t.bound=st.values[st.slots[j]].clone();j+=1}
+        }
+        db.engine.result=ResultSet {}
+        apply(mut c,mut db.engine)?
+        st.result=std.mem.replace(mut db.engine.result,ResultSet {})
+        if st.compiled.kind!=0 && !boundSchema(st.compiled,db.engine) {st.compiled=BoundPlan {}}
+        st.meta.names=st.result.names.clone()
+        st.meta.declarations=st.result.declarations.clone()
+        st.failed=false
+    }
+    if st.position>=st.result.rows.len() {
+        st.position=st.result.rows.len()+1
+        if !st.result.pending.message.is_empty() {st.failed=true;fail st.result.pending.clone()}
+        return false
+    }
+    st.position+=1
+    true
+}
+pub fn Statement.column_count(st:Statement) -> u64 {st.meta.names.len()}
+pub fn Statement.column_name(st:Statement,i:u64) -> str fails {Problem} {
+    if i>=st.meta.names.len() {fail Problem {message:"column index out of range",code:25}}
+    st.meta.names[i].clone()
+}
+/// Zero-based column. The caller owns the returned value across step/reset.
+pub fn Statement.column(st:Statement,i:u64) -> Value fails {Problem} {
+    if st.position==0 || st.position>st.result.rows.len() {fail Problem {message:"no current row"}}
+    let row=st.result.rows[st.position-1]
+    if i>=row.cells.len() {fail Problem {message:"column index out of range",code:25}}
+    row.cells[i].clone()
+}
+pub fn Connection.exec(mut db:Connection,sql:str) fails {Problem} {
+    let st=db.prepare(sql)?
+    let _=st.step(mut db)?
+    if !st.result.pending.message.is_empty() {fail st.result.pending.clone()}
+}

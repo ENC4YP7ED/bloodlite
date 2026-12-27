@@ -1,0 +1,96 @@
+namespace bloodlite
+
+// The free page vector holds groups in release order, oldest trunk first.
+// The initial group begins at zero. Additional group starts are explicit
+// because a file may have partially populated trunks or use all available
+// slots. New groups keep the final six slots unused for compatibility.
+fn activeTrunk(db:Database) -> u64 {
+    if db.trunkOffsets.is_empty() {return 0}
+    db.trunkOffsets[db.trunkOffsets.len()-1]
+}
+fn splitFreeList(mut db:Database,previous:u64) {
+    let capacity=db.pageSize/4-7
+    let at=activeTrunk(db)
+    while db.freepages.len()-at>capacity {
+        // Preserve the full width of a trunk loaded from an older writer.
+        at=std.num.max(at+capacity,previous)
+        if at>=db.freepages.len() {break}
+        db.trunkOffsets.push(at)
+    }
+}
+fn closestPage(db:Database,near:u64) -> u64 {
+    let start=activeTrunk(db)
+    if db.freepages.len()==start+1 {return start}
+    let best=start+1
+    if near==0 {return best}
+    let dist=std.u64.MAX
+    for i in start+1..db.freepages.len() {
+        let n=db.freepages[i]
+        let d=if n>near {n-near} else {near-n}
+        if d<dist {best=i;dist=d}
+    }
+    best
+}
+fn reservePage(mut db:Database,near:u64) -> u64 {
+    let i=closestPage(db,near)
+    let page=db.freepages[i]
+    db.freepages[i]=db.freepages[db.freepages.len()-1]
+    let _=db.freepages.pop() ?? 0
+    if !db.trunkOffsets.is_empty() && activeTrunk(db)==db.freepages.len() {
+        let _=db.trunkOffsets.pop() ?? 0
+    }
+    page
+}
+fn readFreelist(d:[u8],width:u64,mut db:Database,mut used:std.bytes.Bytes) -> str fails {std.Malformed} {
+    let remaining=be(d,36,4)
+    let trunk=be(d,32,4)
+    if remaining>used.len() {return "invalid freelist count"}
+    let groups:Vec<Vec<u64>> = []
+    while trunk!=0 {
+        if remaining==0 {return "invalid freelist head"}
+        let base=claim_page(width,mut used,trunk)?
+        let count=be(d,base+4,4)
+        if count>width/4-2 || count>=remaining {return "invalid freelist trunk"}
+        let group:Vec<u64> = [trunk]
+        for j in 0..count {
+            let n=be(d,base+8+4*j,4)
+            let _=claim_page(width,mut used,n)?
+            group.push(n)
+        }
+        groups.push(group)
+        remaining-=count+1
+        trunk=be(d,base,4)
+    }
+    if remaining!=0 {return "truncated freelist"}
+    for i in 0..groups.len() {
+        if i!=0 {db.trunkOffsets.push(db.freepages.len())}
+        let k=groups.len()-i-1
+        for n in groups[k] {db.freepages.push(n)}
+    }
+    ""
+}
+fn emitFree(db:Database,mut dst:std.bytes.Bytes) -> str {
+    let width=db.pageSize
+    if db.freepages.is_empty() {
+        dst.put_u32_be(32,0)
+        dst.put_u32_be(36,0)
+        return ""
+    }
+    let previous:u64=0
+    let at:u64=0
+    for i in 0..db.trunkOffsets.len()+1 {
+        let end=if i<db.trunkOffsets.len() {db.trunkOffsets[i]} else {db.freepages.len()}
+        if end<=at || end>db.freepages.len() || end-at>width/4-1 {return "invalid freelist segment"}
+        let page=db.freepages[at]
+        if page<2 || page>dst.len()/width {return "invalid freelist trunk"}
+        let base=(page-1)*width
+        dst.put_u32_be(base,previous.to_u32())
+        dst.put_u32_be(base+4,(end-at-1).to_u32())
+        for j in at+1..end {dst.put_u32_be(base+4+4*(j-at),db.freepages[j].to_u32())}
+        previous=page
+        at=end
+    }
+    dst.put_u32_be(32,previous.to_u32())
+    dst.put_u32_be(36,db.freepages.len().to_u32())
+    ""
+}

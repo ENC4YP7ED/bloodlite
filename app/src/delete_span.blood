@@ -1,0 +1,46 @@
+namespace bloodlite
+
+// Edit a physically contiguous run once, retaining the stale directory
+// words and block headers left by deleting each ascending key separately.
+// The caller only installs the final page. If a parent needs balancing,
+// the regular cell writer retains responsibility for each intermediate state.
+fn removePackedSpan(mut node:SchemaLeaf,t:Table,selected:Vec<u64>,start:u64,end:u64,child:bool) -> bool {
+    if end<=start+1 || node.state.fragments!=0 || !node.state.free.is_empty() {return false}
+    let oldCount=node.state.entries.len()
+    let count=end-start
+    let first=locate_cell(node.state.entries,t.rows[selected[start]].id)
+    let stop=first+count
+    if stop>oldCount {return false}
+    let width=node.page.len()
+    let high=node.state.entries[first].pos+node.state.entries[first].size
+    let low=high
+    for i in first..stop {
+        let c=node.state.entries[i]
+        if c.key!=t.rows[selected[start+i-first]].id || c.spilled || c.pos+c.size!=low {return false}
+        low=c.pos
+    }
+    let remaining=oldCount-count
+    let free=node.state.top-8-remaining*2+(high-low)
+    if child && (remaining==0 || free>width*2/3) {return false}
+    if node.state.wipe {
+        node.page.copy_from_slice(low,std.bytes.Bytes.zeroed(high-low),0,high-low)
+    } else {
+        for j in first..stop-1 {
+            let p=node.state.entries[j].pos
+            node.page.put_u16_be(p,0)
+            node.page.put_u16_be(p+2,(high-p).to_u16())
+        }
+    }
+    if low==node.state.top {
+        node.page.put_u16_be(5,high.to_u16())
+    } else {
+        node.page.put_u16_be(1,low.to_u16())
+        node.page.put_u16_be(low,0)
+        node.page.put_u16_be(low+2,(high-low).to_u16())
+    }
+    node.page.put_u16_be(3,remaining.to_u16())
+    if stop<oldCount {node.page.copy_within(8+2*first,8+2*stop,2*(oldCount-stop))}
+    let last=node.state.entries[oldCount-1].pos.to_u16()
+    for j in remaining..oldCount {node.page.put_u16_be(8+2*j,last)}
+    true
+}

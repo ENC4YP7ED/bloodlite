@@ -1,0 +1,20 @@
+namespace bloodlite
+
+test "recursive programs resume after nested inserts and restore outer counters" {
+    let c=Connection.new()
+    c.exec("PRAGMA recursive_triggers=ON")?
+    c.exec("CREATE TABLE a(x INT)")?
+    c.exec("CREATE TRIGGER up AFTER INSERT ON a WHEN new.x<30 BEGIN INSERT INTO a VALUES(new.x+1);END")?
+    c.exec("INSERT INTO a VALUES(1)")?
+    assert c.changes()==1 && c.total_changes()==30 && c.last_insert_rowid()==1
+    let stmt=c.prepare("SELECT count(*),sum(x) FROM a")?
+    assert stmt.step(mut c)? && stmt.column(0)?.num==30 && stmt.column(1)?.num==465
+}
+test "unknown collations fail at sort binding and registered numeric sequences compare by value" {
+    let c=Connection.new()
+    c.exec("CREATE TABLE t(s TEXT)")?
+    let message=try {c.exec("SELECT * FROM t ORDER BY s COLLATE notRegistered")?;""} catch {p=>p.message}
+    assert message=="no such collation sequence: notRegistered"
+    checkExpressionSql("SELECT 'item2'<'item12' COLLATE uint, 'item02'='item2' COLLATE uint, '10.00'='1e1' COLLATE decimal, '-2.1'<'-2' COLLATE decimal;",
+        "1|1|1|1\n")?
+}

@@ -1,0 +1,296 @@
+namespace bloodlite
+
+test "unique catalog records precede table storage and surface ordered index rows" {
+    let source=Database {tables:[],changes:2,cookie:1,userver:24,appid:112}
+    assert schema("CREATE TABLE t(k TEXT PRIMARY KEY, f REAL, UNIQUE(k,f))",mut source)==""
+    source.tables[0].rows.push(Row {id:1,cells:[txt("b"),realv(3.0)]})
+    source.tables[0].rows.push(Row {id:2,cells:[txt("a"),Value {}]})
+    let image=std.bytes.Bytes.new()
+    assert encode(source,mut image)==""
+    assert image.len()==4*4096
+    assert image.byte(8192)==10 && image.byte(12288)==10
+    assert be(image,101,2)==4088 && be(image,4088,4)==8
+    assert be(image,108,2)<be(image,110,2)
+    assert be(image,8200,2)<be(image,8202,2)
+    let db=Database {tables:[]}
+    assert decode(image,mut db)==""
+    assert db.tables[0].root==2 && db.objects[0].root==3 && db.objects[1].root==4
+    assert db.userver==24 && db.appid==112 && db.pages==4
+    let again=std.bytes.Bytes.new()
+    assert encode(db,mut again)=="" && std.bytes.eq(image,again)
+    image.set(8192+4095,120)
+    assert decode(image,mut db)!=""
+    assert db.objects.len()==2 && db.tables[0].rows.len()==2
+}
+
+test "index collation and distinct nulls on composite keys" {
+    let db=Database {tables:[]}
+    assert schema("CREATE TABLE p(k TEXT,v INT)",mut db)==""
+    db.tables[0].rows.push(Row {id:1,cells:[txt("Abc"),intv(5)]})
+    db.tables[0].rows.push(Row {id:2,cells:[txt("ABC"),Value {}]})
+    db.tables[0].rows.push(Row {id:3,cells:[txt("ABC"),Value {}]})
+    assert schemaObject("index","CREATE UNIQUE INDEX ix ON p(k COLLATE NOCASE DESC,v)",mut db)==""
+    assert db.objects[0].physical[0]==2
+    db.tables[0].rows.push(Row {id:4,cells:[txt("abc"),intv(5)]})
+    let msg=try { checkIndexes(db)?; "" } catch { Problem {message,..} => message }
+    assert msg=="UNIQUE constraint failed: p.k, p.v"
+}
+
+test "indexed deletion retains both free blocks and descending order" {
+    let db=Database {tables:[],changes:3,cookie:2}
+    assert schema("CREATE TABLE p(v TEXT)",mut db)==""
+    assert schemaObject("index","CREATE INDEX ix ON p(v DESC)",mut db)==""
+    for s in ["z","d","k"] {
+        let id=db.tables[0].rows.len().to_i64()+1
+        db.tables[0].rows.push(Row {id,cells:[txt(s)]})
+    }
+    let prior=std.bytes.Bytes.new()
+    assert encode(db,mut prior)==""
+    let _=db.tables[0].rows.remove(1)?
+    db.changes+=1
+    let image=std.bytes.Bytes.new()
+    assert encode_again(db,prior,mut image)==""
+    assert be(image,4097,2)>0 && be(image,8193,2)>0
+    let restored=Database {tables:[]}
+    assert decode(image,mut restored)==""
+    let next=std.bytes.Bytes.new()
+    assert encode_again(restored,image,mut next)=="" && std.bytes.eq(image,next)
+}
+
+test "index overflow and noncontiguous root numbers roundtrip" {
+    let db=Database {tables:[],changes:3,cookie:2}
+    assert schema("CREATE TABLE t(v TEXT)",mut db)==""
+    let value=""
+    for i in 0..1100 { value.push("0123456789") }
+    db.tables[0].rows.push(Row {id:1,cells:[txt(value)]})
+    db.pages=4
+    assert schemaObject("index","CREATE INDEX ix ON t(v)",mut db)==""
+    assert db.objects[0].root==5
+    let image=std.bytes.Bytes.new()
+    assert encode(db,mut image)==""
+    let db2=Database {tables:[]}
+    assert decode(image,mut db2)==""
+    let check=std.bytes.Bytes.new()
+    assert encode(db2,mut check)=="" && std.bytes.eq(check,image)
+    image.put_u32_be(5*4096,1)
+    assert decode(image,mut db2)!=""
+}
+
+test "dropped roots are reusable with a validated freelist trunk" {
+    let db=Database {tables:[],changes:2,cookie:2}
+    assert schema("CREATE TABLE t(k TEXT UNIQUE)",mut db)==""
+    let prior=std.bytes.Bytes.new()
+    assert encode(db,mut prior)==""
+    db.tables.clear()
+    db.objects.clear()
+    db.freepages=[3,2]
+    db.pages=3
+    let image=std.bytes.Bytes.new()
+    assert encode_again(db,prior,mut image)==""
+    let restored=Database {tables:[]}
+    assert decode(image,mut restored)==""
+    assert takeRoot(mut restored)==2 && takeRoot(mut restored)==3
+    image.put_u32_be(8192+8,3)
+    assert decode(image,mut restored)!=""
+}
+
+test "older record payloads survive ALTER ADD and acquire default values" {
+    let source=Database {tables:[],changes:3,cookie:2}
+    assert schema("CREATE TABLE a(x, y int default 7, v text default 'hey')",mut source)==""
+    source.tables[0].rows.push(Row {id:1,cells:[txt("data"),intv(7),txt("hey")],stored:1})
+    source.tables[0].rows.push(Row {id:2,cells:[txt("new"),intv(5),txt("ok")]})
+    let image=std.bytes.Bytes.new()
+    assert encode(source,mut image)==""
+    let restored=Database {tables:[]}
+    assert decode(image,mut restored)==""
+    let row=restored.tables[0].rows[0]
+    assert row.stored==1 && row.cells.len()==3 && row.cells[1].num==7 && row.cells[2].text=="hey"
+    assert restored.tables[0].rows[1].stored==0
+    let again=std.bytes.Bytes.new()
+    assert encode(restored,mut again)=="" && std.bytes.eq(image,again)
+}
+
+test "REPLACE removes conflicting index entries before inserting the winner" {
+    let db=Database {tables:[],changes:2,cookie:1}
+    assert schema("CREATE TABLE t(a integer primary key,b text unique)",mut db)==""
+    db.tables[0].rows.push(Row {id:3,cells:[intv(3),txt("a")]})
+    db.tables[0].rows.push(Row {id:4,cells:[intv(4),txt("b")]})
+    let prior=std.bytes.Bytes.new()
+    assert encode(db,mut prior)==""
+    db.tables[0].rows=[Row {id:4,cells:[intv(4),txt("a")]}]
+    let image=std.bytes.Bytes.new()
+    assert encode_again(db,prior,mut image)==""
+    assert be(image,8193,2)==0 && be(image,8197,2)==4090 && be(image,8200,2)==4090
+    assert be(image,4097,2)==4090
+}
+
+test "sqlite_sequence follows automatic indexes and preserves its root" {
+    let db=Database {tables:[],changes:2,cookie:1}
+    assert schema("CREATE TABLE a(k integer primary key autoincrement,n text unique)",mut db)==""
+    assert schema("CREATE TABLE sqlite_sequence(name,seq)",mut db)==""
+    db.tables[0].rows.push(Row {id:1,cells:[intv(1),txt("abc")]})
+    db.tables[1].rows.push(Row {id:1,cells:[txt("a"),intv(2)]})
+    let image=std.bytes.Bytes.new()
+    assert encode(db,mut image)==""
+    let restored=Database {tables:[]}
+    assert decode(image,mut restored)==""
+    assert restored.objects[0].root==3 && restored.tables[1].root==4
+    assert restored.tables[1].rows[0].cells[1].num==2
+}
+
+test "WITHOUT ROWID keeps the primary key first and suffixes secondary records" {
+    let source=Database {tables:[],changes:2,cookie:2}
+    assert schema("CREATE TABLE t(v TEXT, n INT, p TEXT, PRIMARY KEY(n DESC,p)) WITHOUT ROWID",mut source)==""
+    source.tables[0].rows.push(Row {id:1,cells:[txt("q"),intv(1),txt("x")]})
+    source.tables[0].rows.push(Row {id:2,cells:[txt("b"),intv(4),txt("a")]})
+    source.tables[0].rows.push(Row {id:3,cells:[txt("z"),intv(4),txt("d")]})
+    assert schemaObject("index","CREATE INDEX ix ON t(v,n)",mut source)==""
+    assert source.objects.len()==1
+    let image=std.bytes.Bytes.new()
+    assert encode(source,mut image)==""
+    assert image.len()==12288 && image.byte(4096)==10 && image.byte(8192)==10
+    let restored=Database {tables:[]}
+    assert decode(image,mut restored)==""
+    assert restored.tables[0].without && restored.tables[0].rows[0].cells[0].text=="b"
+    let again=std.bytes.Bytes.new()
+    assert encode(restored,mut again)=="" && std.bytes.eq(image,again)
+}
+
+test "WITHOUT ROWID short primary cells have four byte minimum size" {
+    let db=Database {tables:[],changes:2,cookie:1}
+    assert schema("CREATE TABLE t(a integer primary key) WITHOUT ROWID",mut db)==""
+    db.tables[0].rows.push(Row {id:1,cells:[intv(0)]})
+    db.tables[0].rows.push(Row {id:2,cells:[intv(1)]})
+    let image=std.bytes.Bytes.new()
+    assert encode(db,mut image)==""
+    assert be(image,4104,2)==4092 && be(image,4106,2)==4088
+    let restored=Database {tables:[]}
+    assert decode(image,mut restored)=="" && restored.tables[0].rows.len()==2
+}
+
+test "index interior records contain live separator keys and own child pages" {
+    let db=Database {tables:[],changes:3,cookie:2}
+    assert schema("CREATE TABLE t(v TEXT)",mut db)==""
+    assert schemaObject("index","CREATE INDEX ix ON t(v)",mut db)==""
+    for i in 10001..10401 {
+        db.tables[0].rows.push(Row {id:(i-10000).to_i64(),cells:[txt("$i")]})
+    }
+    let image=std.bytes.Bytes.new()
+    assert encode(db,mut image)==""
+    assert image.len()==7*4096 && image.byte(8192)==2
+    assert be(image,8200,4)==5 && be(image,4104,4)==7
+    let restored=Database {tables:[]}
+    assert decode(image,mut restored)=="" && restored.tables[0].rows.len()==400
+    image.put_u32_be(8200,3)
+    assert decode(image,mut restored)!=""
+}
+
+test "DROP COLUMN preserves legacy zero and one serial tags across reopen" {
+    let db=Database {tables:[],changes:3,cookie:2}
+    assert schema("CREATE TABLE t(x,z real)",mut db)==""
+    db.tables[0].rows.push(Row {id:1,cells:[intv(1),realv(0.0)],legacy:true})
+    let image=std.bytes.Bytes.new()
+    assert encode(db,mut image)==""
+    assert be(image,8188,4)==0x01010100
+    let restored=Database {tables:[]}
+    assert decode(image,mut restored)=="" && restored.tables[0].rows[0].legacy
+    let again=std.bytes.Bytes.new()
+    assert encode(restored,mut again)=="" && std.bytes.eq(image,again)
+}
+
+test "the schema root can contain no cells while pointing at a full ordinary page" {
+    let source=Database {tables:[],changes:1,cookie:57}
+    for i in 101..158 {
+        let sql="CREATE TABLE t$i(k integer primary key,v text)"
+        assert schema(sql,mut source)==""
+    }
+    let image=std.bytes.Bytes.new()
+    assert encode(source,mut image)==""
+    assert image.len()==59*4096 && image.byte(100)==5 && be(image,103,2)==0
+    assert be(image,108,4)==59
+    let restored=Database {tables:[]}
+    assert decode(image,mut restored)=="" && restored.tables.len()==57
+    assert schema("CREATE TABLE t158(k integer primary key,v text)",mut restored)==""
+    let next=std.bytes.Bytes.new()
+    assert encode_again(restored,image,mut next)==""
+    assert next.len()==61*4096 && be(next,103,2)==1
+    assert be(next,108,4)==61 && be(next,58*4096+3,2)==29
+    assert decode(next,mut restored)=="" && restored.tables[57].root==60
+    next.put_u32_be(108,1)
+    assert decode(next,mut restored)!=""
+}
+
+test "a three-level table b-tree verifies branch bounds and child ownership" {
+    let source=Database {tables:[],changes:2,cookie:1}
+    assert schema("CREATE TABLE t(v TEXT)",mut source)==""
+    let text=""
+    for i in 0..250 { text.push("0123456789") }
+    for i in 1..621 { source.tables[0].rows.push(Row {id:i.to_i64(),cells:[txt(text)]}) }
+    let image=std.bytes.Bytes.new()
+    assert encode(source,mut image)==""
+    let right=be(image,4104,4)
+    assert image.byte(4096)==5 && image.byte((right-1)*4096)==5
+    let restored=Database {tables:[]}
+    assert decode(image,mut restored)=="" && restored.tables[0].rows.len()==620
+    image.put_u32_be((right-1)*4096+8,2)
+    assert decode(image,mut restored)!=""
+}
+
+test "supported page widths roundtrip including the 64 KiB empty-cell sentinel" {
+    let widths:Vec<u64> = [512,1024,2048,4096,8192,16384,32768,65536]
+    for width in widths {
+        let db=Database {tables:[],changes:1,cookie:1,pageSize:width}
+        assert schema("CREATE TABLE t(k TEXT UNIQUE)",mut db)==""
+        let image=std.bytes.Bytes.new()
+        assert encode(db,mut image)=="" && image.len()==width*3
+        if width==65536 {
+            assert be(image,16,2)==1 && be(image,width+5,2)==0
+        } else {
+            assert be(image,16,2)==width && be(image,width+5,2)==width
+        }
+        let restored=Database {tables:[]}
+        assert decode(image,mut restored)=="" && restored.pageSize==width
+        restored.tables[0].rows.push(Row {id:1,cells:[txt("record")]})
+        let next=std.bytes.Bytes.new()
+        assert encode_again(restored,image,mut next)==""
+        assert decode(next,mut db)=="" && db.tables[0].rows[0].cells[0].text=="record"
+        next.put_u16_be(16,1234)
+        assert decode(next,mut db)!=""
+    }
+}
+
+test "UTF-16 records sort binary index keys by encoded bytes and retain WAL header versions" {
+    let source=Database {tables:[],changes:2,cookie:1,encoding:2,wal:true}
+    assert schema("CREATE TABLE t(v TEXT UNIQUE)",mut source)==""
+    source.tables[0].rows.push(Row {id:1,cells:[txt("A")]})
+    source.tables[0].rows.push(Row {id:2,cells:[txt("Ā")]})
+    source.tables[0].rows.push(Row {id:3,cells:[txt("😀")]})
+    let image=std.bytes.Bytes.new()
+    assert encode(source,mut image)==""
+    assert be(image,18,2)==514 && be(image,56,4)==2
+    assert be(image,8200,2)<be(image,8204,2)
+    let restored=Database {tables:[]}
+    assert decode(image,mut restored)=="" && restored.encoding==2 && restored.wal
+    assert restored.tables[0].rows[2].cells[0].text=="😀"
+    image.put_u16_be(18,258)
+    assert decode(image,mut restored)!=""
+    source.wal=false
+    source.encoding=3
+    assert encode(source,mut image)==""
+    assert be(image,18,2)==257 && be(image,56,4)==3
+    assert be(image,8200,2)>be(image,8204,2)
+    assert decode(image,mut restored)=="" && !restored.wal && restored.encoding==3
+}
+
+test "index overflow allocation precedes the corresponding table chain" {
+    let db=Database {tables:[],cookie:1,changes:2,pageSize:512}
+    assert schema("CREATE TABLE t(v TEXT UNIQUE)",mut db)==""
+    let text=""
+    for i in 0..800 {text.push("漢")}
+    db.tables[0].rows.push(Row {id:1,cells:[txt(text)]})
+    let image=std.bytes.Bytes.new()
+    assert encode(db,mut image)==""
+    assert be(image,1532,4)==4 && be(image,1020,4)>4
+    let restored=Database {tables:[]}
+    assert decode(image,mut restored)=="" && restored.tables[0].rows[0].cells[0].text==text
+}

@@ -1,0 +1,20 @@
+namespace bloodlite
+
+test "a detached WITHOUT ROWID leaf keeps its own root under a split catalog" {
+    let source=Engine {data:std.bytes.Bytes.new(),snapshot:std.bytes.Bytes.new()}
+    let pad=""
+    for _i in 0..32 {pad.push("pppppppppp")}
+    let setup="PRAGMA page_size=512; CREATE TABLE t(a TEXT PRIMARY KEY,b) WITHOUT ROWID; INSERT INTO t VALUES('a','x'); CREATE TABLE p(x DEFAULT '$pad');"
+    assert runScript(setup,mut source)==0
+    assert source.data.len()==2048 && source.data.byte(100)==5 && source.data.byte(512)==10
+
+    let eng=Engine {data:source.data.clone(),snapshot:std.bytes.Bytes.new()}
+    assert decode(source.data.view_of(),mut eng.db)==""
+    assert runScript("BEGIN;INSERT INTO t VALUES('b','y');ROLLBACK;SELECT * FROM t;",mut eng)==0
+    assert eng.out.to_str()?=="a|x\n"
+    assert std.bytes.eq(source.data,eng.data)
+    assert runScript("UPDATE t SET b='replacement' WHERE a='a';",mut eng)==0
+    let restored=Database {tables:[]}
+    assert decode(eng.data.view_of(),mut restored)==""
+    assert restored.tables[0].rows[0].cells[1].text=="replacement"
+}

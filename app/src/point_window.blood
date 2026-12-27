@@ -1,0 +1,177 @@
+namespace bloodlite
+
+// Private CLI protocol. The prefix contains 8192 consecutive bytes
+// followed by whole pages, each with its physical offset in offsets.
+// No virtual holes or synthetic bytes are visible to a decoder.
+@repr(C) @derive(Copy)
+pub struct ReadWindow {offset:i64=0, size:i64=0}
+
+// A point read needs at most one record. Verify every directory entry
+// and every key in the branch interval, but keep only the matching span.
+// Empty spans represent a miss. Fragmented pages use the general inspector.
+struct PointSpan {start:u64=0,end:u64=0}
+fn packedPointSpan(page:[u8],low:i64,high:i64,key:i64,mut span:PointSpan)->bool fails {std.Malformed} {
+    if page[0]!=13 || page[7]!=0 || be(page,1,2)!=0 {return false}
+    let count=be(page,3,2)
+    let top=contentTop(page,0)
+    if count==0 || top<8+count*2 || top>page.len() {return false}
+    let last=low
+    let end=page.len()
+    let found=PointSpan {}
+    for i in 0..count {
+        let start=be(page,8+i*2,2)
+        if start<top || start>=end {return false}
+        let at=start+1
+        let n=page[start].to_u64()
+        if n>=128 {at=start;n=read_var(page,mut at)?}
+        if n==0 || n>page.len()-35 || at>=end {return false}
+        let actual=page[at].to_i64()
+        if actual<128 {at+=1}
+        else if at+1<end && page[at+1]<128 {
+            actual=((actual-128)<<7)+page[at+1].to_i64()
+            at+=2
+        } else {actual=read_var(page,mut at)?.to_i64()}
+        if at+n!=end || actual<=last || actual>high {return false}
+        if actual==key {found=PointSpan {start:at,end}}
+        last=actual
+        end=start
+    }
+    if end!=top {return false}
+    span=found
+    true
+}
+
+fn pointSpan(page:[u8],low:i64,high:i64,key:i64,mut span:PointSpan)->bool fails {std.Malformed} {
+    if packedPointSpan(page,low,high,key,mut span)? {return true}
+    let cells:Vec<PageCell> = []
+    let blocks:Vec<FreeBlock> = []
+    if inspect_leaf(page,0,mut cells,mut blocks)?!="" || cells.is_empty() {return false}
+    if cells[0].key<=low || cells[cells.len()-1].key>high {return false}
+    for cell in cells {
+        if cell.spilled {return false}
+        if cell.key==key {
+            let pos=cell.pos
+            let bytes=read_var(page,mut pos)?
+            if read_var(page,mut pos)?.to_i64()!=key || bytes>page.len() || pos+bytes!=cell.pos+cell.size {return false}
+            span=PointSpan {start:pos,end:pos+bytes}
+        }
+    }
+    true
+}
+
+fn inspectPointWindow(script:str,packed:[u8],extent:u64,offsets:[i64],mut result:[u8],mut request:ReadWindow,ending:[u8],custom:bool)->i64 fails {Problem,std.Malformed,std.NotFound} {
+    if packed.len()<8192 || extent<=8192 || extent>67108864 || offsets.len()>4 {return 0}
+    let width=be(packed,16,2)
+    if !validPageWidth(width) || width>4096 || extent%width!=0 || packed.len()!=8192+width*offsets.len() {return 0}
+    if packed[100]!=13 || be(packed,103,2)!=1 || be(packed,32,8)!=0 || be(packed,28,4)!=extent/width {return 0}
+    // A window can serve only one equality query. Decline a batch
+    // before allocating tokens for every statement. An embedded delimiter
+    // may conservatively take the complete snapshot instead.
+    if !script.contains("=") {return 0}
+    let end=script.len()
+    while end>0 && script.byte(end-1)<=32 {end-=1}
+    if end>0 && script.byte(end-1)==59 {end-=1}
+    if script[0..end].contains(";") {return 0}
+    let points:Vec<Cursor> = []
+    if !pointFrame(script,mut points) || points.len()!=1 || !pointColumns(points[0]) {return 0}
+    let key=pointLiteral(points[0]) ?? {return 0}
+    let at=width
+    let claimed=std.bytes.Bytes.zeroed(extent/width)
+    let low=std.i64.MIN
+    let high=std.i64.MAX
+    loop (level:u64=0) {
+        let page=packed[at..at+width]
+        if page[0]!=5 && page[0]!=13 {return 0}
+        if page[0]==5 {
+            // Only admit packed table branches. Check every child and the
+            // complete, contiguous cell layout in a single pass, including
+            // separators and siblings outside the chosen interval.
+            if level>=4 || be(page,1,2)!=0 || page[7]!=0 {return 0}
+            let count=be(page,3,2)
+            let top=contentTop(page,0)
+            if count==0 || top<12+count*2 || top>width {return 0}
+            let stop=width
+            let last=low
+            let child:u64=0
+            let ceiling=high
+            for i in 0..count+1 {
+                let pos=if i==count {8u64} else {be(page,12+i*2,2)}
+                if i<count && (pos<top || pos+4>=stop) {return 0}
+                let next=be(page,pos,4)
+                if next<3 || next>claimed.len() || claimed.byte(next-1)!=0 {return 0}
+                claimed.set(next-1,1)
+                if i==count {
+                    if child==0 {child=next}
+                    break
+                }
+                let cursor=pos+4
+                let split=read_var(page,mut cursor)?.to_i64()
+                if cursor!=stop || split<=last || split>=high {return 0}
+                stop=pos
+                last=split
+                if child==0 {
+                    if key<=split {child=next;ceiling=split}
+                    else {low=split}
+                }
+            }
+            if stop!=top || child==0 {return 0}
+            high=ceiling
+            let offset=((child-1)*width).to_i64()
+            if level==offsets.len() {
+                request=ReadWindow {offset,size:width.to_i64()}
+                return 1
+            }
+            if offsets[level]!=offset {return 0}
+            at=8192+level*width
+            continue(level+1)
+        }
+        if level==0 || level!=offsets.len() {return 0}
+        let span=PointSpan {}
+        if !pointSpan(page,low,high,key,mut span)? {return 0}
+        // Nothing reachable through the catalog can leave its first page.
+        let catalog:Vec<PageCell> = []
+        let free:Vec<FreeBlock> = []
+        if inspect_leaf(packed[0..width],100,mut catalog,mut free)?!="" ||
+           catalog.len()!=1 || catalog[0].spilled {return 0}
+        let engine=Engine {data:std.bytes.Bytes.new(),snapshot:std.bytes.Bytes.new(),memoryOnly:true}
+        let used=std.bytes.Bytes.new()
+        let review=PageReview {}
+        if inspectCatalogExtent(packed[0..width*2],extent,mut engine.db,mut used,true,mut review)?!="" {return 0}
+        if engine.db.tables.len()!=1 || engine.db.tables[0].root!=2 || !engine.db.objects.is_empty() ||
+           engine.db.tables[0].without || hasVirtualFields(engine.db.tables[0]) {return 0}
+        let seek=PointSeek {}
+        if !sparsePointBinding(points[0],engine.db,mut seek)? || seek.slot!=0 || seek.key!=key {return 0}
+        if span.end!=0 {
+            let row=extract_record(engine.db.encoding,page[span.start..span.end],key,engine.db.tables[0].cols)?
+            engine.db.tables[0].rows.push(row)
+        }
+        if custom {
+            engine.shell.lineEnd=try {std.text.from_utf8_slice(ending)?} catch {_=>{return 0}}
+            engine.shell.customEnd=true
+        }
+        // The binding above already checked this one physical rowid.
+        let keys:Vec<i64> = [key]
+        if !emitKeySeries(points[0],keys,mut engine)? || engine.out.len()>result.len() {return 0}
+        copyBytes(engine.out.view_of(),mut result)
+        request=ReadWindow {size:engine.out.len().to_i64()}
+        return 2
+    }
+}
+
+// Keep the original internal probe ABI for existing callers.
+@export("bl_point_window")
+pub fn bl_point_window(sql:[u8],packed:[u8],extent:i64,offsets:[i64],mut result:[u8],mut request:ReadWindow)->i64 {
+    pointWindowEntry(sql,packed,extent,offsets,mut result,mut request,sql[0..0],false)
+}
+
+@export("bl_point_window_eol")
+pub fn bl_point_window_eol(sql:[u8],packed:[u8],extent:i64,offsets:[i64],mut result:[u8],mut request:ReadWindow,ending:[u8])->i64 {
+    pointWindowEntry(sql,packed,extent,offsets,mut result,mut request,ending,true)
+}
+
+fn pointWindowEntry(sql:[u8],packed:[u8],extent:i64,offsets:[i64],mut result:[u8],mut request:ReadWindow,ending:[u8],custom:bool)->i64 {
+    request=ReadWindow {}
+    if sql.is_empty() || sql.len()>4096 || extent<0 || ending.len()>65536 {return 0}
+    let script=try {std.text.from_utf8_slice(sql)?} catch {_=>{return 0}}
+    try {inspectPointWindow(script,packed,extent.to_u64(),offsets,mut result,mut request,ending,custom)?} catch {_=>0}
+}

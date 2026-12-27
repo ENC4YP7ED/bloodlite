@@ -1,0 +1,23 @@
+namespace bloodlite
+
+// Deterministic binary64 sweep. Include both signs and every exponent
+// with exact powers, subnormals, high and low bits and mixed fractions.
+test "integrality predicate matches the bounded mathematical test" {
+    let fraction:u64=12345
+    let mask:u64=(1u64<<52)-1
+    for field in 0..4096 {
+        let exponent=field & 2047
+        for j in 0..1024 {
+            fraction=fraction ^ (fraction<<13)
+            fraction=fraction ^ (fraction>>7)
+            fraction=fraction ^ (fraction<<17)
+            let mantissa=if j==0 {0u64} else if j==1 {1u64} else if j==2 {mask} else {fraction & mask}
+            let x=std.f64.from_bits((field<<52) | mantissa)
+            let exact=exponent!=2047 && x.trunc()==x
+            assert wholeScalar(x)==exact
+            if exponent!=2047 {
+                assert nearestScalar(x).to_bits()==x.round().to_bits()
+            }
+        }
+    }
+}

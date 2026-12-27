@@ -1,0 +1,179 @@
+namespace bloodlite
+
+// Resolve each in-order rank to its physical owner. Interior index cells
+// are live records; interior table keys are only upper bounds.
+struct TreeSlot {base:u64,cell:PageCell,branch:bool}
+fn collectTreeSlots(prior:[u8],width:u64,n:u64,depth:u64,mut slots:Vec<TreeSlot>) -> bool fails {std.Malformed} {
+    if depth>16 || n<2 || n>prior.len()/width {return false}
+    let base=(n-1)*width
+    let page=prior[base..base+width]
+    let branch=page[0]==2 || page[0]==5
+    let entries:Vec<PageCell> = []
+    let free:Vec<FreeBlock> = []
+    if inspect_leaf(page,0,mut entries,mut free)?!="" {return false}
+    for c in entries {
+        if branch && !collectTreeSlots(prior,width,be(page,c.pos,4),depth+1,mut slots)? {return false}
+        if page[0]!=5 {slots.push(TreeSlot {base,cell:c.clone(),branch})}
+    }
+    if branch {return collectTreeSlots(prior,width,be(page,8,4),depth+1,mut slots)?}
+    true
+}
+
+fn deeperTree(prior:[u8],width:u64,n:u64) -> bool {
+    let base=(n-1)*width
+    if prior[base]!=2 && prior[base]!=5 {return false}
+    prior[(be(prior,base+8,4)-1)*width]==prior[base]
+}
+
+fn sameStoredRow(a:Row,b:Row) -> bool {
+    if a.id!=b.id || a.stored!=b.stored || a.legacy!=b.legacy || a.cells.len()!=b.cells.len() {return false}
+    for i in 0..a.cells.len() {
+        let x=a.cells[i]
+        let y=b.cells[i]
+        if x.kind!=y.kind || x.num!=y.num || x.text!=y.text || x.real.to_bits()!=y.real.to_bits() {return false}
+    }
+    true
+}
+
+// A rank-preserving change need only touch its own leaf. Refuse this
+// path if keys cross a separator, a child gets sparse, or a split is due.
+fn editDeep(prior:[u8],mut image:std.bytes.Bytes,old:Table,t:Table,obj:SchemaObject,index:bool,width:u64,encoding:u64,wipe:bool,mut retired:Vec<u64>) -> bool fails {std.Malformed,std.NotFound} {
+    if t.rows.len()>old.rows.len() {return false}
+    let slots:Vec<TreeSlot> = []
+    let root=if index {obj.root} else {t.root}
+    if !collectTreeSlots(prior,width,root,0,mut slots)? || slots.len()!=old.rows.len() {return false}
+    let prev:Vec<u64> = []
+    let next:Vec<u64> = []
+    if index {
+        prev=storageSorted(encoding,storageKey(obj,old),old)
+        next=storageSorted(encoding,storageKey(obj,t),t)
+    } else {
+        for j in 0..old.rows.len() {prev.push(j)}
+        let sorted:Vec<(i64,u64)> = []
+        for j in 0..t.rows.len() {sorted.push((t.rows[j].id,j))}
+        sorted.sort_by {a,b=>a.0.cmp(b.0)}
+        for p in sorted {next.push(p.1)}
+    }
+    let raw=std.bytes.Bytes.new()
+    let temp=std.bytes.Bytes.new()
+    let empty=std.bytes.Bytes.new()
+    let j:u64=0
+    let changed=false
+    for i in 0..prev.len() {
+        let row=old.rows[prev[i]]
+        let cur=slots[i]
+        let keep=j<next.len() && row.id==t.rows[next[j]].id
+        let replaced=keep && !index && cur.cell.spilled && next.len()==prev.len() && j+1<next.len() && next[j]+1==next.len()
+        if keep && !replaced && sameStoredRow(row,t.rows[next[j]]) {j+=1;continue}
+        let base=cur.base
+        let c=cur.cell
+        let size=if cur.branch {c.size-4} else {c.size}
+        let offset=if cur.branch {c.pos+4} else {c.pos}
+        if changed {return false}
+        let origin=if c.spilled {be(prior,base+c.pos+c.size-4,4)} else {0u64}
+        if c.spilled && (!keep || !index) {
+            if releaseOverflow(prior,width,origin,mut retired)!="" {return false}
+        }
+        if keep {
+            let at=next[j]
+            j+=1
+            if index {
+                if packIndexCell(encoding,mut raw,storageKey(obj,t),t,at)!="" {return false}
+                let head:u64=0
+                let n=read_var(raw,mut head)?
+                let local=payloadBytes(width,n,true)
+                if local!=n {
+                    // Index updates delete the old key first. A single
+                    // released overflow page can be reused immediately.
+                    if !c.spilled || n-local>width-4 || origin<2 || origin>prior.len()/width {return false}
+                    let src=(origin-1)*width
+                    if be(prior,src,4)!=0 {return false}
+                    if wipe {for k in src+4..src+width {image.set(k,0)}}
+                    image.copy_from_slice(src+4,raw,head+local,n-local)
+                    raw.truncate(head+local)
+                    raw.push_u32_be(origin.to_u32())
+                } else if c.spilled {return false}
+                if raw.len()<4 {raw.resize(4,0)}
+            } else {
+                temp.clear()
+                if pack_record(encoding,width,t.rows[at],t.cols,mut raw,mut temp,empty)!="" {return false}
+                if temp.len()!=0 {
+                    // Table replacements construct the new payload before
+                    // releasing the old one. Link the fresh chain first.
+                    let start=image.len()/width+1
+                    raw.put_u32_be(raw.len()-4,start.to_u32())
+                    for n in 1..temp.len()/width {temp.put_u32_be((n-1)*width,(start+n).to_u32())}
+                    image.push_bytes(temp)
+                }
+            }
+            if size==raw.len() {
+                image.copy_from_slice(base+offset,raw,0,size)
+                continue
+            }
+        }
+        if cur.branch || changed {return false}
+        let from=prior[base..base+width]
+        let page=std.bytes.Bytes.new()
+        page.push_bytes(image.view_range(base,base+width))
+        let state=PageEdit {entries:[],free:[],top:contentTop(from,0),fragments:from[7].to_u64(),wipe}
+        if inspect_leaf(from,0,mut state.entries,mut state.free)?!="" {return false}
+        let at=locate_cell(state.entries,c.key)
+        if at>=state.entries.len() || !free_cell(mut page,mut state,at)? {return false}
+        if !keep && !index && state.entries.is_empty() {
+            if !pruneEmptyLeaf(prior,mut image,width,root,base,row.id,wipe,mut retired,mut page,mut state)? {return false}
+        }
+        if keep {
+            let slot=PageCell {pos:0,size:raw.len(),key:c.key,spilled:false}
+            if !add_cell(mut page,mut state,raw,slot)? {return false}
+        }
+        let used:u64=8
+        for item in state.entries {used+=item.size+2}
+        if width-used>width*2/3 {return false}
+        image.copy_from_slice(base,page,0,width)
+        changed=true
+    }
+    j==next.len()
+}
+
+// When the middle of three large-record leaves becomes empty, the two
+// remaining records still need two pages. Retain the lower page numbers,
+// shift the right record into the hole, then unlink its previous frame.
+fn pruneEmptyLeaf(prior:[u8],mut image:std.bytes.Bytes,width:u64,root:u64,base:u64,key:i64,wipe:bool,mut retired:Vec<u64>,mut page:std.bytes.Bytes,mut state:PageEdit) -> bool fails {std.Malformed,std.NotFound} {
+    let n=root
+    for _depth in 0..16 {
+        let at=(n-1)*width
+        let src=prior[at..at+width]
+        if src[0]!=5 {return false}
+        let p=PageEdit {entries:[],free:[],top:contentTop(src,0),fragments:src[7].to_u64(),wipe,extra:4}
+        if inspect_leaf(src,0,mut p.entries,mut p.free)?!="" {return false}
+        let i:u64=0
+        while i<p.entries.len() && key>p.entries[i].key {i+=1}
+        let pos=if i==p.entries.len() {8u64} else {p.entries[i].pos}
+        let no=be(src,pos,4)
+        if (no-1)*width!=base {n=no;continue}
+        if i==0 || i>=p.entries.len() {return false}
+        let next=if i+1==p.entries.len() {8u64} else {p.entries[i+1].pos}
+        let sibling=be(src,next,4)
+        let left=(be(src,p.entries[i-1].pos,4)-1)*width
+        let right=(sibling-1)*width
+        if prior[left]!=13 || prior[right]!=13 || be(prior,left+3,2)!=1 || be(prior,right+3,2)!=1 {return false}
+        let from=prior[right..right+width]
+        let records:Vec<PageCell> = []
+        let holes:Vec<FreeBlock> = []
+        if inspect_leaf(from,0,mut records,mut holes)?!="" || records.len()!=1 {return false}
+        let prev=be(prior,left+8,2)
+        if prev>records[0].size+12 {return false}
+        if !add_cell(mut page,mut state,from,records[0])? {return false}
+        let branch=std.bytes.Bytes.new()
+        branch.push_bytes(src)
+        if !free_cell(mut branch,mut p,i)? {return false}
+        let used:u64=12
+        for c in p.entries {used+=c.size+2}
+        if n!=root && width-used>width*2/3 {return false}
+        branch.put_u32_be(next,no.to_u32())
+        image.copy_from_slice(at,branch,0,width)
+        retired.push(sibling)
+        return true
+    }
+    false
+}

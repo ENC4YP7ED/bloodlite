@@ -1,0 +1,61 @@
+namespace bloodlite
+
+// One private stream per live connection or CLI batch. The standard
+// operating-system layer supplies the key. Errors never select a fallback.
+struct SqlRandom {
+    key:[u8;32]=[0u8;32],nonce:[u8;12]=[0u8;12],block:u64=0
+}
+fn openSqlRandom() -> u64 needs {std.sys.Random} {
+    let source=std.sys.Random.bytes(44) ?? {return 0}
+    if source.len()!=44 {return 0}
+    let stream=SqlRandom {}
+    for i in 0..32 {stream.key[i]=source[i]}
+    for i in 0..12 {stream.nonce[i]=source[i+32]}
+    std.hot.box_new_shared(move stream)
+}
+fn closeSqlRandom(id:u64) {
+    if id!=0 {let _=std.hot.try_box_drop<SqlRandom>(id)}
+}
+fn randomBytes(id:u64,n:u64) -> std.bytes.Bytes fails {Problem} {
+    if id==0 {fail Problem {message:"disk I/O error",code:10,runtime:true}}
+    let bytes=std.hot.try_with_box_mut<SqlRandom,std.bytes.Bytes>(id,|mut state|{
+        // A 32-bit block counter never wraps, even on a long-lived handle.
+        let result=std.bytes.Bytes.new()
+        let count=(n+63)/64
+        if state.block+count<=4294967296u64 {
+            result.resize(count*64,0)
+            for i in 0..count {
+                std.crypto.chacha20_block(state.key,state.block.to_u32(),state.nonce,mut result.slice_mut(64*i,64*i+64))
+                state.block+=1
+            }
+            result.resize(n,0)
+        }
+        result
+    })
+    let data=bytes ?? {fail Problem {message:"disk I/O error",code:10,runtime:true}}
+    if data.len()!=n {fail Problem {message:"disk I/O error",code:10,runtime:true}}
+    data
+}
+fn sqlRandomValue(id:u64,size:i64,blob:bool) -> Value fails {Problem} {
+    if size>10000000 {fail Problem {message:"string or blob too big",code:18,runtime:true}}
+    let n=if blob {if size<1 {1u64} else {size.to_u64()}} else {8u64}
+    let data=randomBytes(id,n)?
+    if blob {return Value.from_blob(data.view_of())}
+    let sample=be(data.view_of(),0,8).to_i64()
+    intv(if sample==std.i64.MIN {0i64} else {sample})
+}
+fn wantsRandom(input:[u8]) -> bool {
+    let at:u64=0
+    while at+6<=input.len() {
+        at=std.bytes.find_byte2(input,at,input.len(),82,114)
+        if at+6>input.len() {return false}
+        if std.bytes.eq_ignore_ascii_case(input,at,at+6,"random") {return true}
+        at+=1
+    }
+    false
+}
+fn storedRandom(db:Database) -> bool {
+    for t in db.tables {if wantsRandom(std.bytes.of_str(t.sql)) {return true}}
+    for o in db.objects {if wantsRandom(std.bytes.of_str(o.sql)) {return true}}
+    false
+}

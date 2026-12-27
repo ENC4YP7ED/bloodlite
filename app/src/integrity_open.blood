@@ -1,0 +1,66 @@
+namespace bloodlite
+
+// A failed normal open must never leak a partial database to the executor.
+// Restrict inspection to result-only statements on an isolated catalog.
+// No shell, write or transaction commands are executed on this path.
+fn reportIntegrity(script:str,frames:[i64],data:[u8],mut eng:Engine) -> bool fails { Problem,std.Malformed,std.NotFound } {
+    if script.is_empty() || script.len()>262144 || !eng.mounts.is_empty() {return false}
+    if !frames.is_empty() && (frames.len()!=2 || frames[0]<0 || frames[1]!=script.len().to_i64()) {return false}
+    let pos:u64=0
+    let line:u64=1
+    let queries:Vec<Cursor> = []
+    while pos<script.len() {
+        let c=scan(script,mut pos,mut line)
+        if done(c) {continue}
+        if peek(c)!="PRAGMA" && peek(c)!="SELECT" {return false}
+        if queries.len()>=128 {return false}
+        queries.push(c)
+    }
+    if queries.is_empty() {return false}
+    let tmp=Database {tables:[]}
+    let used=std.bytes.Bytes.new()
+    let review=PageReview {enabled:true}
+    let issue=inspectCatalog(data,mut tmp,mut used,false,mut review)?
+    if issue!="" && (issue!="invalid cell offset" || review.message.is_empty()) {return false}
+    if issue=="" {for t in tmp.tables {checkVirtualTable(t)?}}
+    let out=std.bytes.Bytes.new()
+    let state=eng.state.clone()
+    state.queryOnly=true
+    for c in mut queries {
+        if peek(c)=="SELECT" {
+            // Access live rows only after a complete traversal, including
+            // all record payloads, page ownership and index validation.
+            if !issue.is_empty() {return false}
+            c.direct=true
+            let rows=runQuery(mut c,tmp,state,0)?
+            finish(c)?
+            if !rows.pending.message.is_empty() {return false}
+            shellRender(rows,eng.opt,mut out,eng.shell)?
+        } else {
+            need(mut c,"PRAGMA")?
+            let name=upper(dbName(mut c)?)
+            if name!="INTEGRITY_CHECK" && name!="QUICK_CHECK" {return false}
+            let parens=eat(mut c,"(")
+            if parens || eat(mut c,"=") {
+                if done(c) || c.ts[c.at].value.is_empty() {return false}
+                let n=c.ts[c.at].value
+                let numeric=true
+                for i in 0..n.len() {if !digit(n.byte(i)) {numeric=false;break}}
+                if !numeric {
+                    if review.message.is_empty() {
+                        if tableIndex(tmp,n)>=tmp.tables.len() {return false}
+                    } else if !same(n,review.table) {return false}
+                }
+                c.at+=1
+                if parens {need(mut c,")")?}
+            }
+            finish(c)?
+            let rs=single(std.text.ascii_lower_str(name),txt(if review.message.is_empty() {"ok"} else {review.message.clone()}))
+            shellRender(rs,eng.opt,mut out,eng.shell)?
+        }
+        if out.len()>67108864 {return false}
+    }
+    eng.out=out
+    eng.opened=true
+    true
+}

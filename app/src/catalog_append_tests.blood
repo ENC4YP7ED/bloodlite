@@ -1,0 +1,18 @@
+namespace bloodlite
+
+test "splitting a schema leaf accounts for the pending divider pointer" {
+    let width:u64=512
+    let image=std.bytes.Bytes.zeroed(1024)
+    let roots=std.bytes.Bytes.new()
+    let leaves:Vec<SchemaLeaf> = [blankSchemaLeaf(width,512,0)]
+    let raw=std.bytes.Bytes.zeroed(133)
+    for i in 1..4 {
+        let size=if i==1 {132u64} else {133u64}
+        let slot=PageCell {pos:0,size,key:i.to_i64(),spilled:false}
+        assert (trySchemaInsert(mut leaves[0],raw,slot) ?? false)
+    }
+    let issue=balanceCatalog(width,mut image,roots,mut leaves,0,4,raw) ?? "missing cell"
+    assert issue==""
+    assert leaves.len()==2 && leaves[0].state.entries.len()==2 && leaves[1].state.entries.len()==2
+    assert leaves[0].state.entries[1].key==2 && leaves[1].state.entries[0].key==3
+}

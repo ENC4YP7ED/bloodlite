@@ -1,0 +1,52 @@
+namespace bloodlite
+
+// An auto-vacuum root can claim a page that previously held a schema
+// child. After relocating that child, the new empty root inherits the
+// disk frame's padding as of BEGIN, not the in-flight child's bytes.
+fn restoreDisplacedRootPadding(eng:Engine,db:Database,mut image:std.bytes.Bytes) {
+    let width=db.pageSize
+    if db.clearMode!=0 || db.wal || eng.memoryOnly || eng.db.autoVac==0 ||
+       width!=eng.db.pageSize || eng.data.len()<width || image.len()<width {return}
+    let first=be(eng.data,52,4)+1
+    let last=std.num.min(be(image,52,4),eng.data.len()/width)
+    if first>last || first<3 || image.len()/width<last {return}
+    for n in first..last+1 {
+        if reservedFrame(width,n) {continue}
+        let at=(n-1)*width
+        let tag=image.byte(at)
+        if (tag!=13 && tag!=10) || be(image,at+3,2)!=0 {continue}
+        let map=vacuumSlot(width,n)
+        if eng.data.byte(map)<3 || image.byte(map)!=1 {continue}
+        if n*width>eng.snapshot.len() && eng.snapshotGaps.is_empty() {
+            image.copy_from_slice(at+8,std.bytes.Bytes.zeroed(width-8),0,width-8)
+        } else {
+            let original=originalTx(eng)
+            if n*width<=original.len() {image.copy_from_slice(at+8,original,at+8,width-8)}
+            else {image.copy_from_slice(at+8,std.bytes.Bytes.zeroed(width-8),0,width-8)}
+        }
+    }
+}
+
+// The rightmost leaf's immediate parent determines both allocation
+// proximity and which page numbers are sorted after a split. A quick
+// append to a non-root parent never redistributes the old siblings.
+fn catalogBalanceParent(image:[u8],width:u64,row:Row) -> u64 fails {std.Malformed} {
+    if image[100]!=5 {return 1}
+    let parent:u64=1
+    let right=be(image,108,4)
+    for _i in 0..64 {
+        if right<2 || right>image.len()/width {fail std.Malformed {at:108}}
+        let base=(right-1)*width
+        if image[base]==13 {
+            if parent==1 || row.cells[0].kind==0 {return parent}
+            let leaf=catalogNode(image,width,right,false)?
+            let count=leaf.state.entries.len()
+            if count!=0 && leaf.state.entries[count-1].key>row.id {return parent}
+            return 0
+        }
+        if image[base]!=5 {fail std.Malformed {at:base}}
+        parent=right
+        right=be(image,base+8,4)
+    }
+    fail std.Malformed {at:108}
+}

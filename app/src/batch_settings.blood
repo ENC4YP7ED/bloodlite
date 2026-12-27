@@ -1,0 +1,43 @@
+namespace bloodlite
+
+// The CLI reserves the lowest signed frame indices for ordered settings.
+// The UTF-8 payload of a separator, null label or line ending is data only.
+// Do not interpolate it into SQL or dot commands, or reparse its escapes.
+fn batchSetting(action:i64,value:str,mut eng:Engine) -> bool {
+    if action<18 && !value.is_empty() {return false}
+    if (action>=0 && action<=10) || action==12 {
+        shellSwitchMode(action,mut eng)
+    } else if action==16 || action==17 {
+        eng.opt.headers=if action==16 {1} else {0}
+        eng.shell.customHeader=action==17
+    } else if action==18 {
+        eng.shell.separator=value.clone()
+        eng.shell.customSep=true
+    } else if action==19 {
+        eng.shell.nullValue=value.clone()
+        eng.shell.customNull=true
+    } else if action==20 {
+        eng.shell.lineEnd=value.clone()
+        eng.shell.customEnd=true
+    } else if action==22 && value.is_empty() {
+        eng.echo=true
+    } else {return false}
+    true
+}
+
+test "CLI frames validate UTF-8 spans and do not consume the SQL payload" {
+    let mark=std.i64.MIN+21
+    let sep=std.i64.MIN+18
+    let eng=Engine {data:std.bytes.Bytes.new(),snapshot:std.bytes.Bytes.new(),mountsEnabled:true}
+    eng.shell.separator="→"
+    let ordered:Vec<i64> = [mark,3,-2,9,sep,3,0,11]
+    assert runBatch("SELECT 1;SELECT 2,3;",ordered,mut eng)==0
+    assert eng.out.to_str()?=="1\n2→3\n"
+    let bad:Vec<Vec<i64>> = [[mark,2],[mark,3,sep,4],[mark,3,sep,1],[mark,3,sep,-1],
+        [mark,3,std.i64.MIN+16,3],[mark,3,std.i64.MIN+11,0],[mark,3,sep,0]]
+    for frames in bad {
+        let other=Engine {data:std.bytes.Bytes.new(),snapshot:std.bytes.Bytes.new(),mountsEnabled:true}
+        other.shell.separator="→"
+        assert runBatch("",frames,mut other)==2
+    }
+}

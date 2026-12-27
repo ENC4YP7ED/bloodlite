@@ -1,0 +1,191 @@
+namespace bloodlite
+
+// Shell prompt expansion uses the current session's display data. Never
+// read the named file, invoke a program, or consult user/host identity.
+struct ShellPrompt {
+    windows:bool=false,color:bool=true,customMain:bool=false,customMore:bool=false
+    main:str="",more:str="",file:str=""
+    tx:bool=false,readonly:bool=false
+}
+fn promptToken(t:Token) -> bool {
+    t.key=="SHELL_PROMPT_TEST" || (t.tag==3 && same(t.value,"shell_prompt_test"))
+}
+fn promptContext(c:Cursor,eng:Engine) -> u64 {
+    let used=false
+    for t in c.ts {if promptToken(t) {used=true;break}}
+    if !used && !(eng.state.settings.trusted && !eng.db.objects.is_empty()) {return 0}
+    let cfg=eng.prompt.clone()
+    cfg.windows=eng.nativeText
+    cfg.tx=eng.tx
+    cfg.readonly=eng.opt.readonly!=0
+    if !eng.memoryOnly {cfg.file=eng.mainPath.clone()}
+    std.hot.box_new_shared(move cfg)
+}
+fn promptFormat(cfg:ShellPrompt,more:bool) -> str {
+    if more {
+        if cfg.customMore {return cfg.more.clone()}
+        return if cfg.color {"/B/e[1;/x33/:36/;m/C/e[0m-> "} else {"/B/C-> "}
+    }
+    if cfg.customMain {return cfg.main.clone()}
+    if cfg.color {"/e[1;32m/A-/v /e[1;/x33/:36/;m/m/e[3m/;/f/;/e[0m-> "} else {"/A-/v /f-> "}
+}
+fn promptCommand(c:Cursor,mut eng:Engine) {
+    let start:u64=1
+    while start<c.sql.len() && c.sql.byte(start)>32 {start+=1}
+    let args=checkWords(c.sql,start)
+    let options=true
+    let pos:u64=0
+    for arg in args {
+        let v=arg.word
+        let quoted=arg.at>0 && (c.sql.byte(arg.at-1)==39 || c.sql.byte(arg.at-1)==34)
+        if options && v.starts_with("-") {
+            if v=="--" {options=false;continue}
+            let op=if v.starts_with("--") {v[2..v.len()].clone()} else {v[1..v.len()].clone()}
+            if op=="show" {
+                let a=promptFormat(eng.prompt,false)
+                let b=promptFormat(eng.prompt,true)
+                eng.out.push_str("Main prompt:  '$a'\nContinuation: '$b'\n")
+            } else if op=="reset" || op=="hard-reset" {
+                eng.prompt=ShellPrompt {color:eng.prompt.color}
+            } else if op=="color" || op=="no-color" {eng.prompt.color=op=="color"}
+            else {checkError(c,arg.at,"unknown option",mut eng);return}
+            continue
+        }
+        let plain= !quoted && !v.is_empty()
+        for i in 0..v.len() {if v.byte(i)<97 || v.byte(i)>122 {plain=false;break}}
+        if plain {checkError(c,arg.at,"use quotes around the prompt string",mut eng);continue}
+        if pos==0 {eng.prompt.main=v.clone();eng.prompt.customMain=true}
+        else if pos==1 {eng.prompt.more=v.clone();eng.prompt.customMore=true}
+        else {checkError(c,arg.at,"extra argument",mut eng);return}
+        pos+=1
+    }
+}
+fn promptText(v:Value) -> str {
+    if v.kind==0 {return ""}
+    let bytes=valueBytes(v)
+    std.text.from_utf8_lossy(bytes[0..rawEnd(bytes)])
+}
+fn promptShort(path:str,windows:bool) -> str {
+    // Match the native shell's separator, including in an explicit /f argument.
+    let divider:u8=if windows {92u8} else {47u8}
+    let start:u64=0
+    for j in 0..path.len() {if path.byte(j)==divider {start=j+1}}
+    if start==path.len() {return path.clone()}
+    path[start..path.len()].clone()
+}
+fn promptWidth(bytes:[u8]) -> u64 {
+    let line=std.text.from_utf8_lossy(bytes)
+    let i:u64=0
+    let width:u64=0
+    while i<line.len() {
+        let c=line.byte(i)
+        if c==27 && ch(line,i+1)==91 {
+            i+=2
+            while i<line.len() && line.byte(i)>=32 && line.byte(i)<64 {i+=1}
+            if i<line.len() && line.byte(i)<128 {i+=1}
+            continue
+        }
+        if c==10 || c==13 {width=0}
+        else {width+=shellWidth(std.text.scalar_at(line,i))}
+        i+=std.text.scalar_len(c)
+    }
+    width
+}
+// Nested /m, /r, /x conditions select memory, read-only and transaction
+// branches. Track disabled ancestors independently of the current arm.
+fn expandPrompt(format:str,cfg:ShellPrompt,suffix:str,width:u64) -> std.bytes.Bytes fails {Problem} {
+    let memory=cfg.file.is_empty() || cfg.file==":memory:"
+    let path=if memory {"memory"} else {cfg.file.clone()}
+    let short=promptShort(path,cfg.windows)
+    let out=std.bytes.Bytes.new()
+    let stack:Vec<bool> = []
+    let active=true
+    let mark=std.u64.MAX
+    let i:u64=0
+    while i<format.len() {
+        if out.len()>8388608 {fail Problem {message:"string or blob too big",code:18,runtime:true}}
+        let b=format.byte(i)
+        i+=1
+        if b!=47 {if active {out.push_byte(b)};continue}
+        if i==format.len() {break}
+        let op=format.byte(i)
+        i+=1
+        if op==109 || op==114 || op==120 {
+            stack.push(active)
+            let yes=if op==109 {memory} else if op==114 {cfg.readonly} else {cfg.tx}
+            active=active && yes
+        } else if op==58 {
+            let outer=stack.is_empty() || stack[stack.len()-1]
+            active=outer && !active
+        } else if op==59 {
+            active=stack.pop() ?? true
+        } else if op>=48 && op<=55 {
+            let code=op.to_u64()-48
+            for j in 0..2 {
+                let d=ch(format,i)
+                if d<48 || d>55 {break}
+                code=code*8+d.to_u64()-48
+                i+=1
+            }
+            if active {
+                if code%256==0 {break}
+                out.push_byte((code%256).to_u8())
+            }
+        } else if op==47 {if active {out.push_byte(47)}}
+        else if op==101 {if active {out.push_byte(27)}}
+        else if op==65 {if active {out.push_str("SQLite")}}
+        else if op==86 {if active {out.push_str("3.55.0")}}
+        else if op==118 {if active {out.push_str("3.55")}}
+        else if op==70 || op==126 {if active {out.push_str(path)}}
+        else if op==102 {if active {out.push_str(short)}}
+        else if op==67 {if active {out.push_str(suffix)}}
+        else if op==66 {if active {mark=out.len()}}
+        else if op!=68 {
+            out.push_str("UNKNOWN(\"/")
+            out.push_byte(op)
+            out.push_str("\")")
+        }
+    }
+    if mark!=std.u64.MAX && width>0 {
+        let size=promptWidth(out.view_of())
+        if size<width {
+            let padded=std.bytes.Bytes.new()
+            padded.push_bytes(out.view_range(0,mark))
+            padded.push_str(std.text.repeat(" ",width-size))
+            padded.push_bytes(out.view_range(mark,out.len()))
+            return padded
+        }
+    }
+    out
+}
+fn promptTest(args:Vec<Value>,source:u64) -> Value fails {Problem} {
+    if args.is_empty() {return Value {}}
+    let cfg=ShellPrompt {}
+    if source!=0 {
+        cfg=std.hot.try_with_box_mut<ShellPrompt,ShellPrompt>(source,|mut p|{p.clone()}) ?? ShellPrompt {}
+    }
+    if args.len()>2 && args[2].kind!=0 {cfg.file=promptText(args[2])}
+    let sql=if args.len()>1 {promptText(args[1])} else {""}
+    let more= !sql.is_empty()
+    let pattern=if args[0].kind==0 {promptFormat(cfg,more)} else {promptText(args[0])}
+    let width:u64=0
+    if more && pattern.contains("/B") {
+        let main=expandPrompt(promptFormat(cfg,false),cfg,"",0)?
+        width=promptWidth(main.view_of())
+    }
+    let suffix=if more && pattern.contains("/C") {promptText(shellCompleteSql(txt(sql),7))} else {""}
+    let out=expandPrompt(pattern,cfg,suffix,width)?
+    textFromBytes(out.view_of())
+}
+
+test "shell prompt uses an explicit filename and SQL completion without executing SQL" {
+    let prompt=promptTest([txt("/mRAM/:/f/; /C"),txt("SELECT (("),txt("a/x.db")],0)?
+    assert prompt.text=="x.db ));"
+    assert promptTest([],0)?.kind==0
+}
+
+test "native prompt uses a backslash for the basename" {
+    assert promptShort("logs/data.db",true)=="logs/data.db"
+    assert promptShort("logs\\data.db",true)=="data.db"
+    assert promptShort("logs/data.db",false)=="data.db"
+}

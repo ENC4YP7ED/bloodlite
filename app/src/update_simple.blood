@@ -1,0 +1,150 @@
+namespace bloodlite
+
+// An expression may be evaluated again by the general writer if a later
+// cell requires a split. Keep this path limited to deterministic terms.
+fn localUpdateTerm(e:Expr) -> bool {
+    let op=e.op
+    if op=="" || op=="COL" || op=="ROWID" {return true}
+    if op!="+" && op!="-" && op!="*" && op!="/" && op!="%" && op!="||" &&
+       op!="&" && op!="|" && op!="<<" && op!=">>" {return false}
+    for child in e.args {if !localUpdateTerm(child) {return false}}
+    true
+}
+
+// Stage only affected leaf pages. Equal-size cells keep their existing
+// positions. Resizing uses the same freeblock allocator as an insert.
+fn updateLeaves(data:[u8],width:u64,encoding:u64,t:Table,rows:Vec<Row>,wipe:bool,mut edits:Vec<SchemaLeaf>) -> bool fails {std.Malformed,std.NotFound} {
+    let root=catalogNode(data,width,t.root,wipe)?
+    let branch=root.page.byte(0)==5
+    let children=if branch {root.state.entries.len()+1} else {1u64}
+    let cell=std.bytes.Bytes.new()
+    let extra=std.bytes.Bytes.new()
+    let tags=std.bytes.Bytes.new()
+    let body=std.bytes.Bytes.new()
+    let at:u64=0
+    for i in 0..children {
+        if at==rows.len() {break}
+        let end=at
+        let child=t.root
+        if branch && i+1<children {
+            let divider=root.state.entries[i]
+            child=be(root.page,divider.pos,4)
+            while end<rows.len() && rows[end].id<=divider.key {end+=1}
+        } else {
+            if branch {child=be(root.page,8,4)}
+            end=rows.len()
+        }
+        if end==at {continue}
+        let node=if branch {catalogNode(data,width,child,wipe)?} else {root.clone()}
+        if node.page.byte(0)!=13 {return false}
+        let next:u64=0
+        while at<end {
+            let row=rows[at]
+            let k=if next<node.state.entries.len() && node.state.entries[next].key==row.id {next}
+                  else {locate_cell(node.state.entries,row.id)}
+            next=k+1
+            if k>=node.state.entries.len() {return false}
+            let prior=node.state.entries[k]
+            if prior.spilled || packWithBuffers(encoding,width,row,t.cols,mut cell,mut extra,[],mut tags,mut body)!="" || !extra.is_empty() {return false}
+            if prior.size==cell.len() {
+                node.page.copy_from_slice(prior.pos,cell,0,cell.len())
+            } else {
+                if !free_cell(mut node.page,mut node.state,k)? {return false}
+                let want=PageCell {pos:0,size:cell.len(),key:row.id,spilled:false}
+                if !add_cell(mut node.page,mut node.state,cell,want)? {return false}
+            }
+            at+=1
+        }
+        edits.push(node)
+    }
+    at==rows.len()
+}
+
+// Reuse the normal SET evaluator and affinity rules. No row or file byte
+// becomes visible until every assignment and each page edit has succeeded.
+fn updateSimple(mut c:Cursor,mut eng:Engine) -> bool fails {Problem} {
+    if !simpleMutationEligible(c,eng) {return false}
+    let q=c.clone()
+    need(mut q,"UPDATE")?
+    if peek(q)=="OR" {return false}
+    let name=dbName(mut q)?
+    if upper(name).starts_with("SQLITE_") || peek(q)!="SET" {return false}
+    let ti=findTable(eng.db,name)?
+    let t=eng.db.tables[ti]
+    if t.without || t.root<2 || !t.refs.is_empty() || !t.checks.is_empty() {return false}
+    for col in t.cols {if !col.generated.is_empty() || col.policy!="" {return false}}
+    let changes=parseSet(mut q,t,t)?
+    for a in changes {
+        if a.idx>=t.cols.len() || t.cols[a.idx].pk || !localUpdateTerm(a.term) {return false}
+    }
+    let selected:Vec<u64> = []
+    if !mutationPositions(mut q,t,mut selected)? {return false}
+    // No rowid assignment is possible, so validation needs only the
+    // column definitions and strictness, not a scan of all existing keys.
+    let shape=Table {name:t.name.clone(),sql:"",cols:t.cols.clone(),rows:[],strict:t.strict}
+    if eng.keysOnly {
+        if ti!=0 || t.root!=2 || eng.db.encoding!=1 {return false}
+        let width=eng.db.pageSize
+        let delta=integerDelta(changes,t)
+        if delta!=0 && !selected.is_empty() {
+            let trial=std.bytes.Bytes.new()
+            let patches:Vec<UpdatePatch> = []
+            let changed=false
+            if !(stageInteger(eng.data.view_of(),width,t,changes[0].idx,delta,selected,
+                eng.state.settings.secure!=0,mut patches,mut trial,mut changed) ?? false) {return false}
+            if changed && trial.is_empty() {
+                for patch in patches {eng.data.copy_from_slice(patch.base,patch.page,0,width)}
+            } else if changed {
+                let pages=trial.len()/width
+                if pages.to_i64()>eng.state.settings.maxPages {return false}
+                trial.put_u32_be(28,pages.to_u32())
+                eng.db.pages=pages
+                eng.data=trial
+            }
+            completeMutation(mut eng,selected.len(),changed)
+            c.at=q.at
+            return true
+        }
+        let edits:Vec<UpdatePatch> = []
+        if !(stageDeferredSet(eng.data.view_of(),width,t,shape,changes,selected,eng.state,mut edits) ?? false) {return false}
+        for edit in edits {eng.data.copy_from_slice(edit.base,edit.page,0,width)}
+        completeMutation(mut eng,selected.len(),!edits.is_empty())
+        c.at=q.at
+        return true
+    }
+    let cap=std.num.min(selected.len(),1024u64)
+    let rows=Vec.with_capacity<Row>(cap)
+    let positions=Vec.with_capacity<u64>(cap)
+    for j in selected {
+        let prior=t.rows[j]
+        let row=emptyRow()
+        if !applySet(shape,prior,prior,changes,eng.state,"",mut row)? || row.id!=prior.id {return false}
+        if sameStoredRow(prior,row) {continue}
+        rows.push(row)
+        positions.push(j)
+    }
+    if !rows.is_empty() {
+        let edits:Vec<SchemaLeaf> = []
+        let width=eng.db.pageSize
+        let wipe=eng.state.settings.secure!=0
+        if updateLeaves(eng.data.view_of(),width,eng.db.encoding,t,rows,wipe,mut edits) ?? false {
+            for node in edits {eng.data.copy_from_slice(node.base,node.page,0,width)}
+        } else {
+            if !eng.db.freepages.is_empty() {return false}
+            let trial=eng.data.clone()
+            if !(updateGrowth(mut trial,width,eng.db.encoding,t,rows,wipe) ?? false) {return false}
+            let pages=trial.len()/width
+            if pages.to_i64()>eng.state.settings.maxPages {return false}
+            trial.put_u32_be(28,pages.to_u32())
+            eng.db.pages=pages
+            eng.data=trial
+        }
+        for j in 0..positions.len() {
+            let next=std.mem.replace(mut rows[j],emptyRow())
+            eng.db.tables[ti].rows[positions[j]]=next
+        }
+    }
+    completeMutation(mut eng,selected.len(),!positions.is_empty())
+    c.at=q.at
+    true
+}

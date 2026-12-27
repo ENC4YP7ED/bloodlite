@@ -1,0 +1,167 @@
+namespace bloodlite
+
+// An ordered DELETE from a two-leaf table may merge the remaining
+// records into one child. Its live regions move into the root, leaving
+// the unused pointer gap untouched. The child itself can become a trunk.
+struct MergeEvent {id:i64, left:u64,right:u64, compact:std.bytes.Bytes,table:bool}
+fn collapseRows(prior:[u8],width:u64,root:u64,mut image:std.bytes.Bytes,db:Database,mut merged:Vec<MergeEvent>) -> bool fails {std.Malformed,std.NotFound} {
+    let base=(root-1)*width
+    if prior[base]!=5 || be(prior,base+3,2)!=1 {return false}
+    let left=be(prior,base+be(prior,base+12,2),4)
+    let right=be(prior,base+8,4)
+    let a=prior[(left-1)*width..left*width]
+    let b=prior[(right-1)*width..right*width]
+    if a[0]!=13 || b[0]!=13 {return false}
+    let first:Vec<PageCell> = []
+    let last:Vec<PageCell> = []
+    let blocks:Vec<FreeBlock> = []
+    if inspect_leaf(a,0,mut first,mut blocks)?!="" {return false}
+    blocks.clear()
+    if inspect_leaf(b,0,mut last,mut blocks)?!="" {return false}
+    let used:u64=8
+    for cell in first {if cell.spilled {return false};used+=2+cell.size}
+    let removed:u64=0
+    while removed<first.len() {
+        used-=2+first[removed].size
+        removed+=1
+        if width-used>width*2/3 {break}
+    }
+    for cell in last {if cell.spilled {return false};used+=2+cell.size}
+    if used>width {return false}
+    let compact=std.bytes.Bytes.zeroed(width)
+    let state=PageEdit {wipe:db.clearMode!=0,entries:[],free:[],top:width,fragments:0,h:0}
+    page_start(width,mut compact,0,13)
+    for i in removed..first.len() {
+        if !add_cell(mut compact,mut state,a,first[i])? {return false}
+    }
+    for cell in last {
+        if !add_cell(mut compact,mut state,b,cell)? {return false}
+    }
+    let page=std.bytes.Bytes.new()
+    page.push_bytes(prior[base..base+width])
+    page.copy_from_slice(0,compact,0,8+2*state.entries.len())
+    page.copy_from_slice(state.top,compact,state.top,width-state.top)
+    while !state.entries.is_empty() {
+        if !free_cell(mut page,mut state,0)? {return false}
+    }
+    if state.top!=width || !state.free.is_empty() || state.fragments!=0 {return false}
+    image.copy_from_slice(base,page,0,width)
+    merged.push(MergeEvent {id:first[removed-1].key,left,right,compact,table:true})
+    true
+}
+
+// Unlike table dividers, the pivot is itself a live key. Removing it
+// promotes the greatest key in the left leaf. Once a sparse sibling can
+// absorb the other, replay subsequent deletions in the shortened root.
+fn collapseSecondary(prior:[u8],width:u64,obj:SchemaObject,t:Table,mut image:std.bytes.Bytes,db:Database,mut merged:Vec<MergeEvent>) -> bool fails {std.Malformed,std.NotFound} {
+    let base=(obj.root-1)*width
+    if prior[base]!=2 || be(prior,base+3,2)!=1 || derivedIndex(obj) {return false}
+    let left=be(prior,base+be(prior,base+12,2),4)
+    let right=be(prior,base+8,4)
+    let a=(left-1)*width
+    let b=(right-1)*width
+    if prior[a]!=10 || prior[b]!=10 {return false}
+    let pivot=be(prior,a+3,2)
+    if t.rows.len()!=pivot+1+be(prior,b+3,2) {return false}
+    let key=storageKey(obj,t)
+    let sorted=storageSorted(db.encoding,key,t)
+    let cells:Vec<PageCell> = []
+    let order:Vec<(i64,i64)> = []
+    let body=std.bytes.Bytes.new()
+    let record=std.bytes.Bytes.new()
+    for i in 0..sorted.len() {
+        let row=sorted[i]
+        if packIndexCell(db.encoding,mut record,key,t,row)!="" {return false}
+        let at:u64=0
+        let size=read_var(record,mut at)?
+        if size!=payloadBytes(width,size,true) {return false}
+        if record.len()<4 {record.resize(4,0)}
+        cells.push(PageCell {key:i.to_i64(),pos:body.len(),size:record.len(),spilled:false})
+        body.push_bytes(record)
+        order.push((t.rows[row].id,i.to_i64()))
+    }
+    order.sort_by {a,b=>a.0.cmp(b.0)}
+    for j in 0..order.len() {
+        let index=locate_cell(cells,order[j].1)
+        if index>=cells.len() || pivot==0 {return false}
+        let onLeft=index<=pivot
+        let _=cells.remove(index)?
+        if onLeft {pivot-=1}
+        let used:u64=8
+        let total:u64=8
+        for k in 0..cells.len() {
+            if (onLeft && k<pivot) || (!onLeft && k>pivot) {used+=cells[k].size+2}
+            total+=cells[k].size+2
+        }
+        if used>=width || width-used<=width*2/3 {continue}
+        if total>width {
+            let cuts=indexCuts(width,cells,0,cells.len(),false)
+            if cuts.len()!=2 {return false}
+            pivot=cuts[0]
+            continue
+        }
+        let compact=std.bytes.Bytes.zeroed(width)
+        let state=PageEdit {wipe:db.clearMode!=0,entries:[],free:[],top:width,fragments:0,h:0}
+        page_start(width,mut compact,0,10)
+        for cell in cells {if !add_cell(mut compact,mut state,body,cell)? {return false}}
+        let page=std.bytes.Bytes.new()
+        page.push_bytes(prior[base..base+width])
+        page.copy_from_slice(0,compact,0,8+2*state.entries.len())
+        page.copy_from_slice(state.top,compact,state.top,width-state.top)
+        for i in j+1..order.len() {
+            let pos=locate_cell(state.entries,order[i].1)
+            if pos>=state.entries.len() || !free_cell(mut page,mut state,pos)? {return false}
+        }
+        if state.top!=width || !state.free.is_empty() || state.fragments!=0 {return false}
+        image.copy_from_slice(base,page,0,width)
+        merged.push(MergeEvent {id:order[j].0,left,right,compact,table:false})
+        return true
+    }
+    false
+}
+
+fn collapseDeletes(prior:[u8],old:Database,mut db:Database,mut image:std.bytes.Bytes) {
+    let width=db.pageSize
+    let merged:Vec<MergeEvent> = []
+    for t in db.tables {
+        if !t.individualDelete || !t.rows.is_empty() || t.root<2 || t.root>old.pages || t.without {continue}
+        let i=tableIndex(old,t.name)
+        if i>=old.tables.len() || old.tables[i].root!=t.root || old.tables[i].rows.is_empty() {continue}
+        let _=collapseRows(prior,width,t.root,mut image,db,mut merged) ?? false
+        for obj in old.objects {
+            if obj.kind=="index" && same(obj.tbl,t.name) {
+                let _=collapseSecondary(prior,width,obj,old.tables[i],mut image,db,mut merged) ?? false
+            }
+        }
+    }
+    if merged.is_empty() {return}
+    // An index can become sparse before its table, or vice versa.
+    // Reorder only the child pairs whose ownership has been established.
+    let start=old.freepages.len()
+    let valid=start+2*merged.len()==db.freepages.len()
+    if valid {
+        for j in 0..merged.len() {
+            if db.freepages[start+2*j]!=merged[j].left || db.freepages[start+2*j+1]!=merged[j].right {valid=false;break}
+        }
+    }
+    if valid {
+        merged.sort_by {a,b=>if a.id!=b.id {a.id.cmp(b.id)} else {let x=if a.table {1u64} else {0u64};let y=if b.table {1u64} else {0u64};x.cmp(y)}}
+        for j in 0..merged.len() {
+            db.freepages[start+2*j]=merged[j].left
+            db.freepages[start+2*j+1]=merged[j].right
+        }
+    }
+    if db.clearMode==1 {
+        let blank=std.bytes.Bytes.zeroed(width)
+        for event in merged {
+            image.copy_from_slice((event.left-1)*width,blank,0,width)
+            image.copy_from_slice((event.right-1)*width,blank,0,width)
+        }
+        return
+    }
+    for event in merged {
+        let trunk=db.freepages[0]==event.left
+        for offset in db.trunkOffsets {if db.freepages[offset]==event.left {trunk=true}}
+        if trunk {image.copy_from_slice((event.left-1)*width,event.compact,0,width)}
+    }
+}

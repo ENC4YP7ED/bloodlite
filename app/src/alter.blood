@@ -1,0 +1,611 @@
+namespace bloodlite
+fn quotedName(n:str) -> str {
+    let v=n.replace("\"","\"\"")
+    "\"$v\""
+}
+fn simpleName(n:str) -> str {
+    if n=="" || digit(n.byte(0)) {return quotedName(n)}
+    for j in 0..n.len() {if !letter(n.byte(j)) && !digit(n.byte(j)) {return quotedName(n)}}
+    for key in ["SELECT","TABLE","CREATE","INDEX","FROM","WHERE","GROUP","BY","ORDER","UNIQUE","NOT","PRIMARY","DELETE","UPDATE","JOIN","WITH","LIMIT","AS","NULL","DEFAULT","VALUES","CHECK","INSERT","INT","ON","RETURNING","IN","TO","DROP","CASE","UNION","AND","OR","IS","END"] {
+        if same(key,n) {return quotedName(n)}
+    }
+    n.clone()
+}
+fn tableStatement(mut c:Cursor,mut db:Database,state:Session) -> bool fails { Problem } {
+    let at=c.at
+    need(mut c,"TABLE")?
+    let quiet=eat(mut c,"IF")
+    if quiet {need(mut c,"NOT")?;need(mut c,"EXISTS")?}
+    let pos=c.ts[c.at].start
+    let name=dbName(mut c)?
+    if !eat(mut c,"AS") {
+        c.at=at
+        return createTable(mut c,mut db,false)?
+    }
+    if tableIndex(db,name)<db.tables.len() || hasObject(db,"view",name) {
+        if quiet {return false}
+        fail Problem {message:"table $name already exists",pos:pos.to_i64()}
+    }
+    let source=db.clone()
+    createFromQuery(mut c,mut db,source,state,name)?
+}
+fn createFromQuery(mut c:Cursor,mut db:Database,source:Database,state:Session,name:str) -> bool fails {Problem} {
+    let from=source.tables.len()
+    let level:i64=0
+    for j in c.at..c.ts.len() {
+        let k=c.ts[j].key
+        if k=="(" {level+=1}
+        if k==")" {level-=1}
+        if k=="FROM" && level==0 && j+1<c.ts.len() {from=tableIndex(source,c.ts[j+1].value);break}
+    }
+    let rs=runQuery(mut c,source,state,0)?
+    checkExpired(state,"",true)?
+    let t=materialized(name,[],rs)?
+    let defs:Vec<str> = []
+    for col in t.cols {
+        let def=simpleName(col.name)
+        if from<source.tables.len() {
+            let src=source.tables[from]
+            let i=colIndex(src,col.name)
+            if i<src.cols.len() {
+                let d=upper(src.cols[i].decl)
+                if d.contains("INT") {def.push(" INT")}
+                else if d.contains("CHAR") || d.contains("TEXT") || d.contains("CLOB") {def.push(" TEXT")}
+                else if d.contains("REAL") || d.contains("DOUB") || d.contains("FLOA") {def.push(" REAL")}
+                else if d!="" && !d.contains("BLOB") {def.push(" NUM")}
+            }
+        }
+        defs.push(def)
+    }
+    let def=std.text.join(defs,",")
+    let table=simpleName(name)
+    let create=cursorOf("CREATE TABLE $table($def)")
+    need(mut create,"CREATE")?
+    let _=createTable(mut create,mut db,false)?
+    let ix=findTable(db,name)?
+    db.tables[ix].rows=t.rows
+    true
+}
+fn splice(s:str,a:u64,b:u64,replacement:str) -> str {
+    let out=s[0..a].clone()
+    out.push(replacement)
+    out.push(s[b..s.len()])
+    out
+}
+fn newDefinition(old:Table,sql:str) -> Table fails { Problem } {
+    let temp=Database {tables:[]}
+    let c=cursorOf(sql)
+    need(mut c,"CREATE")?
+    let _=createTable(mut c,mut temp,false)?
+    let t=temp.tables[0].clone()
+    t.seq=old.seq
+    t.root=old.root
+    t.rows=old.rows.clone()
+    t
+}
+fn columnRanges(q:Cursor) -> Vec<u64> {
+    let starts:Vec<u64> = []
+    let level:i64=0
+    for j in 0..q.ts.len() {
+        let k=q.ts[j].key
+        if k=="(" { level+=1; if level==1 { starts.push(j+1) } }
+        if k==")" { level-=1; if level==0 {starts.push(j+1);break} }
+        if level==1 && k=="," {starts.push(j+1)}
+    }
+    starts
+}
+fn alterAdd(mut c:Cursor,mut db:Database,i:u64,s:Session) fails { Problem } {
+    let _=eat(mut c,"COLUMN")
+    if done(c) {fail syntax(c)}
+    let t=db.tables[i].clone()
+    let q=cursorOf(t.sql)
+    let starts=columnRanges(q)
+    if starts.len()<=t.cols.len() {fail Problem {message:"malformed schema"}}
+    let pos=q.ts[starts[t.cols.len()]-1].start
+    let def=sqlTail(c)
+    for k in c.at..c.ts.len() {
+        if c.ts[k].key=="PRIMARY" && c.ts[k+1].key=="KEY" {fail Problem {message:"Cannot add a PRIMARY KEY column"}}
+        if c.ts[k].key=="UNIQUE" {fail Problem {message:"Cannot add a UNIQUE column"}}
+    }
+    let changed=try {newDefinition(t,splice(t.sql,pos,pos,", $def"))?}
+    catch {p=>{
+        let msg=p.message.clone()
+        if msg.starts_with("misuse of aggregate function ") {
+            for tok in c.ts {
+                if same(msg,"misuse of aggregate function ${tok.value}()") {
+                    msg="misuse of aggregate function ${tok.value}()"
+                    break
+                }
+            }
+        }
+        if same(msg,"no such function: random") || same(msg,"no such function: randomblob") {
+            msg="non-deterministic functions prohibited in generated columns"
+        }
+        if msg.starts_with("unknown datatype") || msg.starts_with("missing datatype") || msg.starts_with("no such column: ") ||
+            msg.starts_with("misuse of aggregate function ") || msg.starts_with("non-deterministic functions prohibited in ") {
+            fail Problem {runtime:true,message:"error in table ${t.name} after add column: $msg"}
+        }
+        fail p
+    }}
+    let j=t.cols.len()
+    if changed.cols.len()!=j+1 {fail syntax(c)}
+    let col=changed.cols[j].clone()
+    if !t.rows.is_empty() {
+        if !col.generated.is_empty() && !col.virtual {fail Problem {runtime:true,message:"cannot add a STORED column"}}
+        if !constantDefault(col.dflt) {fail Problem {message:"Cannot add a column with non-constant default",runtime:true}}
+    }
+    let val=affinity(sqlDefault(col,s)?,col.decl)
+    if !t.rows.is_empty() && val.kind==0 && col.required && col.generated.is_empty() {fail Problem {message:"Cannot add a NOT NULL column with default value NULL",runtime:true}}
+    if !t.rows.is_empty() && val.kind!=0 && s.fk && changed.refs.len()>t.refs.len() {fail Problem {message:"Cannot add a REFERENCES column with non-NULL default value",runtime:true}}
+    if changed.checks.len()>t.checks.len() {
+        for rule in changed.checks {
+            let expr=cursorOf(rule.sql)
+            try {let _=parseExpr(mut expr,changed,1,0)?} catch {p=>{
+                if p.message.starts_with("no such column: ") {fail Problem {runtime:true,message:"error in table ${t.name} after add column: ${p.message}"}}
+                fail p
+            }}
+        }
+    }
+    let high=highRow(t)
+    for k in 0..changed.rows.len() {
+        let row=changed.rows[k].clone()
+        if row.stored==0 {row.stored=j}
+        row.cells.push(val.clone())
+        try {let _=validateRow(changed,mut row,mut high,false,"ABORT",s)?}
+        catch {p=>{
+            if p.message.starts_with("generated column loop on ") && col.virtual && !col.required && changed.checks.len()==t.checks.len() {
+                changed.rows[k]=row
+                continue
+            }
+            if p.message.starts_with("NOT NULL constraint failed") {fail Problem {runtime:true,message:"NOT NULL constraint failed"}}
+            if p.message.starts_with("CHECK constraint failed") {fail Problem {runtime:true,message:"CHECK constraint failed"}}
+            fail p
+        }}
+        changed.rows[k]=row
+    }
+    db.tables[i]=changed
+    c.at=c.ts.len()-1
+}
+// Rebind explicit indexes after column definitions move. Keep the existing
+// root and cell history. Only the expression/column bindings are refreshed.
+fn rebindIndex(mut obj:SchemaObject,table:Table) fails {Problem} {
+    let schema=table.clone()
+    schema.rows=[]
+    let tmp=Database {tables:[schema]}
+    let q=cursorOf(obj.sql)
+    need(mut q,"CREATE")?
+    let _=createIndex(mut q,mut tmp)?
+    let rebound=tmp.objects[0]
+    obj.columns=rebound.columns.clone()
+    obj.expressions=rebound.expressions.clone()
+    obj.predicate=rebound.predicate.clone()
+    obj.collations=rebound.collations.clone()
+}
+fn dropDependency(kind:str,name:str,field:str) -> Problem {
+    Problem {runtime:true,message:"error in $kind $name after drop column: no such column: $field"}
+}
+fn objectDependency(obj:SchemaObject,t:Table,field:str) fails {Problem} {
+    let q=cursorOf(obj.sql)
+    let view=obj.kind=="view"
+    let aliases:Vec<str> = []
+    if view {
+        let binding=false
+        for j in 1..q.ts.len() {
+            if (q.ts[j-1].key=="FROM" || q.ts[j-1].key=="JOIN") && same(q.ts[j].value,t.name) {
+                binding=true
+                let a=j+1
+                if a<q.ts.len() && q.ts[a].key=="AS" {a+=1}
+                if a<q.ts.len() && (q.ts[a].tag==1 || q.ts[a].tag==3) {aliases.push(q.ts[a].value.clone())}
+            }
+        }
+        if !binding {return}
+    } else if obj.kind!="trigger" || !same(obj.tbl,t.name) {return}
+    for j in 2..q.ts.len()-1 {
+        let tok=q.ts[j]
+        if (tok.tag!=1 && tok.tag!=3) || !same(tok.value,field) {continue}
+        let prev=q.ts[j-1].key
+        if prev=="." {
+            let from=q.ts[j-2].value
+            for alias in aliases {if same(from,alias) {fail dropDependency(obj.kind,obj.name,"$from.$field")}}
+            if (view && same(from,t.name)) || (!view && (same(from,"OLD") || same(from,"NEW"))) {
+                fail dropDependency(obj.kind,obj.name,"$from.$field")
+            }
+        } else if view && prev!="FROM" && prev!="JOIN" && prev!="VIEW" && prev!="AS" && q.ts[j+1].key!="(" && q.ts[j+1].key!="." {
+            fail dropDependency(obj.kind,obj.name,field)
+        }
+    }
+}
+fn constantDefault(sql:str) -> bool {
+    if sql.is_empty() {return true}
+    let q=cursorOf(sql)
+    let parens:u64=0
+    while eat(mut q,"(") {parens+=1}
+    let _=eat(mut q,"-") || eat(mut q,"+")
+    if done(q) || peek(q)=="CURRENT_DATE" || peek(q)=="CURRENT_TIME" || peek(q)=="CURRENT_TIMESTAMP" {return false}
+    if peek(q)=="X" && q.ts[q.at+1].tag==2 {q.at+=1}
+    q.at+=1
+    while parens>0 && eat(mut q,")") {parens-=1}
+    parens==0 && done(q)
+}
+fn alterDrop(mut c:Cursor,mut db:Database,i:u64) fails {Problem} {
+    let _=eat(mut c,"COLUMN")
+    let field=ident(mut c)?
+    finish(c)?
+    let t=db.tables[i].clone()
+    let j=colIndex(t,field)
+    if j==t.cols.len() {fail Problem {message:"no such column: \"$field\"",pos:c.ts[c.at-1].start.to_i64()}}
+    if t.cols.len()<2 {fail Problem {message:"cannot drop column \"$field\": no other columns exist"}}
+    if t.cols[j].ordinal>0 {fail Problem {message:"cannot drop PRIMARY KEY column: \"$field\""}}
+    let q=cursorOf(t.sql)
+    let starts=columnRanges(q)
+    if starts.len()<=j+1 {fail Problem {message:"malformed schema"}}
+    let last=j+1==t.cols.len()
+    let a=if last {q.ts[starts[j]-1].start} else {q.ts[starts[j]].start}
+    let b=if last {q.ts[starts[j+1]-1].start} else {q.ts[starts[j+1]].start}
+    for pos in starts[j]..starts[j+1]-1 {
+        if q.ts[pos].key=="UNIQUE" {fail Problem {message:"cannot drop UNIQUE column: \"$field\""}}
+    }
+    for n in t.cols.len()..starts.len()-1 {
+        let k=starts[n]
+        if q.ts[k].key=="CONSTRAINT" {k+=2}
+        if q.ts[k].key!="FOREIGN" {continue}
+        for z in k+3..starts[n+1]-1 {
+            if q.ts[z].key==")" {break}
+            if same(q.ts[z].value,field) {
+                fail Problem {runtime:true,message:"error in table ${t.name} after drop column: unknown column \"${q.ts[z].value}\" in foreign key definition"}
+            }
+        }
+    }
+    let changed=try {newDefinition(t,splice(t.sql,a,b,""))?}
+    catch {_=>{fail dropDependency("table",t.name,field)}}
+    for rule in changed.checks {
+        let term=cursorOf(rule.sql)
+        try {let _=parseExpr(mut term,changed,1,0)?} catch {_=>{fail dropDependency("table",t.name,field)}}
+    }
+    for o in mut db.objects {
+        if o.kind!="index" {objectDependency(o,t,field)?;continue}
+        if !same(o.tbl,t.name) {continue}
+        if o.sql=="" {
+            for k in 0..o.columns.len() {
+                if o.columns[k]==j {fail dropDependency("table",t.name,field)}
+                if o.columns[k]>j {o.columns[k]-=1}
+            }
+        } else {
+            try {rebindIndex(mut o,changed)?} catch {_=>{fail dropDependency(o.kind,o.name,field)}}
+        }
+    }
+    for row in mut changed.rows {let _=row.cells.remove(j) ?? Value {};row.stored=0; row.legacy=true}
+    db.tables[i]=changed
+}
+// Separate the body statement's target from the trigger owner. A view
+// can export the old spelling after its base table is renamed.
+fn triggerTargetField(c:Cursor,j:u64,tableName:str) -> bool {
+    let start=j
+    while start>0 && c.ts[start-1].key!=";" && c.ts[start-1].key!="BEGIN" {start-=1}
+    if start==0 || start>=j {return false}
+    let op=c.ts[start].key
+    let pos=start+1
+    if c.ts[pos].key=="OR" {pos+=2}
+    let insert=op=="INSERT" || op=="REPLACE"
+    if insert || op=="DELETE" {
+        if pos>=j || c.ts[pos].key!=(if insert {"INTO"} else {"FROM"}) {return false}
+        pos+=1
+    } else if op!="UPDATE" {return false}
+    if pos+2>j || !same(c.ts[pos].value,tableName) {return false}
+    if op=="UPDATE" && c.ts[pos+1].key!="SET" {return false}
+    if c.ts[j-1].key=="AS" {return false}
+    let qualified=c.ts[j-1].key=="."
+    if qualified && !same(c.ts[j-2].value,tableName) &&
+        !(insert && same(c.ts[j-2].value,"excluded")) {return false}
+
+    // Unqualified names inside a subquery can belong to a different
+    // table. Leave those to the subquery rather than guessing a binding.
+    let depth:u64=0
+    let nested:u64=0
+    let conflict=false
+    let columns=false
+    let joined=false
+    for k in pos+1..j {
+        let key=c.ts[k].key
+        if key=="(" {
+            depth+=1
+            if k==pos+1 {columns=true}
+        } else if key==")" && depth>0 {
+            if depth==nested {nested=0}
+            depth-=1
+            if depth==0 {columns=false}
+        } else if key=="SELECT" {
+            if depth==0 {return false}
+            if nested==0 {nested=depth}
+        } else if depth==0 {
+            if key=="CONFLICT" && c.ts[k-1].key=="ON" {conflict=true}
+            if key=="FROM" {joined=true}
+        }
+    }
+    if nested!=0 || (joined && !qualified) {return false}
+    !insert || conflict || columns
+}
+// A CTE name shadows an unqualified base table within its WITH clause.
+// Its optional output list belongs to the CTE, not to the underlying data.
+fn renameCte(c:Cursor,j:u64,tableName:str,output:bool) -> bool {
+    for start in 0..j {
+        if c.ts[start].key!="WITH" {continue}
+        let depth:u64=0
+        let live=true
+        for k in start+1..j {
+            let key=c.ts[k].key
+            if key=="(" {depth+=1}
+            if key==")" {
+                if depth==0 {live=false;break}
+                depth-=1
+            }
+            if key==";" {live=false;break}
+        }
+        if !live {continue}
+        let at=start+1
+        if at<c.ts.len() && c.ts[at].key=="RECURSIVE" {at+=1}
+        while at<c.ts.len()-1 {
+            let matches=same(c.ts[at].value,tableName)
+            if output && j==at {return true}
+            at+=1
+            if c.ts[at].key=="(" {
+                let end=qClose(c,at) ?? {break}
+                if output && j>at && j<end {return true}
+                at=end+1
+            }
+            if at>=c.ts.len() || c.ts[at].key!="AS" {break}
+            at+=1
+            if at<c.ts.len() && c.ts[at].key=="NOT" {at+=1}
+            if at<c.ts.len() && c.ts[at].key=="MATERIALIZED" {at+=1}
+            if at>=c.ts.len() || c.ts[at].key!="(" {break}
+            if matches && !output {return true}
+            at=(qClose(c,at) ?? {break})+1
+            if at>=c.ts.len() || c.ts[at].key!="," {break}
+            at+=1
+        }
+    }
+    false
+}
+
+// Resolve each reference against the nearest SELECT or trigger statement.
+// NEW and OLD refer to the trigger owner even inside a scalar subquery.
+fn renameField(c:Cursor,j:u64,tableName:str,own:bool,trigger:bool,relation:bool) -> bool {
+    if renameCte(c,j,tableName,true) {return false}
+    let qualified=j>=2 && c.ts[j-1].key=="."
+    if trigger && qualified && (same(c.ts[j-2].value,"NEW") || same(c.ts[j-2].value,"OLD")) {return own}
+    if c.ts[j-1].key=="AS" {return false}
+    let depth:u64=0
+    let at=j
+    while at>0 {
+        at-=1
+        let key=c.ts[at].key
+        if key=="BEGIN" || key==";" {return trigger && triggerTargetField(c,j,tableName)}
+        if key==")" {depth+=1}
+        if key=="(" && depth>0 {depth-=1}
+        if depth==0 && key=="SELECT" {break}
+    }
+    if at==0 {return own}
+    let source=false
+    let outputAlias=false
+    let inFrom=false
+    let target=false
+    for k in at+1..c.ts.len()-1 {
+        let key=c.ts[k].key
+        if key==")" {
+            if depth==0 {break}
+            depth-=1
+        } else if key=="(" {depth+=1}
+        if depth!=0 {continue}
+        if key==";" || key=="UNION" || key=="INTERSECT" || key=="EXCEPT" {break}
+        if !source && key=="AS" && same(c.ts[k+1].value,c.ts[j].value) {outputAlias=true}
+        if outputAlias && !qualified && key=="ORDER" && k<j {return false}
+        if !source && !qualified && k>at+1 && (c.ts[k+1].key=="," || c.ts[k+1].key=="FROM") {
+            // A bare result alias follows a complete expression. ORDER BY
+            // may subsequently refer to it in preference to a table field.
+            let prev=c.ts[k-1]
+            if prev.key==")" || prev.tag==4 || (prev.tag>=1 && prev.tag<=3 && !qReserved(prev.key) &&
+                prev.key!="DISTINCT" && prev.key!="ALL" && prev.key!="IS" && prev.key!="AND" && prev.key!="OR") {
+                if j==k {return false}
+                if same(c.ts[k].value,c.ts[j].value) {outputAlias=true}
+            }
+        }
+        if key=="WHERE" || key=="HAVING" || key=="LIMIT" || key=="WINDOW" || key=="ORDER" || key=="GROUP" {inFrom=false}
+        if key!="FROM" && key!="JOIN" && !(inFrom && key==",") {continue}
+        inFrom=true
+        source=true
+        let pos=k+1
+        if pos+2<c.ts.len() && c.ts[pos+1].key=="." {pos+=2}
+        if c.ts[pos].key=="(" {pos=qClose(c,pos) ?? {continue}}
+        let matches=same(c.ts[pos].value,tableName) && (pos!=k+1 || !renameCte(c,pos,tableName,false))
+        if matches {target=true}
+        let name=pos
+        if pos+1<c.ts.len() {
+            let alias=c.ts[pos+1]
+            if alias.key=="AS" && pos+2<c.ts.len() {name=pos+2}
+            else if alias.tag>=1 && alias.tag<=3 && !qReserved(alias.key) {name=pos+1}
+        }
+        if j==pos {return relation && matches}
+        if j==name {return false}
+        if relation {
+            if c.ts[j+1].key=="." && same(c.ts[name].value,tableName) {return name==pos && matches}
+        } else if qualified && same(c.ts[name].value,c.ts[j-2].value) {return matches}
+    }
+    if relation {return own && c.ts[j+1].key=="."}
+    if source && !qualified {return target}
+    own
+}
+fn renameInSql(sql:str,old:str,newName:str,tableMode:bool,own:bool,forceQuote:bool,tableName:str) -> str {
+    let c=cursorOf(sql)
+    let out=sql.clone()
+    let def=c.ts.len()>2 && c.ts[1].key=="TABLE"
+    let trigger=c.ts.len()>2 && c.ts[1].key=="TRIGGER"
+    let view=c.ts.len()>2 && c.ts[1].key=="VIEW"
+    // The optional column list declares output names, independent of
+    // identically named input fields in the SELECT after AS.
+    let query:u64=0
+    if view {
+        query=2
+        while query<c.ts.len() && c.ts[query].key!="AS" {query+=1}
+    }
+    let depth:i64=0
+    for n in 1..c.ts.len() {
+        let j=c.ts.len()-1-n
+        if j==0 {break}
+        let tok=c.ts[j]
+        if tok.key==")" {depth+=1}
+        if tok.key=="(" {depth-=1}
+        let prev=c.ts[j-1].key
+        let definition=def && depth==1 && (prev=="(" || prev==",")
+        if (tok.tag!=1 && tok.tag!=3 && !(tok.tag==2 && (definition || (def && j==2)))) || !same(tok.value,old) {continue}
+        let updatePolicy=trigger && j>=3 && c.ts[j-3].key=="UPDATE" && c.ts[j-2].key=="OR"
+        let thisTable=updatePolicy || (def && j==2) || prev=="REFERENCES" || prev=="JOIN" || prev=="FROM" || prev=="INTO" || prev=="UPDATE" || prev=="ON" || c.ts[j+1].key=="."
+        if tableMode && view {
+            if j<=query || !renameField(c,j,tableName,own,false,true) {continue}
+        } else if tableMode && !thisTable {continue}
+        if !tableMode && (thisTable || (!own && !trigger) || prev=="INDEX" || prev=="TRIGGER" || prev=="VIEW" || prev=="COLLATE" || prev=="CONSTRAINT") {continue}
+        if !tableMode {
+            // Column types, aliases and function names may legally use
+            // the same spelling as the column being renamed.
+            if (def && depth==1 && !definition) || (view && (j<=query || prev=="AS")) || c.ts[j+1].key=="(" {continue}
+            if (trigger || view) && !renameField(c,j,tableName,own,trigger,false) {continue}
+            if trigger || def {
+                let k=j
+                while k>0 && c.ts[k].key!="(" && c.ts[k].key!=";" {k-=1}
+                if k>=2 && (c.ts[k-2].key=="INTO" || c.ts[k-2].key=="REFERENCES") && !same(c.ts[k-1].value,tableName) {continue}
+            }
+        }
+        let q=if tableMode || forceQuote || tok.tag!=1 {quotedName(newName)} else {newName.clone()}
+        out=splice(out,tok.start,tok.end,q)
+    }
+    out
+}
+// Bind view definitions against an empty catalog of the current table
+// shapes. Never execute expressions against user rows or host services.
+// Only identifier diagnostics are relevant to this schema rewrite.
+fn checkRenameViews(db:Database,after:bool,settings:Settings) fails {Problem} {
+    let schema=Database {tables:[]}
+    for obj in db.objects {
+        if obj.kind!="view" {continue}
+        // Describing a table-valued function could materialize its rows.
+        // Check the schema trust rules here without invoking that provider.
+        let q=cursorOf(obj.sql)
+        let virtual=false
+        for k in 1..q.ts.len()-1 {
+            let name=q.ts[k].value
+            if !qFunctionName(name) {continue}
+            let pos=if k>2 && q.ts[k-1].key=="." {k-3} else {k-1}
+            if !viewSource(q,pos,name) || (tableIndex(db,name)<db.tables.len() && q.ts[k+1].key!="(") {continue}
+            virtual=true
+            if !settings.trusted && upper(name).starts_with("PRAGMA_") && pragmaFlags(upper(name[7..name.len()]))>=0 {
+                if settings.legacy {fail Problem {runtime:true,message:"SQL logic error"}}
+                fail Problem {runtime:true,message:"error in view ${obj.name}: unsafe use of virtual table ${quotedName(name)}"}
+            }
+        }
+        if !virtual {schema.objects.push(obj.clone())}
+    }
+    if schema.objects.is_empty() {return}
+    for t in db.tables {
+        schema.tables.push(Table {name:t.name.clone(),sql:t.sql.clone(),cols:t.cols.clone(),without:t.without,rows:[]})
+    }
+    let phase=if after {" after rename"} else {""}
+    for obj in schema.objects {
+        try {
+            let _=viewDescription(obj.name,schema,Session {describe:true,settings})?
+        } catch {p=>{
+            let msg=p.message.clone()
+            if msg.starts_with("no such table: ") {
+                let key=msg[15..msg.len()].clone()
+                if hasObject(db,"view",key) || upper(key).starts_with("SQLITE_") {continue}
+                if !key.contains(".") {msg="no such table: main.$key"}
+            } else if !msg.starts_with("no such column: ") && !msg.starts_with("ambiguous column name: ") {continue}
+            if settings.legacy {fail Problem {runtime:true,message:"SQL logic error"}}
+            fail Problem {runtime:true,message:"error in view ${obj.name}$phase: $msg"}
+        }}
+    }
+}
+fn alterRename(mut c:Cursor,mut db:Database,i:u64,settings:Settings) fails { Problem } {
+    let before=db.tables[i].clone()
+    let renameTable=peek(c)=="TO"
+    let old=before.name.clone()
+    if !renameTable {
+        let _=eat(mut c,"COLUMN")
+        old=ident(mut c)?
+        if colIndex(before,old)>=before.cols.len() {fail Problem {message:"no such column: \"$old\"",pos:c.ts[c.at-1].start.to_i64()}}
+    }
+    need(mut c,"TO")?
+    let forceQuote=c.ts[c.at].tag!=1
+    if !forceQuote && bareInsertForbidden(peek(c)) {fail syntax(c)}
+    let n=ident(mut c)?
+    finish(c)?
+    if renameTable && (tableIndex(db,n)<db.tables.len() || hasObject(db,"view",n) || hasObject(db,"index",n)) {
+        fail Problem {message:"there is already another table or index with this name: $n"}
+    }
+    if renameTable && upper(n).starts_with("SQLITE_") {fail Problem {message:"object name reserved for internal use: $n"}}
+    if !renameTable || !settings.legacy {checkRenameViews(db,false,settings)?}
+    let sql=renameInSql(before.sql,old,n,renameTable,true,forceQuote,before.name)
+    let changed=try {newDefinition(before,sql)?}
+    catch {p=>{fail Problem {runtime:true,message:"error in table ${before.name} after rename: ${p.message}"}}}
+    if changed.cols.len()!=before.cols.len() {fail Problem {message:"invalid schema change"}}
+    db.tables[i]=changed
+    for obj in mut db.objects {
+        if obj.root==0 {obj.legacy= !renameTable}
+        let own=same(obj.tbl,before.name)
+        if own && renameTable {
+            obj.tbl=n.clone()
+            if obj.kind=="index" && obj.sql=="" {
+                let prefix="sqlite_autoindex_${before.name}_"
+                if obj.name.starts_with(prefix) {obj.name=obj.name.replace(prefix,"sqlite_autoindex_${n}_")}
+            }
+        }
+        let dependent=own
+        if obj.kind=="view" {
+            if renameTable && settings.legacy {continue}
+            let def=cursorOf(obj.sql)
+            for x in 1..def.ts.len() {
+                if viewSource(def,x-1,before.name) {dependent=true;break}
+            }
+        }
+        let s=renameInSql(obj.sql,old,n,renameTable,dependent,forceQuote,before.name)
+        obj.sql=s
+        if own && obj.kind=="index" && !obj.sql.is_empty() {rebindIndex(mut obj,db.tables[i])?}
+    }
+    for k in 0..db.tables.len() {
+        if i==k {continue}
+        if same(db.tables[k].name,"sqlite_sequence") {
+            if renameTable {
+                for r in mut db.tables[k].rows {if same(r.cells[0].text,old) {r.cells[0]=txt(n)}}
+            }
+            continue
+        }
+        let q=cursorOf(db.tables[k].sql)
+        let updated=q.sql.clone()
+        for b in 0..q.ts.len() {
+            let at=q.ts.len()-1-b
+            if q.ts[at].key!="REFERENCES" || at+1>=q.ts.len() || !same(q.ts[at+1].value,before.name) {continue}
+            if renameTable {updated=splice(updated,q.ts[at+1].start,q.ts[at+1].end,quotedName(n))}
+            else if at+2<q.ts.len() && q.ts[at+2].key=="(" {
+                let end=at+3
+                while end<q.ts.len() && q.ts[end].key!=")" {end+=1}
+                while end>at+3 {
+                    end-=1
+                    if same(q.ts[end].value,old) {updated=splice(updated,q.ts[end].start,q.ts[end].end,if forceQuote || q.ts[end].tag!=1 {quotedName(n)} else {n.clone()})}
+                }
+            }
+        }
+        if updated!=q.sql {
+            let replacement=newDefinition(db.tables[k],updated)?
+            db.tables[k]=replacement
+        }
+    }
+    if !settings.legacy {checkRenameViews(db,true,settings)?}
+}
+fn alterTable(mut c:Cursor,mut db:Database,state:Session) fails { Problem } {
+    need(mut c,"TABLE")?
+    let name=dbName(mut c)?
+    let i=findTable(db,name)?
+    if upper(name).starts_with("SQLITE_") {fail Problem {message:"table $name may not be altered"}}
+    if eat(mut c,"ADD") {alterAdd(mut c,mut db,i,state)?}
+    else if eat(mut c,"DROP") {alterDrop(mut c,mut db,i)?}
+    else {need(mut c,"RENAME")?;alterRename(mut c,mut db,i,state.settings)?}
+    db.cookie=(db.cookie+1)%4294967296
+}

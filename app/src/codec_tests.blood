@@ -1,0 +1,117 @@
+namespace bloodlite
+
+test "store and reload rowid aliases including a negative key and compact reals" {
+    let source = Database { changes: 2, cookie: 1, tables: [] }
+    let sql = "CREATE TABLE t(id integer primary key,s text,n numeric,r real,b blob)"
+    assert schema(sql, mut source) == ""
+    let row = Row { id: -3, cells: [
+        Value { kind: 1, num: -3 },
+        Value { kind: 3, text: "héllo" },
+        Value { kind: 1, num: -8388608 },
+        Value { kind: 2, real: 5.0 },
+        Value { kind: 4, text: "00FFAB" }
+    ] }
+    source.tables[0].rows.push(row)
+    let image = std.bytes.Bytes.new()
+    assert encode(source, mut image) == ""
+    assert image.len() == 8192
+    assert image.byte(100) == 13 && image.byte(4096) == 13
+    let restored = Database { tables: [] }
+    assert decode(image, mut restored) == ""
+    assert restored.changes == 2 && restored.cookie == 1
+    assert restored.tables[0].rows[0].id == -3
+    assert restored.tables[0].rows[0].cells[0].num == -3
+    assert restored.tables[0].rows[0].cells[1].text == "héllo"
+    assert restored.tables[0].rows[0].cells[2].num == -8388608
+    assert restored.tables[0].rows[0].cells[3].kind == 2
+    assert restored.tables[0].rows[0].cells[3].real == 5.0
+    assert restored.tables[0].rows[0].cells[4].text == "00FFAB"
+    let again = std.bytes.Bytes.new()
+    assert encode(restored, mut again) == ""
+    assert std.bytes.eq(image, again)
+}
+
+test "reject unsupported headers and bad cell pointers without altering the destination" {
+    let source = Database { changes: 1, cookie: 1, tables: [] }
+    assert schema("CREATE TABLE t(id integer primary key,s text,n numeric,r real,b blob)", mut source) == ""
+    let image = std.bytes.Bytes.new()
+    assert encode(source, mut image) == ""
+    let before = Database { changes: 32, tables: [] }
+    image.set(18, 2)
+    assert decode(image, mut before) != ""
+    image.set(18, 1)
+    image.set(95, 4)
+    assert decode(image, mut before) != ""
+    image.set(95, 1)
+    image.put_u16_be(108, 4095)
+    assert decode(image, mut before) != ""
+    image.put_u16_be(108, 0)
+    assert decode(image, mut before) != ""
+    assert before.changes == 32 && before.tables.len() == 0
+}
+
+test "preserve a freeblock after deleting a middle row" {
+    let db = Database { changes: 2, cookie: 1, tables: [] }
+    assert schema("CREATE TABLE t(id integer primary key,s text,n numeric,r real,b blob)", mut db) == ""
+    for i in 1..4 {
+        let row = Row { id: i.to_i64(), cells: [
+            Value { kind: 1, num: i.to_i64() },
+            Value { kind: 3, text: "item" }, Value {}, Value {}, Value {}
+        ] }
+        db.tables[0].rows.push(row)
+    }
+    let prior = std.bytes.Bytes.new()
+    assert encode(db, mut prior) == ""
+    let _ = db.tables[0].rows.remove(1)?
+    db.changes += 1
+    let image = std.bytes.Bytes.new()
+    assert encode_again(db, prior, mut image) == ""
+    assert image.byte(4097) != 0
+    let restored = Database { tables: [] }
+    assert decode(image, mut restored) == ""
+    assert restored.tables[0].rows.len() == 2
+    assert restored.tables[0].rows[1].id == 3
+    let next = std.bytes.Bytes.new()
+    assert encode_again(restored, image, mut next) == ""
+    assert std.bytes.eq(image, next)
+}
+
+test "grow a two-level table tree and detect an invalid child link" {
+    let db = Database { changes: 2, cookie: 1, tables: [] }
+    assert schema("CREATE TABLE t(id integer primary key,s text,n numeric,r real,b blob)", mut db) == ""
+    for i in 1..501 {
+        db.tables[0].rows.push(Row { id: i.to_i64(), cells: [
+            Value { kind: 1, num: i.to_i64() },
+            Value { kind: 3, text: "a second page" }, Value {}, Value {}, Value {}
+        ] })
+    }
+    let image = std.bytes.Bytes.new()
+    assert encode(db, mut image) == ""
+    assert image.byte(4096) == 5 && image.len() > 12288
+    let restored = Database { tables: [] }
+    assert decode(image, mut restored) == ""
+    assert restored.tables[0].rows.len() == 500
+    assert restored.tables[0].rows[499].id == 500
+    image.put_u32_be(4104, 2)
+    assert decode(image, mut restored) != ""
+}
+
+test "reconstruct overflow records and reject cycles" {
+    let db = Database { changes: 2, cookie: 1, tables: [] }
+    assert schema("CREATE TABLE t(id integer primary key,s text,n numeric,r real,b blob)", mut db) == ""
+    let long_text = ""
+    for i in 0..1100 { long_text.push("abcdefghij") }
+    db.tables[0].rows.push(Row { id: 1, cells: [
+        Value { kind: 1, num: 1 },
+        Value { kind: 3, text: long_text }, Value {}, Value {}, Value {}
+    ] })
+    let image = std.bytes.Bytes.new()
+    assert encode(db, mut image) == ""
+    assert image.len() == 16384
+    let restored = Database { tables: [] }
+    assert decode(image, mut restored) == ""
+    assert restored.tables[0].rows[0].cells[1].text.len() == 11000
+    image.put_u32_be(8192, 3)
+    assert decode(image, mut restored) != ""
+}
+

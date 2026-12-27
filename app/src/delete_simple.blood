@@ -1,0 +1,178 @@
+namespace bloodlite
+
+// Edit an ordered set of rowids directly. A child losing more than
+// the permitted space requires balancing and stays with the full writer.
+// All changed pages remain private until every victim has been verified.
+fn deleteLeaves(data:[u8],width:u64,t:Table,selected:Vec<u64>,wipe:bool,mut edits:Vec<SchemaLeaf>) -> bool fails {std.Malformed,std.NotFound} {
+    let root=catalogNode(data,width,t.root,wipe)?
+    let branch=root.page.byte(0)==5
+    let at:u64=0
+    let children=if branch {root.state.entries.len()+1} else {1u64}
+    for i in 0..children {
+        if at==selected.len() {break}
+        let end=at
+        let child=t.root
+        if branch && i+1<children {
+            let divider=root.state.entries[i]
+            child=be(root.page,divider.pos,4)
+            while end<selected.len() && t.rows[selected[end]].id<=divider.key {end+=1}
+        } else {
+            if branch {child=be(root.page,8,4)}
+            end=selected.len()
+        }
+        if end==at {continue}
+        let node=if branch {catalogNode(data,width,child,wipe)?} else {root.clone()}
+        if node.page.byte(0)!=13 {return false}
+        let used=8+node.state.entries.len()*2
+        for cell in node.state.entries {used+=cell.size}
+        if removePackedSpan(mut node,t,selected,at,end,branch) {
+            edits.push(node)
+            at=end
+            continue
+        }
+        while at<end {
+            let k=locate_cell(node.state.entries,t.rows[selected[at]].id)
+            if k>=node.state.entries.len() || node.state.entries[k].spilled {return false}
+            used-=node.state.entries[k].size+2
+            if !free_cell(mut node.page,mut node.state,k)? {return false}
+            at+=1
+            if branch && width-used>width*2/3 {
+                // Rebalance the sparse child with its nearest siblings.
+                // Keep the staged window isolated. A second redistribution
+                // or page retirement remains with the general writer.
+                if !edits.is_empty() || children<2 || end!=selected.len() {return false}
+                let count=std.num.min(children,3u64)
+                let first=if i>0 {std.num.min(i-1,children-count)} else {0u64}
+                let siblings:Vec<SchemaLeaf> = []
+                for j in first..first+count {
+                    let pos=if j+1==children {8u64} else {root.state.entries[j].pos}
+                    let n=be(root.page,pos,4)
+                    let leaf=if j==i {node.clone()} else {catalogNode(data,width,n,wipe)?}
+                    if leaf.page.byte(0)!=13 || (!siblings.is_empty() && siblings[siblings.len()-1].base>=leaf.base) {return false}
+                    for cell in leaf.state.entries {if cell.spilled {return false}}
+                    siblings.push(leaf)
+                }
+                let temp=std.bytes.Bytes.new()
+                let empty=std.bytes.Bytes.new()
+                if balanceWindowCore(width,mut temp,empty,mut siblings,i-first,0,empty,false,false,true,false)?!="" || siblings.len()!=count {return false}
+                temp.push_bytes(data)
+                if !storeCatalogWindow(mut temp,mut root,mut siblings,first,count,width)? {return false}
+                // The old leaf boundaries no longer identify the remaining
+                // victims. Locate each one in the rebuilt directory.
+                let current:u64=0
+                while at<end {
+                    let key=t.rows[selected[at]].id
+                    while current+1<count && root.state.entries[first+current].key<key {current+=1}
+                    let leaf=siblings[current]
+                    let idx=locate_cell(leaf.state.entries,key)
+                    if idx>=leaf.state.entries.len() || leaf.state.entries[idx].key!=key {return false}
+                    if !free_cell(mut siblings[current].page,mut siblings[current].state,idx)? {return false}
+                    at+=1
+                }
+                for leaf in siblings {
+                    let occupied=8+2*leaf.state.entries.len()
+                    for cell in leaf.state.entries {occupied+=cell.size}
+                    if width-occupied>width*2/3 {return false}
+                    edits.push(leaf.clone())
+                }
+                edits.push(root)
+                return true
+            }
+        }
+        edits.push(node)
+    }
+    at==selected.len()
+}
+
+// Keep a single streaming pass over the existing row vector. Surviving
+// values move once, regardless of how many earlier rows were removed.
+fn deleteSelected(mut t:Table,selected:Vec<u64>) {
+    let skip:u64=0
+    for i in selected[0]..t.rows.len() {
+        if skip<selected.len() && selected[skip]==i {skip+=1;continue}
+        let row=std.mem.replace(mut t.rows[i],emptyRow())
+        t.rows[i-skip]=row
+    }
+    for _i in 0..skip {let _=t.rows.pop() ?? emptyRow()}
+}
+
+fn simpleMutationEligible(c:Cursor,eng:Engine) -> bool {
+    if eng.state.describe || eng.state.fk || eng.state.inTrigger || eng.state.settings.countRows {return false}
+    if eng.db.wal || eng.db.autoVac!=0 || !eng.db.objects.is_empty() || eng.db.blankFormat {return false}
+    if eng.db.pages<2 || eng.db.pages*eng.db.pageSize!=eng.data.len() || c.ts.len()>64 || !c.input.is_empty() {return false}
+    true
+}
+
+fn mutationPositions(mut q:Cursor,t:Table,mut selected:Vec<u64>) -> bool fails {Problem} {
+    if done(q) {
+        for i in 0..t.rows.len() {
+            if i>0 && t.rows[i].id<=t.rows[i-1].id {return false}
+            selected.push(i)
+        }
+        return true
+    }
+    let guard=predicate(mut q,t)?
+    let op=guard.op
+    if !done(q) || guard.args.len()!=2 || !qePrimary(t,guard.args[0]) {return false}
+    if guard.args[1].op!="" || guard.args[1].val.kind!=1 {return false}
+    if op!="=" && op!="==" && op!="!=" && op!="<>" && op!="<" && op!="<=" && op!=">" && op!=">=" {return false}
+    let key=guard.args[1].val.num
+    let unequal=op=="!=" || op=="<>"
+    let smaller=unequal || op=="<" || op=="<="
+    let larger=unequal || op==">" || op==">="
+    let same=op=="=" || op=="==" || op=="<=" || op==">="
+    for i in 0..t.rows.len() {
+        let id=t.rows[i].id
+        if i>0 && id<=t.rows[i-1].id {return false}
+        let matchKey=if id<key {smaller} else if id>key {larger} else {same}
+        if matchKey {selected.push(i)}
+    }
+    true
+}
+
+fn completeMutation(mut eng:Engine,count:u64,changed:bool) {
+    if changed {
+        if !eng.tx || !eng.dirty {eng.db.changes=(eng.db.changes+1)%4294967296}
+        eng.db.memoryJournal=eng.memoryOnly
+        eng.db.clearMode=eng.state.settings.secure
+        if !eng.memoryOnly {
+            eng.data.put_u32_be(24,eng.db.changes.to_u32())
+            eng.data.put_u32_be(92,eng.db.changes.to_u32())
+            eng.data.put_u32_be(96,FORMAT_VERSION)
+        }
+        if eng.tx {eng.dirty=true} else {eng.saved=true}
+        eng.priorCheckpoint=0
+    }
+    if !eng.tx {eng.state.settings.deferFk=false}
+    eng.state.changes=count.to_i64()
+    eng.state.total+=eng.state.changes
+}
+
+fn deleteSimple(mut c:Cursor,mut eng:Engine) -> bool fails {Problem} {
+    if !simpleMutationEligible(c,eng) {return false}
+    let q=c.clone()
+    need(mut q,"DELETE")?
+    need(mut q,"FROM")?
+    let name=dbName(mut q)?
+    if upper(name).starts_with("SQLITE_") || peek(q)!="WHERE" {return false}
+    let ti=findTable(eng.db,name)?
+    if eng.db.tables[ti].without || !eng.db.tables[ti].refs.is_empty() || eng.db.tables[ti].root<2 {return false}
+    let selected:Vec<u64> = []
+    if !mutationPositions(mut q,eng.db.tables[ti],mut selected)? {return false}
+    let count=selected.len()
+    if count!=0 {
+        let edits:Vec<SchemaLeaf> = []
+        let width=eng.db.pageSize
+        let wipe=eng.state.settings.secure!=0
+        if !(deleteLeaves(eng.data.view_of(),width,eng.db.tables[ti],selected,wipe,mut edits) ?? false) {return false}
+        for node in edits {eng.data.copy_from_slice(node.base,node.page,0,width)}
+        // The validated original rowid vector belongs to the outer
+        // journal until its first reader. Never defer across a marker.
+        if eng.keysOnly && eng.tx && !eng.dirty && eng.markers.is_empty() && ti==0 {
+            eng.deferredDeletes=selected
+        } else {deleteSelected(mut eng.db.tables[ti],selected)}
+    }
+    completeMutation(mut eng,count,count!=0)
+    c.at=q.at
+    true
+}

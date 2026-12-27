@@ -1,0 +1,436 @@
+namespace bloodlite
+
+// An index entry has one serial type for each key column and a final rowid.
+// The cell prefix is just the record length, unlike a table's two varints.
+fn packIndexCell(encoding:u64, mut cell:std.bytes.Bytes, obj:SchemaObject, t:Table, i:u64) -> str {
+    let tags=std.bytes.Bytes.new()
+    let body=std.bytes.Bytes.new()
+    let row=t.rows[i]
+    for j in obj.columns {
+        if obj.kind=="primary" && row.stored!=0 && j>=row.stored { continue }
+        if j>=row.cells.len() { return "invalid index column" }
+        let v=row.cells[j]
+        let msg=put_value(encoding,mut tags,mut body,v,v.kind==2 && real_decl(t.cols[j].decl),obj.kind=="primary" && row.legacy)
+        if msg!="" { return msg }
+    }
+    if !t.without { put_int(mut tags,mut body,row.id) }
+    let h=tags.len()+var_size(tags.len()+1)
+    cell.clear()
+    put_var(mut cell,h+body.len())
+    put_var(mut cell,h)
+    cell.push_bytes(tags)
+    cell.push_bytes(body)
+    ""
+}
+
+// Existing cells are laid out in their original physical order. New rows
+// follow in insertion order. The pointer array is always sorted by key.
+fn indexOrder(obj:SchemaObject,t:Table) -> Vec<u64> {
+    let result:Vec<u64> = []
+    let positions=Map.new<i64,u64>()
+    let placed=std.bytes.Bytes.zeroed(t.rows.len())
+    if !obj.physical.is_empty() {
+        for i in 0..t.rows.len() { positions.insert(t.rows[i].id,i) }
+        for id in obj.physical {
+            let at=positions.get(id) ?? t.rows.len()
+            if at<t.rows.len() && placed.byte(at)==0 {
+                placed.set(at,1)
+                result.push(at)
+            }
+        }
+    }
+    for i in 0..t.rows.len() { if placed.byte(i)==0 { result.push(i) } }
+    result
+}
+struct IndexCell {
+    pos:u64, size:u64, child:u64=0
+}
+
+fn writeIndexNode(pageSize:u64, mut dst:std.bytes.Bytes, base:u64, body:[u8], cells:Vec<IndexCell>, begin:u64, end:u64, right:u64, table:bool) -> str {
+    let branch=right!=0
+    let header=if branch { 12u64 } else { 8u64 }
+    let top=pageSize
+    page_start(pageSize,mut dst,base,if table {5u8} else if branch { 2u8 } else { 10u8 })
+    if branch { dst.put_u32_be(base+8,right.to_u32()) }
+    for k in begin..end {
+        let c=cells[k]
+        let n=c.size+(if branch { 4u64 } else { 0u64 })
+        if top<header+2*(end-begin)+n { return "index node too large" }
+        top-=n
+        let at=base+top
+        if branch {
+            dst.put_u32_be(at,c.child.to_u32())
+            at+=4
+        }
+        dst.copy_from_slice(at,body,c.pos,c.size)
+        dst.put_u16_be(base+header+2*(k-begin),top.to_u16())
+    }
+    dst.put_u16_be(base+3,(end-begin).to_u16())
+    dst.put_u16_be(base+5,top.to_u16())
+    ""
+}
+
+// For inserts, table leaf allocations interleave with allocations in the
+// secondary indexes. A bulk index build, in contrast, follows its table.
+struct IndexAllocation {
+    slot:u64, page:u64, row:u64, priority:u64,owner:u64=0,bulkBuild:bool=false
+}
+
+// An INSERT allocates each secondary overflow chain before the table
+// record. Include the chain's own links in the page relocation plan.
+fn overflowAllocations(pageSize:u64, d:[u8], root:u64, mut events:Vec<IndexAllocation>) -> str fails { std.Malformed } {
+    let base=(root-1)*pageSize
+    if d[base]!=10 && d[base]!=13 {return ""}
+    let cells:Vec<PageCell> = []
+    let blocks:Vec<FreeBlock> = []
+    let msg=inspect_leaf(d[base..base+pageSize],0,mut cells,mut blocks)?
+    if msg!="" {return msg}
+    cells.sort_by {a,b => b.pos.cmp(a.pos)}
+    for i in 0..cells.len() {
+        let c=cells[i]
+        if !c.spilled {continue}
+        let slot=base+c.pos+c.size-4
+        let child=be(d,slot,4)
+        let count:u64=0
+        while child!=0 {
+            count+=1
+            if count>d.len()/pageSize || child>d.len()/pageSize {return "invalid overflow chain"}
+            events.push(IndexAllocation {slot,page:child,row:i+1,priority:0})
+            slot=(child-1)*pageSize
+            child=be(d,slot,4)
+        }
+    }
+    ""
+}
+
+fn sequencePages(pageSize:u64, mut dst:std.bytes.Bytes, mut events:Vec<IndexAllocation>) {
+    if events.len()<=1 { return }
+    let pool:Vec<u64> = []
+    for e in events { pool.push(e.page) }
+    pool.sort_by { a,b => a.cmp(b) }
+    events.sort_by { a,b =>
+        if a.row!=b.row { a.row.cmp(b.row) }
+        else if a.priority!=b.priority { a.priority.cmp(b.priority) }
+        else { a.page.cmp(b.page) }
+    }
+    // Rewrite every link first. Its source page can itself move.
+    for i in 0..events.len() {
+        if events[i].page!=pool[i] {dst.put_u32_be(events[i].slot,pool[i].to_u32())}
+    }
+    let scratch=std.bytes.Bytes.new()
+    for i in 0..events.len() {
+        let e=events[i]
+        if e.page==pool[i] { continue }
+        scratch.push_bytes(dst.view_range((e.page-1)*pageSize,e.page*pageSize))
+    }
+    let at:u64=0
+    for i in 0..events.len() {
+        let e=events[i]
+        if e.page==pool[i] { continue }
+        dst.copy_from_slice((pool[i]-1)*pageSize,scratch,at,pageSize)
+        at+=pageSize
+    }
+}
+
+// Split a stream of index records. A promoted record belongs to the branch
+// itself and must be omitted from both of the sibling leaves.
+fn emitIndexLevel(pageSize:u64, mut dst:std.bytes.Bytes, base:u64, body:[u8], cells:Vec<IndexCell>, right:u64, roots:[u8], bulk:bool, table:bool, planned:Vec<u64>) -> str {
+    let branch=right!=0
+    let header=if branch { 12u64 } else { 8u64 }
+    let overhead=if branch { 6u64 } else { 2u64 }
+    let parent:Vec<IndexCell> = []
+    let begin:u64=0
+    let last:u64=0
+    while begin<cells.len() {
+        let end=begin
+        let used=header
+        while end<cells.len() && used+cells[end].size+overhead<=pageSize {
+            used+=cells[end].size+overhead
+            end+=1
+        }
+        if begin==0 && end==cells.len() {
+            return writeIndexNode(pageSize,mut dst,base,body,cells,0,end,right,table)
+        }
+        if end<cells.len() {
+            if end<begin+2 { return "invalid index fanout" }
+            let pivot=end-1
+            if !bulk {
+                let left=used-header
+                let other:u64=0
+                pivot=end
+                while pivot>begin+1 {
+                    let step=cells[pivot-1].size+overhead
+                    let gain=cells[pivot].size+overhead
+                    if other+gain>left { break }
+                    left-=step
+                    other+=gain
+                    pivot-=1
+                }
+            }
+            // An append can fill the right sibling a second time. In that
+            // case redistribute the full range before allocating a new page.
+            let room=pageSize-header
+            let k=pivot+1
+            while k<cells.len() && cells[k].size+overhead<=room {
+                room-=cells[k].size+overhead
+                k+=1
+            }
+            if k<cells.len() { pivot=end }
+            end=pivot
+        }
+        let start=if parent.len()<planned.len() {planned[parent.len()]} else {newPage(pageSize,mut dst,roots)}
+        if begin==0 && (!branch || table) { dst.copy_within(start,base,pageSize) }
+        let next=if end==cells.len() { right } else { cells[end].child }
+        let msg=writeIndexNode(pageSize,mut dst,start,body,cells,begin,end,next,table)
+        if msg!="" { return msg }
+        last=start/pageSize+1
+        if end==cells.len() { break }
+        parent.push(IndexCell {pos:cells[end].pos,size:cells[end].size,child:last})
+        begin=end+1
+    }
+    if parent.is_empty() || parent.len()>=cells.len() { return "invalid index level" }
+    emitIndexLevel(pageSize,mut dst,base,body,parent,last,roots,bulk,table,[])
+}
+
+fn emitIndex(encoding:u64, pageSize:u64, mut dst:std.bytes.Bytes, logical:SchemaObject, t:Table, roots:[u8], mut events:Vec<IndexAllocation>,wipe:bool) -> str {
+    let obj=storageKey(logical,t)
+    emitStoredIndex(encoding,pageSize,mut dst,obj,t,roots,mut events,wipe)
+}
+
+// Bind the logical key before choosing a destination. A detached leaf
+// has page number 1 even when its table lives farther into the database.
+fn emitStoredIndex(encoding:u64, pageSize:u64, mut dst:std.bytes.Bytes, obj:SchemaObject, t:Table, roots:[u8], mut events:Vec<IndexAllocation>,wipe:bool) -> str {
+    if pageSize==0 || obj.root==0 || obj.root>dst.len()/pageSize {return "invalid index root"}
+    let base=(obj.root-1)*pageSize
+    page_start(pageSize,mut dst,base,10)
+    let cell=std.bytes.Bytes.new()
+    let offsets:Vec<u64> = []
+    let cells:Vec<IndexCell> = []
+    let body=std.bytes.Bytes.new()
+    for i in 0..t.rows.len() {
+        offsets.push(0)
+        cells.push(IndexCell {pos:0,size:0})
+    }
+    let top=pageSize
+    let count:u64=0
+    let order=indexOrder(obj,t)
+    let sorted=storageSorted(encoding,obj,t)
+    let before=dst.len()
+    let split=false
+    for i in order {
+        let msg=packIndexCell(encoding,mut cell,obj,t,i)
+        if msg!="" { return msg }
+        let prefix:u64=0
+        let n=read_var(cell,mut prefix) ?? 0
+        if n==0 { return "invalid index record" }
+        spill(pageSize,mut dst,mut cell,prefix,n,roots,true)
+        if cell.len()<4 { cell.resize(4,0) }
+        cells[i]=IndexCell {pos:body.len(),size:cell.len()}
+        body.push_bytes(cell)
+        if !split && top<8+2*(count+1)+cell.len() { split=true }
+        if !split {
+            top-=cell.len()
+            dst.copy_from_slice(base+top,cell,0,cell.len())
+            offsets[i]=top
+            count+=1
+        }
+    }
+    dst.put_u16_be(base+3,count.to_u16())
+    dst.put_u16_be(base+5,top.to_u16())
+    let pointer=base+8
+    for i in sorted {
+        if offsets[i]!=0 {
+            dst.put_u16_be(pointer,offsets[i].to_u16())
+            pointer+=2
+        }
+    }
+    if !split { return "" }
+    let keys:Vec<IndexCell> = []
+    for i in sorted { keys.push(cells[i].clone()) }
+    let bulk=obj.sql!="" && obj.physical.len()>count
+    if sorted!=order && !bulk && dst.len()==before {
+        if growMixedPair(pageSize,mut dst,base,body,cells,sorted,order,offsets,count,roots,mut events,wipe) ?? false {return ""}
+    }
+    if sorted==order {
+        let old=std.bytes.Bytes.new()
+        old.push_bytes(dst.view_range(before,dst.len()))
+        dst.truncate(before)
+        let local:Vec<IndexAllocation> = []
+        if growIndexStream(encoding,pageSize,mut dst,base,obj,t,order,roots,bulk,mut local,wipe) ?? false {
+            for event in local {events.push(event.clone())}
+            return ""
+        }
+        dst.truncate(before)
+        dst.push_bytes(old)
+        let prior=dst.len()
+        let done=try {growSortedIndex(pageSize,mut dst,base,body,keys,count,roots,bulk,mut events)?} catch { _ => false }
+        if done { return "" }
+        dst.truncate(prior)
+    }
+    let msg=emitIndexLevel(pageSize,mut dst,base,body,keys,0,roots,bulk,false,[])
+    if msg!="" { return msg }
+    if dst.byte(base)==2 && !bulk {
+        let n=be(dst,base+3,2)
+        for k in 0..n+1 {
+            let at=if k==n {base+8} else {base+be(dst,base+12+2*k,2)}
+            let no=be(dst,at,4)
+            if dst.byte((no-1)*pageSize)!=10 { break }
+            let row=if k<=1 {count+1} else {count+1+(k-1)*((pageSize-8)/(keys[count].size+2)+1)}
+            events.push(IndexAllocation {slot:at,page:no,row,priority:0})
+        }
+    }
+    ""
+}
+
+// Check exact key bytes and overflow ownership against the table itself.
+// A corrupt secondary tree must never silently become a valid new file.
+struct IndexScan {
+    sorted:Vec<u64>, next:u64=0, physical:Vec<i64> = [], leafDepth:u64=0
+}
+fn inspectIndex(encoding:u64, pageSize:u64, d:[u8], logical:SchemaObject, t:Table, mut used:std.bytes.Bytes, mut physical:Vec<i64>) -> str fails { std.Malformed } {
+    let obj=storageKey(logical,t)
+    let walk=IndexScan {sorted:storageSorted(encoding,obj,t)}
+    let result=inspectIndexNode(encoding,pageSize,d,obj,t,mut used,mut walk,obj.root,1)?
+    if result!="" { return result }
+    if walk.next!=t.rows.len() { return "index row count mismatch" }
+    // An underfilled first sibling means the sorted stream was balanced
+    // as individual inserts. Preserve that distinction when reopening.
+    let base=(obj.root-1)*pageSize
+    if d[base]==2 && obj.sql!="" {
+        let no=be(d,base+be(d,base+12,2),4)
+        let child=(no-1)*pageSize
+        let namedRoot=(t.root-1)*pageSize
+        if d[namedRoot]==5 && d[child]==2 && obj.root<be(d,namedRoot+be(d,namedRoot+12,2),4) {
+            // The index pre-dates the table's first split. Continue
+            // interleaving its page allocations with table appends.
+            let sequential=true
+            for i in 0..walk.sorted.len() {if walk.sorted[i]!=i {sequential=false;break}}
+            if sequential {walk.physical.clear()}
+        }
+        if d[child]==10 {
+            let count=be(d,child+3,2)
+            let room=be(d,child+5,2)-8-count*2
+            let sequential=true
+            for i in 0..walk.sorted.len() { if walk.sorted[i]!=i { sequential=false;break } }
+            if sequential && room>2*(pageSize/(count+1)) { walk.physical.clear() }
+        }
+    }
+    physical=walk.physical
+    ""
+}
+fn inspectIndexNode(encoding:u64, pageSize:u64, d:[u8], obj:SchemaObject, t:Table, mut used:std.bytes.Bytes, mut walk:IndexScan, no:u64, depth:u64) -> str fails { std.Malformed } {
+    if depth>16 { return "excessive index depth" }
+    let base=claim_page(pageSize,mut used,no)?
+    let page=d[base..base+pageSize]
+    let branch=page[0]==2
+    if !branch && page[0]!=10 { return "unsupported index root" }
+    if !branch {
+        if walk.leafDepth!=0 && walk.leafDepth!=depth { return "unbalanced index depth" }
+        walk.leafDepth=depth
+    }
+    let entries:Vec<PageCell> = []
+    let blocks:Vec<FreeBlock> = []
+    let msg=inspect_leaf(page,0,mut entries,mut blocks)?
+    if msg!="" { return msg }
+    if entries.is_empty() && (branch || depth>1) { return "empty index child" }
+    let cell=std.bytes.Bytes.new()
+    let offsets:Vec<(u64,i64)> = []
+    for e in entries {
+        let start=e.pos
+        if branch {
+            let child=be(page,start,4)
+            let err=inspectIndexNode(encoding,pageSize,d,obj,t,mut used,mut walk,child,depth+1)?
+            if err!="" { return err }
+            start+=4
+        }
+        if walk.next>=walk.sorted.len() { return "too many index entries" }
+        let i=walk.sorted[walk.next]
+        walk.next+=1
+        let error=packIndexCell(encoding,mut cell,obj,t,i)
+        if error!="" { return error }
+        let cursor=start
+        let n=read_var(page,mut cursor)?
+        let keep=payloadBytes(pageSize,n,true)
+        let at=cursor-start+keep
+        if cell.len()<cursor-start || n!=cell.len()-(cursor-start) || !std.bytes.eq(page[start..start+at],cell.view_range(0,at)) {
+            return "index key mismatch"
+        }
+        if e.spilled {
+            let next=be(page,start+at,4)
+            while at<cell.len() {
+                let p=claim_page(pageSize,mut used,next)?
+                let take=std.num.min(pageSize-4,cell.len()-at)
+                if !std.bytes.eq(d[p+4..p+4+take],cell.view_range(at,at+take)) { return "index overflow mismatch" }
+                next=be(d,p,4)
+                at+=take
+            }
+            if next!=0 { return "extra index overflow page" }
+        }
+        if depth==1 && !branch { offsets.push((e.pos,t.rows[i].id)) }
+        else { walk.physical.push(t.rows[i].id) }
+    }
+    if branch { return inspectIndexNode(encoding,pageSize,d,obj,t,mut used,mut walk,be(page,8,4),depth+1)? }
+    offsets.sort_by { a,b => b.0.cmp(a.0) }
+    for pair in offsets { walk.physical.push(pair.1) }
+    ""
+}
+
+// Translate an old index's sorted slots to new slots through stable rowids.
+fn indexRanks(encoding:u64, before:SchemaObject, a:Table, after:SchemaObject, b:Table, mut ids:Vec<i64>) -> Vec<i64> {
+    let next=storageSorted(encoding,storageKey(after,b),b)
+    let target=Map.new<i64,i64>()
+    for i in 0..next.len() { target.insert(b.rows[next[i]].id,i.to_i64()) }
+    let previous=storageSorted(encoding,storageKey(before,a),a)
+    let secondary=Map.new<i64,i64>()
+    if a.without && b.without {
+        let map=primaryRanks(encoding,a,b)
+        let left=storageSorted(encoding,a.primary,a)
+        let right=storageSorted(encoding,b.primary,b)
+        for k in 0..map.len() {
+            if map[k]>=0 {
+                let key=b.rows[right[map[k].to_u64()]].id
+                secondary.insert(a.rows[left[k]].id,target.get(key) ?? -1)
+            }
+        }
+    }
+    let ranks:Vec<i64> = []
+    for k in previous {
+        ids.push(a.rows[k].id)
+        ranks.push(if a.without {secondary.get(a.rows[k].id) ?? -1} else {target.get(a.rows[k].id) ?? -1})
+    }
+    ranks
+}
+
+// SQLite's BINARY collation compares stored bytes in database encoding.
+// UTF-16LE does not sort in Unicode scalar order.
+fn storageCmpValue(encoding:u64, a:Value, b:Value, coll:str) -> i64 {
+    if a.kind!=3 || b.kind!=3 || (coll!="" && !same(coll,"BINARY")) { return idxCmp(a,b,coll) }
+    if encoding==1 && !rawText(a) && !rawText(b) { return compare(a,b) }
+    let x=encodeStoredText(a,encoding)
+    let y=encodeStoredText(b,encoding)
+    for k in 0..std.num.min(x.len(),y.len()) {
+        if x[k]<y[k] { return -1 }
+        if x[k]>y[k] { return 1 }
+    }
+    if x.len()<y.len() { return -1 }
+    if x.len()>y.len() { return 1 }
+    0
+}
+fn storageCompare(encoding:u64, obj:SchemaObject, a:Row, b:Row) -> i64 {
+    for k in 0..obj.columns.len() {
+        let j=obj.columns[k]
+        let d=if k<obj.collations.len() { storageCmpValue(encoding,a.cells[j],b.cells[j],obj.collations[k]) }
+            else { storageCmpValue(encoding,a.cells[j],b.cells[j],"BINARY") }
+        if d!=0 { if k<obj.descending.len() && obj.descending[k] {return -d}; return d }
+    }
+    if a.id<b.id { return -1 }
+    if a.id>b.id { return 1 }
+    0
+}
+fn storageSorted(encoding:u64, obj:SchemaObject,t:Table) -> Vec<u64> {
+    if encoding==1 { return sortedIndex(obj,t) }
+    let ord:Vec<u64> = []
+    for i in 0..t.rows.len() {ord.push(i)}
+    ord.sort_by {a,b => storageCompare(encoding,obj,t.rows[a],t.rows[b]).cmp(0)}
+    ord
+}

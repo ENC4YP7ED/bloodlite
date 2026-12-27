@@ -1,0 +1,1755 @@
+namespace bloodlite
+
+// SQLite format 3, page sizes from 512 to 65536 bytes. All on-disk multibyte values are big-endian.
+// Reference: https://sqlite.org/fileformat2.html sections 1.3, 1.6 and 2.
+priv const FORMAT_VERSION: u32 = 3055000
+
+priv fn be(data: [u8], at: u64, n: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..n { v = (v << 8) | data[at + i].to_u64() }
+    v
+}
+
+priv fn validPageWidth(n:u64) -> bool {
+    n>=512 && n<=65536 && (n & (n-1))==0
+}
+
+// In a b-tree header, zero represents the content offset 65536. The
+// database header instead uses the value one for that same page width.
+priv fn contentTop(page:[u8], h:u64) -> u64 {
+    let n=be(page,h+5,2)
+    if n==0 {65536u64} else {n}
+}
+
+priv fn var_size(v: u64) -> u64 {
+    let n: u64 = 1
+    let x = v
+    while x >= 128 && n < 9 {
+        x >>= 7
+        n += 1
+    }
+    n
+}
+
+// The ninth octet contributes eight payload bits instead of seven.
+priv fn put_var(mut b: std.bytes.Bytes, v: u64) {
+    let n = var_size(v)
+    let start = b.len()
+    b.resize(start + n, 0)
+    putSizedVar(mut b,start,v,n)
+}
+priv fn putSizedVar(mut b:std.bytes.Bytes,start:u64,v:u64,n:u64) {
+    b.set(start + n - 1, if n == 9 { v.to_u8() } else { (v & 127).to_u8() })
+    let x = if n == 9 { v >> 8 } else { v >> 7 }
+    for k in 1..n {
+        b.set(start + n - 1 - k, (x | 128).to_u8())
+        x >>= 7
+    }
+}
+
+priv fn read_var(d: [u8], mut at: u64) -> u64 fails { std.Malformed } {
+    let x: u64 = 0
+    for i in 0..9 {
+        if at >= d.len() { fail std.Malformed { at: at } }
+        let c = d[at].to_u64()
+        at += 1
+        if i == 8 { return (x << 8) | c }
+        x = (x << 7) | (c & 127)
+        if c < 128 { return x }
+    }
+    fail std.Malformed { at: at }
+}
+
+priv fn serial_width(tag: u64) -> u64 {
+    if tag < 5 { return tag }
+    if tag == 5 { return 6 }
+    if tag == 6 || tag == 7 { return 8 }
+    if tag < 12 { return 0 }
+    (tag - 12) / 2
+}
+
+priv fn integer_tag(v: i64) -> u64 {
+    if v == 0 { return 8 }
+    if v == 1 { return 9 }
+    if v >= -128 && v < 128 { return 1 }
+    if v >= -32768 && v < 32768 { return 2 }
+    if v >= -8388608 && v < 8388608 { return 3 }
+    if v >= -2147483648 && v < 2147483648 { return 4 }
+    if v >= -140737488355328 && v < 140737488355328 { return 5 }
+    6
+}
+
+priv fn real_decl(s: str) -> bool {
+    affinityKind(s)==2
+}
+
+priv fn put_int(mut tags: std.bytes.Bytes, mut body: std.bytes.Bytes, n: i64) {
+    let typ = integer_tag(n)
+    tags.push_byte(typ.to_u8())
+    let w = serial_width(typ)
+    for i in 0..w {
+        body.push_byte((n.to_u64() >> ((w - 1 - i) * 8)).to_u8())
+    }
+}
+
+priv fn put_value(encoding:u64, mut tags: std.bytes.Bytes, mut body: std.bytes.Bytes, v: Value, as_real: bool, legacy:bool) -> str {
+    // ALTER TABLE DROP COLUMN rewrites records using ordinary one-byte
+    // integers even for 0 and 1, which otherwise use header-only tags.
+    if legacy && ((v.kind==1 && (v.num==0 || v.num==1)) ||
+        (as_real && v.kind==2 && (v.real.to_bits()==0 || v.real==1.0))) {
+        tags.push_byte(1)
+        body.push_byte(if v.kind==1 { v.num.to_u8() } else { v.real.to_i64().to_u8() })
+        return ""
+    }
+    if v.kind == 0 {
+        tags.push_byte(0)
+    } else if v.kind == 1 {
+        put_int(mut tags, mut body, v.num)
+    } else if v.kind == 2 {
+        let n = v.real.to_i64()
+        if v.real.is_nan() { return "invalid NaN" }
+        if as_real && n.to_f64().to_bits() == v.real.to_bits() && integer_tag(n) != 6 {
+            put_int(mut tags, mut body, n)
+        } else {
+            tags.push_byte(7)
+            body.push_u64_be(v.real.to_bits())
+        }
+    } else if v.kind == 3 {
+        if encoding==1 && !rawText(v) {
+            put_var(mut tags,13+2*v.text.len())
+            body.push_str(v.text)
+        } else {
+            let bytes=encodeStoredText(v,encoding)
+            put_var(mut tags,13+2*bytes.len())
+            body.push_bytes(bytes)
+        }
+    } else if v.kind == 4 {
+        put_var(mut tags, 12 + v.text.len())
+        let written = body.push_hex_decoded(v.text) ?? 18446744073709551615
+        if written != v.text.len() / 2 || v.text.len() % 2 != 0 { return "invalid blob" }
+    } else {
+        return "unsupported storage class"
+    }
+    ""
+}
+
+// Header length includes the varint that encodes itself.
+priv fn pack_record(encoding:u64, pageSize:u64, row: Row, cols: Vec<Column>, mut cell: std.bytes.Bytes, mut dst: std.bytes.Bytes, roots:[u8]) -> str {
+    let tags = std.bytes.Bytes.new()
+    let body = std.bytes.Bytes.new()
+    packWithBuffers(encoding,pageSize,row,cols,mut cell,mut dst,roots,mut tags,mut body)
+}
+
+priv fn packWithBuffers(encoding:u64,pageSize:u64,row:Row,cols:Vec<Column>,mut cell:std.bytes.Bytes,mut dst:std.bytes.Bytes,roots:[u8],mut tags:std.bytes.Bytes,mut body:std.bytes.Bytes) -> str {
+    tags.clear()
+    body.clear()
+    if cols.len() != 0 && row.cells.len() != cols.len() { return "wrong column count" }
+    let stored=if row.stored==0 { row.cells.len() } else { row.stored }
+    if stored>row.cells.len() { return "invalid stored column count" }
+    for i in 0..stored {
+        if !cols.is_empty() && cols[i].virtual {continue}
+        let v = row.cells[i]
+        if cols.len() != 0 && cols[i].pk {
+            if v.kind != 1 || v.num != row.id { return "primary key differs from rowid" }
+            tags.push_byte(0)
+        } else {
+            let msg = put_value(encoding,mut tags, mut body, v, cols.len() != 0 && v.kind == 2 && real_decl(cols[i].decl),row.legacy)
+            if msg != "" { return msg }
+        }
+    }
+    let h = tags.len() + var_size(tags.len() + 1)
+    let payload = h + body.len()
+    cell.clear()
+    put_var(mut cell, payload)
+    put_var(mut cell, row.id.to_u64())
+    let prefix = cell.len()
+    put_var(mut cell, h)
+    cell.push_bytes(tags)
+    cell.push_bytes(body)
+    spill(pageSize,mut dst, mut cell, prefix, payload, roots, false)
+    ""
+}
+
+priv fn page_start(pageSize:u64, mut dst: std.bytes.Bytes, pos: u64, typ: u8) {
+    dst.set(pos, typ)
+    dst.put_u16_be(pos + 1, 0)
+    dst.put_u16_be(pos + 3, 0)
+    dst.put_u16_be(pos + 5, pageSize.to_u16())
+    dst.set(pos + 7, 0)
+}
+
+priv fn payloadBytes(pageSize:u64, n:u64, indexPage:bool) -> u64 {
+    let high=if indexPage { (pageSize-12)*64/255-23 } else { pageSize-35 }
+    if n<=high { return n }
+    let minimum=(pageSize-12)*32/255-23
+    let k=minimum+(n-minimum)%(pageSize-4)
+    if k<=high { k } else { minimum }
+}
+
+
+// Named roots and freelist pages retain their page numbers across edits.
+priv fn newPage(pageSize:u64, mut dst:std.bytes.Bytes, roots:[u8]) -> u64 {
+    let at=dst.len()/pageSize
+    while (at<roots.len() && roots[at]!=0) || (roots.len()>0 && roots[0]==2 && reservedFrame(pageSize,at+1)) { at+=1 }
+    dst.resize((at+1)*pageSize,0)
+    at*pageSize
+}
+
+// Overflow pages are allocated when a cell is built, before a required split.
+priv fn spill(pageSize:u64, mut dst: std.bytes.Bytes, mut cell: std.bytes.Bytes, head: u64, n: u64, roots:[u8], indexPage:bool) {
+    let count = payloadBytes(pageSize,n,indexPage)
+    if count == n { return }
+    let pos = head + count
+    let first:u64=0
+    let previous:u64=0
+    while pos < cell.len() {
+        let start = newPage(pageSize,mut dst,roots)
+        let pageNum = start/pageSize+1
+        if first==0 { first=pageNum } else { dst.put_u32_be(previous,pageNum.to_u32()) }
+        previous=start
+        let take = std.num.min(pageSize - 4, cell.len() - pos)
+        dst.copy_from_slice(start + 4, cell, pos, take)
+        pos += take
+    }
+    cell.truncate(head + count)
+    cell.push_u32_be(first.to_u32())
+}
+
+priv fn finish_leaf(pageSize:u64, mut dst: std.bytes.Bytes, start: u64, top: u64, mut pairs: Vec<(i64, u64)>) -> str {
+    page_start(pageSize,mut dst, start, 13)
+    pairs.sort_by { a, b => a.0.cmp(b.0) }
+    dst.put_u16_be(start + 3, pairs.len().to_u16())
+    dst.put_u16_be(start + 5, top.to_u16())
+    for i in 0..pairs.len() {
+        if i > 0 && pairs[i].0 == pairs[i - 1].0 { return "duplicate rowid" }
+        dst.put_u16_be(start + 8 + i * 2, pairs[i].1.to_u16())
+    }
+    ""
+}
+
+// Physical cells are packed backwards in insertion order. Their pointers
+// are in rowid order, so an out-of-order key need not move existing payloads.
+priv fn emit_tree(encoding:u64, pageSize:u64, mut dst: std.bytes.Bytes, root: u64, offset: u64, rows: Vec<Row>, cols: Vec<Column>, roots:[u8], sorted: bool,track:bool,clearRoot:bool,mut events:Vec<IndexAllocation>,mut retired:RetiredLeaf) -> str {
+    let leaf = root
+    let top = pageSize
+    let entries: Vec<(i64, u64)> = []
+    let left: Vec<(u64, i64)> = []
+    let growth=GrowthTree {width:pageSize}
+    let cell = std.bytes.Bytes.new()
+    let order: Vec<(i64, u64)> = []
+    for i in 0..rows.len() { order.push((rows[i].id, i)) }
+    if sorted { order.sort_by { a, b => a.0.cmp(b.0) } }
+    for entry in order {
+        let row = rows[entry.1]
+        growth.row+=1
+        let start=dst.len()
+        let error = pack_record(encoding,pageSize,row, cols, mut cell, mut dst, roots)
+        if track {stampChain(mut growth,start,dst.len(),roots)}
+        if error != "" { return error }
+        if offset + 8 + 2 * (entries.len() + 1) + cell.len() > top {
+            if offset != 0 { return "schema needs a deeper b-tree" }
+            let msg = finish_leaf(pageSize,mut dst, leaf, top, mut entries)
+            if msg != "" { return msg }
+            let high = entries[entries.len() - 1].0
+            if !sorted && leaf==root && root>=pageSize && dst.len()==start {
+                let mixed=row.id<=high
+                if !mixed {
+                    let last=row.id
+                    for j in entry.1+1..rows.len() {
+                        if rows[j].id<=last {mixed=true;break}
+                        last=rows[j].id
+                    }
+                }
+                if mixed {
+                    if emitMixedRows(encoding,pageSize,mut dst,root,rows,cols,roots,track,clearRoot,mut events,mut retired) ?? false {return ""}
+                    if retired.allowed {dst.put_u32_be(32,0);dst.put_u32_be(36,0)}
+                    return "reorder"
+                }
+            }
+            if row.id <= high { return "reorder" }
+            if leaf == root {
+                // A former root leaf is copied to the first child. Reuse its
+                // original page for the interior root. Both active secure-delete
+                // modes clear the old payload before installing the dividers.
+                leaf = growPage(mut growth,mut dst,roots)
+                dst.copy_within(leaf, root, pageSize)
+                if clearRoot {dst.copy_from_slice(root,std.bytes.Bytes.zeroed(pageSize),0,pageSize)}
+            }
+            left.push((leaf / pageSize + 1, high))
+            leaf = growPage(mut growth,mut dst,roots)
+            if growth.levels.is_empty() {startGrowth(mut growth,root,5,dst.view_range(root,root+pageSize))}
+            let branch=std.bytes.Bytes.new()
+            branch.push_u32_be(left[left.len()-1].0.to_u32())
+            put_var(mut branch,high.to_u64())
+            if !(appendGrowth(mut growth,mut dst,roots,branch,leaf/pageSize+1) ?? false) {return "unable to balance table interior"}
+            entries.clear()
+            top = pageSize
+        }
+        if left.len() > 0 && row.id <= left[left.len() - 1].1 { return "reorder" }
+        top -= cell.len()
+        dst.copy_from_slice(leaf + top, cell, 0, cell.len())
+        entries.push((row.id, top))
+    }
+    let error = finish_leaf(pageSize,mut dst, leaf + offset, top, mut entries)
+    if error != "" || left.len() == 0 { return error }
+    flushGrowth(growth,mut dst)
+    if track && !(growthEvents(growth,dst,root,mut events) ?? false) {return "invalid tree allocation history"}
+    ""
+}
+
+priv fn emit_page(encoding:u64, pageSize:u64, mut dst: std.bytes.Bytes, base: u64, offset: u64, rows: Vec<Row>, cols: Vec<Column>, roots:[u8]) -> str {
+    let events:Vec<IndexAllocation> = []
+    let retired=RetiredLeaf {}
+    emitTrackedPage(encoding,pageSize,mut dst,base,offset,rows,cols,roots,false,false,mut events,mut retired)
+}
+priv fn emitTrackedPage(encoding:u64, pageSize:u64, mut dst: std.bytes.Bytes, base: u64, offset: u64, rows: Vec<Row>, cols: Vec<Column>, roots:[u8],track:bool,clearRoot:bool,mut events:Vec<IndexAllocation>,mut retired:RetiredLeaf) -> str {
+    let n = dst.len()
+    let msg = emit_tree(encoding,pageSize,mut dst, base, offset, rows, cols, roots, false,track,clearRoot,mut events,mut retired)
+    if msg != "reorder" { return msg }
+    // A non-append spanning a leaf boundary requires repacking by key.
+    dst.truncate(n)
+    for i in base..base + pageSize { dst.set(i, 0) }
+    let result = emit_tree(encoding,pageSize,mut dst, base, offset, rows, cols, roots, true,track,clearRoot,mut events,mut retired)
+    if result == "reorder" { return "duplicate rowid" }
+    result
+}
+
+// SQLite reserves an empty sqlite_schema row for CREATE TABLE, builds
+// implicit indexes and finally replaces the reservation with the table SQL.
+// The original eight-byte cell remains in the page's free block chain.
+priv fn emitCatalog(encoding:u64, pageSize:u64, wipe:bool, mut dst:std.bytes.Bytes, rows:Vec<Row>, roots:[u8]) -> str {
+    let order:Vec<Row> = []
+    let gap=rows.len()+1
+    for row in rows {
+        if row.id<=0 { return "invalid schema sequence" }
+        if row.cells[4].kind==0 { continue }
+        if row.cells[0].text=="table" {
+            for other in rows {
+                if other.cells[4].kind!=0 || other.cells[2].text!=row.cells[1].text { continue }
+                if gap>rows.len() {
+                    gap=order.len()
+                    order.push(Row {id:0,cells:[Value {},Value {},Value {},Value {},Value {}]})
+                }
+                order.push(other.clone())
+            }
+        }
+        order.push(row.clone())
+    }
+    let hole=gap<=rows.len()
+    if order.len()!=rows.len()+(if hole {1u64} else {0u64}) { return "orphaned automatic index" }
+    let before=dst.len()
+    let msg=emit_page(encoding,pageSize,mut dst,0,100,order,[],roots)
+    if msg=="schema needs a deeper b-tree" {
+        dst.truncate(before)
+        for k in 100..pageSize { dst.set(k,0) }
+        return emitWideCatalog(encoding,pageSize,wipe,mut dst,rows,roots) ?? "invalid schema page state"
+    }
+    if msg!="" || !hole { return msg }
+    let pos=be(dst,108,2)
+    dst.put_u16_be(101,pos.to_u16())
+    dst.put_u16_be(103,rows.len().to_u16())
+    dst.copy_within(108,110,rows.len()*2)
+    dst.put_u16_be(108+rows.len()*2,0)
+    dst.put_u32_be(pos,8)
+    ""
+}
+
+pub fn encode(db: Database, mut dst: std.bytes.Bytes) -> str {
+    let retired=RetiredLeaf {}
+    encodeLayout(db,mut dst,[],[],mut retired)
+}
+
+priv fn databaseHeader(db:Database,hasSchema:bool,mut dst:std.bytes.Bytes) {
+    let pageSize=db.pageSize
+    let encoding=db.encoding
+    dst.resize(pageSize,0)
+    dst.copy_from_str(0, "SQLite format 3", 0, 15)
+    dst.put_u16_be(16,if pageSize==65536 {1u16} else {pageSize.to_u16()})
+    dst.put_u16_be(18,if db.wal {514u16} else {257u16})
+    dst.put_u32_be(20, 0x00402020)
+    // A private memory pager never participates in file change detection.
+    // These words remain at their initial value, even across transactions.
+    if !db.memoryJournal {dst.put_u32_be(24, db.changes.to_u32())}
+    dst.put_u32_be(40, db.cookie.to_u32())
+    if hasSchema || (db.cookie!=0 && !db.blankFormat) {
+        dst.put_u32_be(44, 4)
+        dst.put_u32_be(56,encoding.to_u32())
+    } else if db.blankFormat {dst.put_u32_be(56,db.headerEncoding.to_u32())}
+    dst.put_u32_be(60,db.userver.to_u32())
+    dst.put_u32_be(68,db.appid.to_u32())
+    if !db.memoryJournal {
+        dst.put_u32_be(92, db.changes.to_u32())
+        dst.put_u32_be(96, FORMAT_VERSION)
+    }
+}
+
+// The first ordinary rowid table has exactly one catalog row and an
+// empty root. Size its record before writing. A page split, overflow,
+// implicit index, non-UTF8 encoding or any earlier image uses the pager.
+fn firstTableImage(db:Database,mut dst:std.bytes.Bytes) -> bool {
+    if db.tables.len()!=1 || !db.objects.is_empty() || !db.freepages.is_empty() ||
+       db.pages!=0 || db.autoVac!=0 || db.encoding!=1 || !validPageWidth(db.pageSize) {return false}
+    let t=db.tables[0]
+    if t.seq!=1 || t.root!=2 || t.without || !t.rows.is_empty() || !t.replacementRows.is_empty() || t.sql.is_empty() {return false}
+    let width=db.pageSize
+    let nameTag=13+2*t.name.len()
+    let sqlTag=13+2*t.sql.len()
+    let nn=var_size(nameTag)
+    let ns=var_size(sqlTag)
+    // Header size, type 'table', two names, integer root and SQL.
+    let header=3+2*nn+ns
+    let payload=header+6+2*t.name.len()+t.sql.len()
+    let np=var_size(payload)
+    if payload+1+np+110>width {return false}
+    let at=width-payload-1-np
+    dst.clear()
+    databaseHeader(db,true,mut dst)
+    dst.resize(2*width,0)
+    dst.put_u32_be(28,2)
+    page_start(width,mut dst,100,13)
+    page_start(width,mut dst,width,13)
+    dst.put_u16_be(103,1)
+    dst.put_u16_be(105,at.to_u16())
+    dst.put_u16_be(108,at.to_u16())
+    putSizedVar(mut dst,at,payload,np)
+    let p=at+np
+    dst.set(p,1)
+    dst.set(p+1,header.to_u8())
+    dst.set(p+2,23)
+    putSizedVar(mut dst,p+3,nameTag,nn)
+    putSizedVar(mut dst,p+3+nn,nameTag,nn)
+    dst.set(p+3+2*nn,1)
+    putSizedVar(mut dst,p+4+2*nn,sqlTag,ns)
+    let start=p+1+header
+    dst.copy_from_str(start,"table",0,5)
+    let len=t.name.len()
+    dst.copy_from_str(start+5,t.name,0,len)
+    dst.copy_from_str(start+5+len,t.name,0,len)
+    dst.set(start+5+2*len,2)
+    dst.copy_from_str(start+6+2*len,t.sql,0,t.sql.len())
+    true
+}
+
+fn encodeLayout(db:Database,mut dst:std.bytes.Bytes,prior:[u8],frames:Vec<IndexAllocation>,mut retired:RetiredLeaf) -> str {
+    let pageSize=db.pageSize
+    let encoding=db.encoding
+    if !validPageWidth(pageSize) { return "invalid database page size" }
+    if encoding<1 || encoding>3 { return "invalid database text encoding" }
+    dst.clear()
+    if db.tables.is_empty() && db.objects.is_empty() && db.changes==0 && db.cookie==0 &&
+        db.freepages.is_empty() && db.userver==0 && db.appid==0 { return "" }
+    let schemaRows=catalog(db)
+    let roots=std.bytes.Bytes.zeroed(1)
+    roots.set(0,if db.autoVac==0 {1u8} else {2u8})
+    let allowance=if db.autoVac==0 {0u64} else {1+schemaRows.rows.len()/(pageSize/5)}
+    for row in schemaRows.rows {
+        let n=row.cells[3].num.to_u64()
+        if n==0 && (row.cells[0].text=="view" || row.cells[0].text=="trigger") { continue }
+        if n<2 || n>std.num.max(1u64,db.pages)+schemaRows.rows.len()+db.freepages.len()+allowance { return "invalid b-tree root" }
+        if n>roots.len() { roots.resize(n,0) }
+        if roots.byte(n-1)!=0 { return "duplicate root page" }
+        roots.set(n-1,1)
+    }
+    for n in db.freepages {
+        if n<2 || n>std.num.max(1u64,db.pages)+schemaRows.rows.len()+db.freepages.len()+allowance { return "invalid free page" }
+        if n>roots.len() { roots.resize(n,0) }
+        if roots.byte(n-1)!=0 { return "duplicate free page" }
+        roots.set(n-1,1)
+    }
+    for frame in frames {
+        let n=frame.page
+        if n<2 || n>prior.len()/pageSize {return "invalid schema child"}
+        if n>roots.len() {roots.resize(n,0)}
+        if roots.byte(n-1)!=0 {return "overlapping schema child"}
+        roots.set(n-1,1)
+    }
+    if db.autoVac!=0 {
+        for j in 1..roots.len() {
+            if reservedFrame(pageSize,j+1) {
+                if roots.byte(j)!=0 {return "pointer map overlaps a named or free page"}
+                roots.set(j,1)
+            }
+        }
+    }
+    databaseHeader(db,!schemaRows.rows.is_empty(),mut dst)
+    if frames.is_empty() {
+        let status=emitCatalog(encoding,pageSize,db.clearMode!=0,mut dst,schemaRows.rows,roots)
+        if status!="" {return status}
+    } else {
+        dst.copy_from_slice(100,prior,100,pageSize-100)
+    }
+    // Emit named roots in catalog order. Earlier objects can own child
+    // pages that fill gaps before the next named root.
+    let plans:Vec<Vec<IndexAllocation>> = []
+    for i in 0..db.tables.len() { plans.push([]) }
+    let bySeq=Map.new<i64,u64>()
+    for j in 0..db.objects.len() { bySeq.insert(db.objects[j].seq.to_i64(),j) }
+    for row in schemaRows.rows {
+        let kind=row.cells[0].text
+        if kind!="table" && kind!="index" { continue }
+        let n=row.cells[3].num.to_u64()
+        if dst.len()<n*pageSize {
+            for j in dst.len()/pageSize..n { if roots.byte(j)==0 { return "unsupported root page gap" } }
+            dst.resize(n*pageSize,0)
+        }
+        let i=tableIndex(db,row.cells[2].text)
+        if i>=db.tables.len() { return "missing schema table" }
+        let t=db.tables[i]
+        if kind=="table" {
+            let msg=if t.without {
+                let allocation:Vec<IndexAllocation> = []
+                emitIndex(encoding,pageSize,mut dst,t.primary,t,roots,mut allocation,db.clearMode!=0)
+            } else {emitTrackedPage(encoding,pageSize,mut dst,(n-1)*pageSize,0,t.rows,t.cols,roots,!db.objects.is_empty(),db.clearMode!=0,mut plans[i],mut retired)}
+            if msg!="" { return msg }
+            if !db.objects.is_empty() {
+                let err=overflowAllocations(pageSize,dst,n,mut plans[i]) ?? "invalid table record"
+                if err!="" {return err}
+                let priority=2*db.objects.len()+1
+                // A rowidless primary is written in reverse declaration
+                // order among automatic indexes, like any unique key.
+                if t.without && !plans[i].is_empty() {
+                    for j in 0..db.objects.len() {
+                        let o=db.objects[j]
+                        if o.kind=="index" && o.sql=="" && same(o.tbl,t.name) && o.seq<t.seq+t.primary.seq {
+                            priority=2*(db.objects.len()-j)-1
+                        }
+                    }
+                }
+                for e in mut plans[i] {e.priority=priority;e.owner=n}
+            }
+        } else {
+            let oi=bySeq.get(row.id) ?? db.objects.len()
+            if oi>=db.objects.len() { return "missing index metadata" }
+            let obj=db.objects[oi]
+            let first=plans[i].len()
+            let msg=if derivedIndex(obj) {
+                let viewTable=try {indexTable(obj,t)?} catch {Problem {message,..} => {return message}}
+                emitIndex(encoding,pageSize,mut dst,obj,viewTable,roots,mut plans[i],db.clearMode!=0)
+            } else {emitIndex(encoding,pageSize,mut dst,obj,t,roots,mut plans[i],db.clearMode!=0)}
+            if msg!="" { return msg }
+            if obj.sql=="" || obj.physical.is_empty() {
+                let err=overflowAllocations(pageSize,dst,n,mut plans[i]) ?? "invalid index record"
+                if err!="" {return err}
+            }
+            for j in first..plans[i].len() {
+                let bulk=plans[i][j].bulkBuild
+                plans[i][j].priority=if bulk {2*db.objects.len()+2+oi} else {2*(db.objects.len()-oi)}
+                plans[i][j].owner=n
+            }
+        }
+    }
+    for i in 0..plans.len() {
+        sequencePages(pageSize,mut dst,mut plans[i])
+        if !plans[i].is_empty() {replayGrowth(db,db.tables[i],mut dst,plans[i])}
+    }
+    if dst.len()<roots.len()*pageSize {
+        for j in dst.len()/pageSize..roots.len() { if roots.byte(j)==0 { return "unsupported freelist gap" } }
+        dst.resize(roots.len()*pageSize,0)
+    }
+    for frame in frames {
+        let start=(frame.page-1)*pageSize
+        dst.copy_from_slice(start,prior,start,pageSize)
+    }
+    dst.put_u32_be(28,(dst.len()/pageSize).to_u32())
+    let freeStatus=emitFree(db,mut dst)
+    if freeStatus!="" || db.autoVac==0 {return freeStatus}
+    let blank=std.bytes.Bytes.new()
+    writeVacuumMap(db,blank,mut dst)
+}
+
+priv fn extract_value(encoding:u64, body: [u8], tag: u64) -> Value fails { std.Malformed } {
+    if tag == 0 { return Value {} }
+    if tag == 8 || tag == 9 { return Value { kind: 1, num: tag.to_i64() - 8 } }
+    if tag == 10 || tag == 11 { fail std.Malformed { at: 0 } }
+    if tag >= 12 {
+        if tag % 2 == 0 {
+            return Value { kind: 4, text: std.enc.hex_str_in(body, .Upper) }
+        }
+        return decodeStoredText(body,encoding)?
+    }
+    let raw = be(body, 0, body.len())
+    if tag == 7 {
+        let v = std.f64.from_bits(raw)
+        if v.is_nan() { fail std.Malformed { at: 0 } }
+        return Value { kind: 2, real: v }
+    }
+    let shift = (8 - body.len()) * 8
+    Value { kind: 1, num: (raw << shift).to_i64() >> shift.to_i64() }
+}
+
+priv fn extract_record(encoding:u64, record: [u8], rid: i64, cols: Vec<Column>) -> Row fails { std.Malformed } {
+    extractTypedRecord(encoding,record,rid,cols,[])?
+}
+
+priv fn extractTypedRecord(encoding:u64, record:[u8], rid:i64, cols:Vec<Column>, floats:[bool]) -> Row fails {std.Malformed} {
+    let hp: u64 = 0
+    let h = read_var(record, mut hp)?
+    if h < hp || h > record.len() { fail std.Malformed { at: hp } }
+    let bp = h
+    let count = if cols.len() == 0 { 5u64 } else { cols.len() }
+    let cells=Vec.with_capacity<Value>(count)
+    let stored:u64=0
+    let legacy=false
+    for k in 0..count {
+        if !cols.is_empty() && cols[k].virtual {cells.push(Value {});continue}
+        if hp==h && !cols.is_empty() && k>0 {
+            // ALTER TABLE ADD COLUMN preserves older record payloads.
+            // Read absent fields from the schema until a row is rewritten.
+            if stored==0 { stored=k }
+            let col=cols[k]
+            if col.pk { fail std.Malformed {at:hp} }
+            let raw=try { sqlDefault(col,Session {})? } catch { Problem {} => { fail std.Malformed {at:hp} } }
+            let v=affinity(raw,col.decl)
+            if col.required && v.kind==0 { fail std.Malformed {at:hp} }
+            cells.push(v)
+            continue
+        }
+        // Most serial tags occupy one byte. Keep the header boundary
+        // independent of the body and use the full varint reader on spill.
+        if hp>=h {fail std.Malformed {at:hp}}
+        let tag=record[hp].to_u64()
+        if tag<128 {hp+=1} else {tag=read_var(record[0..h],mut hp)?}
+        let w=if tag<5 {tag} else {serial_width(tag)}
+        if w > record.len() - bp { fail std.Malformed { at: bp } }
+        let v=if tag==0 {Value {}}
+              else if tag==1 {Value {kind:1,num:(record[bp].to_u64()<<56).to_i64()>>56}}
+              else if tag==2 {Value {kind:1,num:(be(record,bp,2)<<48).to_i64()>>48}}
+              else {extract_value(encoding,record[bp..bp+w],tag)?}
+        if tag==1 && (v.num==0 || v.num==1) { legacy=true }
+        if cols.len() != 0 {
+            if cols[k].pk {
+                if tag != 0 { fail std.Malformed { at: hp } }
+                v.kind = 1
+                v.num = rid
+            } else if v.kind == 1 && (if floats.len()==cols.len() {floats[k]} else {real_decl(cols[k].decl)}) {
+                v.kind = 2
+                v.real = v.num.to_f64()
+                v.num = 0
+            } else if v.kind == 0 && cols[k].required {
+                fail std.Malformed { at: hp }
+            }
+        }
+        cells.push(v)
+        bp += w
+    }
+    if hp != h || bp != record.len() { fail std.Malformed { at: bp } }
+    Row { id: rid, cells: cells, stored:stored,legacy:legacy }
+}
+
+// A bitmap of page ownership prevents loops, aliasing and orphaned pages.
+priv fn claim_page(pageSize:u64, mut used: std.bytes.Bytes, page_no: u64) -> u64 fails { std.Malformed } {
+    if page_no < 1 || page_no > used.len() || used.byte(page_no - 1) != 0 {
+        fail std.Malformed { at: 0 }
+    }
+    used.set(page_no - 1, 1)
+    (page_no - 1) * pageSize
+}
+
+priv fn recover_record(encoding:u64, d: [u8], page: [u8], start: u64, limit: u64, n: u64, key: i64, cols: Vec<Column>, mut used: std.bytes.Bytes, indexPage:bool) -> Row fails { std.Malformed } {
+    let pageSize=page.len()
+    let local = payloadBytes(pageSize,n,indexPage)
+    if n > d.len() { fail std.Malformed { at: start } }
+    if local == n {
+        if start + n != limit { fail std.Malformed { at: start } }
+        return extract_record(encoding,page[start..limit], key, cols)?
+    }
+    if start + local + 4 != limit { fail std.Malformed { at: start } }
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(page[start..start + local])
+    let next = be(page, start + local, 4)
+    while buf.len() < n {
+        let p = claim_page(pageSize,mut used, next)?
+        let take = std.num.min(pageSize - 4, n - buf.len())
+        buf.push_bytes(d[p + 4..p + 4 + take])
+        next = be(d, p, 4)
+    }
+    if next != 0 { fail std.Malformed { at: start } }
+    extract_record(encoding,buf, key, cols)?
+}
+
+priv struct PageReview {
+    enabled:bool=false, message:str="", table:str=""
+}
+
+priv struct LeafRange {
+    bounded: bool = false, last: i64 = 0, depth:u64=0
+    checkRoot:u64=0, checkPage:u64=0, issue:str=""
+}
+
+priv struct PageCell {
+    key: i64, pos: u64, size: u64, spilled: bool
+}
+priv struct FreeBlock {
+    pos: u64, size: u64
+}
+
+// Validate that all live cells, free blocks and the fragment count account
+// for the cell content area exactly. Keep the cells in key order for edits.
+priv fn inspect_leaf(page: [u8], h: u64, mut cells: Vec<PageCell>, mut blocks: Vec<FreeBlock>) -> str fails { std.Malformed } {
+    let issue=""
+    inspectLeafLayout(page,h,mut cells,mut blocks,0,0,mut issue)?
+}
+
+// A nonzero root requests integrity diagnostics for an isolated read-only
+// walk. The normal decoder and every page editor use root zero.
+priv fn inspectLeafLayout(page:[u8],h:u64,mut cells:Vec<PageCell>,mut blocks:Vec<FreeBlock>,root:u64,number:u64,mut issue:str) -> str fails { std.Malformed } {
+    let pageSize=page.len()
+    let tableBranch=page[h]==5
+    let interior=page[h]==2 || tableBranch
+    let isIndex=page[h]==10 || page[h]==2
+    let header=if interior { h+12 } else { h+8 }
+    if page[h] != 13 && !isIndex && !tableBranch { return "unsupported b-tree page type" }
+    let count = be(page, h + 3, 2)
+    let top = contentTop(page,h)
+    if top < header + count * 2 || top > pageSize { return "invalid leaf cell area" }
+    let spans: Vec<(u64, u64)> = []
+    let free = be(page, h + 1, 2)
+    let unused=page[h+7].to_u64()
+    let end = top
+    while free != 0 {
+        if free <= end || free + 4 > pageSize { return "invalid freeblock offset" }
+        let size = be(page, free + 2, 2)
+        if size < 4 || free + size > pageSize { return "invalid freeblock size" }
+        unused+=size
+        spans.push((free, size))
+        blocks.push(FreeBlock { pos: free, size: size })
+        end = free + size
+        free = be(page, free, 2)
+    }
+    // Free-space accounting does not locate a record. In a read-only
+    // review, keep its diagnostic separate and still prove that each
+    // cell is bounded by the directory and disjoint from all other spans.
+    let first=top
+    if root!=0 && unused>pageSize-top && issue.is_empty() {
+        issue="*** in database main ***\nTree $root page $number: free space corruption"
+    }
+    // A reverse contiguous cell directory covers [top,pageSize)
+    // exactly once when its first end and last start hit the boundaries.
+    // Other layouts still require the full sorted interval sweep.
+    let before=cells.len()
+    let packed=root==0 && unused==0
+    let previous=pageSize
+    for i in 0..count {
+        let pos = be(page, header + i * 2, 2)
+        if root!=0 && (pos<top || pos>pageSize-4) {
+            if issue.is_empty() {
+                issue="*** in database main ***\nTree $root page $number cell $i: Offset $pos out of range $top..${pageSize-4}"
+            }
+            if pos<header+count*2 || pos>pageSize-4 {return "invalid cell offset"}
+            first=std.num.min(first,pos)
+        }
+        if pos < first || pos >= pageSize { return "invalid cell offset" }
+        let cursor = if interior { pos+4 } else { pos }
+        if tableBranch {
+            let key=read_var(page,mut cursor)?.to_i64()
+            if !cells.is_empty() && key<=cells[cells.len()-1].key { return "non-increasing table separators" }
+            let size=cursor-pos
+            if pos+size!=previous {packed=false}
+            previous=pos
+            cells.push(PageCell {key,pos,size,spilled:false})
+            continue
+        }
+        let n = read_var(page, mut cursor)?
+        let key = if isIndex { i.to_i64() } else { read_var(page, mut cursor)?.to_i64() }
+        if n == 0 { return "invalid record length" }
+        if i > 0 && key <= cells[i - 1].key { return "non-increasing rowids" }
+        let width = payloadBytes(pageSize,n,isIndex)
+        let size = cursor - pos + width + (if n == width { 0u64 } else { 4u64 })
+        if isIndex && size<4 { size=4 }
+        if pos + size > pageSize { return "truncated record" }
+        if pos+size!=previous {packed=false}
+        previous=pos
+        cells.push(PageCell { key: key, pos: pos, size: size, spilled: n != width })
+    }
+    if packed && previous==first {return ""}
+    for i in before..cells.len() {spans.push((cells[i].pos,cells[i].size))}
+    spans.sort_by { a, b => a.0.cmp(b.0) }
+    let fragments: u64 = 0
+    end = first
+    // Both ordinary rowid leaves and page one's schema leaf can reuse
+    // neighboring blocks, leaving adjacent fragments. Enforce the total
+    // reported in the header, independently of the size of one run.
+    let limit=if root!=0 {255u64} else if page[h]==13 {60u64} else {3u64}
+    for span in spans {
+        if span.0 < end || span.0 > end + limit { return "overlap or gap in page cells" }
+        fragments += span.0 - end
+        end = span.0 + span.1
+    }
+    if end>pageSize || end+limit<pageSize {return "incorrect page fragment count"}
+    let actual=fragments+pageSize-end
+    let claimed=page[h+7].to_u64()
+    if root!=0 {
+        if actual>255 {return "incorrect page fragment count"}
+        if actual!=claimed && issue.is_empty() {
+            issue="*** in database main ***\nFragmentation of $actual bytes reported as $claimed on page $number"
+        }
+    } else if actual!=claimed || claimed>60 {
+        return "incorrect page fragment count"
+    }
+    ""
+}
+
+priv fn extract_leaf(encoding:u64, d: [u8], page: [u8], h: u64, cols: Vec<Column>, mut rows: Vec<Row>, mut used: std.bytes.Bytes, mut keys: LeafRange) -> str fails { std.Malformed } {
+    if h==0 && !cols.is_empty() && page[0]==13 && page[7]==0 && be(page,1,2)==0 {
+        let start=rows.len()
+        if readPackedLeaf(encoding,page,cols,mut rows,mut keys,false)? {return ""}
+        // The layout can turn out to be mixed after an ordered prefix.
+        // Leave the general decoder exactly its original row vector.
+        while rows.len()>start {let _=rows.pop() ?? emptyRow()}
+    }
+    let cells: Vec<PageCell> = []
+    let blocks: Vec<FreeBlock> = []
+    let error = inspectLeafLayout(page,h,mut cells,mut blocks,keys.checkRoot,keys.checkPage,mut keys.issue)?
+    if error != "" { return error }
+    if cells.len() > 0 {
+        if keys.bounded && cells[0].key <= keys.last { return "child key ranges overlap" }
+        keys.last = cells[cells.len() - 1].key
+        keys.bounded = true
+    }
+    // Visit cells from the end of the page to reproduce insertion order.
+    cells.sort_by { a, b => b.pos.cmp(a.pos) }
+    for cell in cells {
+        let cursor = cell.pos
+        let n = read_var(page, mut cursor)?
+        let key = read_var(page, mut cursor)?.to_i64()
+        rows.push(recover_record(encoding,d, page, cursor, cell.pos + cell.size, n, key, cols, mut used,false)?)
+    }
+    ""
+}
+
+priv fn extract_tree(encoding:u64, d:[u8], page:[u8], cols:Vec<Column>, mut rows:Vec<Row>, mut used:std.bytes.Bytes,checkRoot:u64,mut review:PageReview) -> str fails { std.Malformed } {
+    let keys=LeafRange {checkRoot,checkPage:checkRoot}
+    let h=if cols.is_empty() {100u64} else {0u64}
+    let error=extractBranch(encoding,d,page,h,cols,mut rows,mut used,mut keys,1)?
+    if checkRoot!=0 && !keys.issue.is_empty() && review.message.is_empty() {review.message=keys.issue}
+    error
+}
+priv fn extractBranch(encoding:u64, d:[u8], page:[u8], h:u64, cols:Vec<Column>, mut rows:Vec<Row>, mut used:std.bytes.Bytes, mut keys:LeafRange, depth:u64) -> str fails { std.Malformed } {
+    let pageSize=page.len()
+    if depth>16 { return "excessive table depth" }
+    if page[h]==13 {
+        if keys.depth!=0 && keys.depth!=depth { return "uneven table leaf depth" }
+        keys.depth=depth
+        return extract_leaf(encoding,d,page,h,cols,mut rows,mut used,mut keys)?
+    }
+    if page[h]!=5 { return "unsupported table root" }
+    let entries:Vec<PageCell> = []
+    let blocks:Vec<FreeBlock> = []
+    let error=inspect_leaf(page,h,mut entries,mut blocks)?
+    if error!="" { return error }
+    let count=entries.len()
+    if count==0 && h==0 { return "empty interior table page" }
+    for i in 0..count+1 {
+        let slot=if i==count { h+8 } else { entries[i].pos }
+        let start=claim_page(pageSize,mut used,be(page,slot,4))?
+        let prior=rows.len()
+        keys.checkPage=start/pageSize+1
+        let msg=extractBranch(encoding,d,d[start..start+pageSize],0,cols,mut rows,mut used,mut keys,depth+1)?
+        if msg!="" { return msg }
+        if rows.len()==prior { return "empty table child" }
+        if i<count {
+            if keys.last>entries[i].key { return "invalid table separator" }
+            keys.last=entries[i].key
+        }
+    }
+    ""
+}
+
+priv fn load_pages(d: [u8], mut db: Database, points:Vec<Cursor>) -> str fails { std.Malformed, std.NotFound } {
+    let used=std.bytes.Bytes.new()
+    let err=loadCatalog(d,mut db,mut used,!points.is_empty())?
+    if err!="" {return err}
+    if !points.is_empty() && !pointPopulate(d,points,mut db,mut used)? {return "use full decoder"}
+    ""
+}
+
+priv fn loadCatalog(d:[u8],mut db:Database,mut used:std.bytes.Bytes,sparse:bool)->str fails {std.Malformed,std.NotFound} {
+    let review=PageReview {}
+    inspectCatalog(d,mut db,mut used,sparse,mut review)?
+}
+priv fn inspectCatalog(d:[u8],mut db:Database,mut used:std.bytes.Bytes,sparse:bool,mut review:PageReview)->str fails {std.Malformed,std.NotFound} {
+    inspectCatalogExtent(d,d.len(),mut db,mut used,sparse,mut review)?
+}
+// A bounded point read supplies only pages 1 and 2. Check the header
+// against the locked file extent, but constrain every access and claim
+// to the actual prefix. A catalog with child or overflow pages is out.
+priv fn inspectCatalogExtent(d:[u8],extent:u64,mut db:Database,mut used:std.bytes.Bytes,sparse:bool,mut review:PageReview)->str fails {std.Malformed,std.NotFound} {
+    if d.len() == 0 { return "" }
+    if d.len()<512 { return "file is not a supported SQLite database" }
+    let raw=be(d,16,2)
+    let pageSize=if raw==1 {65536u64} else {raw}
+    if !validPageWidth(pageSize) { return "invalid database page size" }
+    db.pageSize=pageSize
+    if d.len() < pageSize || d.len() % pageSize != 0 || !std.bytes.eq(d[0..15], "SQLite format 3") || d[15] != 0 {
+        return "file is not a supported SQLite database"
+    }
+    let version=be(d,18,2)
+    if (version!=257 && version!=514) || be(d,20,4)!=0x00402020 {
+        return "unsupported database file versions or reserved bytes"
+    }
+    db.wal=version==514
+    db.changes = be(d, 24, 4)
+    db.cookie = be(d, 40, 4)
+    if extent!=d.len() && (!sparse || extent<d.len() || extent%pageSize!=0 || d.len()!=pageSize*2 ||
+        d[100]!=13 || be(d,103,2)!=1 || be(d,32,8)!=0) {return "use full decoder"}
+    if be(d, 28, 4) != extent / pageSize || be(d, 92, 4) != db.changes {
+        return "inconsistent database header"
+    }
+    let empty = d.len() == pageSize && be(d,44,4)==0 && be(d,103,2)==0
+    let encoding=if empty && be(d,56,4)==0 {1u64} else {be(d,56,4)}
+    if (!empty && be(d,44,4)!=4 && !(be(d,44,4)==0 && d.len()==pageSize)) || encoding<1 || encoding>3 {
+        return "unsupported text encoding or schema format"
+    }
+    db.encoding=encoding
+    if be(d,48,4)!=0 || be(d,64,4)>1 || (be(d,52,4)==0 && be(d,64,4)!=0) {return "unsupported cache or vacuum metadata"}
+    if be(d,52,4)!=0 {db.autoVac=1+be(d,64,4)}
+    if sparse && (db.wal || db.autoVac!=0 || empty) {return "use full decoder"}
+    db.blankFormat=empty
+    db.headerEncoding=be(d,56,4)
+    for pos in 72..92 { if d[pos]!=0 { return "unsupported database metadata" } }
+    db.userver=be(d,60,4)
+    db.appid=be(d,68,4)
+    let catalogRows:Vec<Row> = []
+    used=std.bytes.Bytes.zeroed(d.len()/pageSize)
+    used.set(0,1)
+    if db.autoVac!=0 {
+        for j in 1..used.len() {if reservedFrame(pageSize,j+1) {used.set(j,1)}}
+    }
+    let status=extract_tree(encoding,d,d[0..pageSize],[],mut catalogRows,mut used,0,mut review)?
+    if status!="" { return status }
+    catalogRows.sort_by { a,b => a.id.cmp(b.id) }
+    for row in catalogRows {
+        let c=row.cells
+        if row.id<=0 || c[0].kind!=3 || c[1].kind!=3 || c[2].kind!=3 || c[3].kind!=1 ||
+            (c[4].kind!=3 && c[4].kind!=0) { return "invalid schema entry" }
+        let kind=c[0].text
+        let root=c[3].num.to_u64()
+        if kind=="table" {
+            if c[1].text!=c[2].text || c[4].kind!=3 { return "invalid table entry" }
+            let n=db.tables.len()
+            let prior=db.objects.len()
+            let msg=schema(c[4].text,mut db)
+            if msg!="" { return msg }
+            if db.tables.len()!=n+1 || db.tables[n].name!=c[1].text || db.tables[n].cols.len()==0 {
+                return "schema table name or shape mismatch"
+            }
+            for j in prior..db.objects.len() { db.objects[j].seq=0; db.objects[j].root=0 }
+            let t=db.tables.pop()?
+            t.root=root
+            t.seq=row.id.to_u64()
+            t.sql=c[4].text.clone()
+            let result=if sparse {
+                if t.without {return "use full decoder"}
+                let _=claim_page(pageSize,mut used,root)?
+                ""
+            } else if t.without {
+                readPrimary(encoding,pageSize,d,mut t,mut used)?
+            } else {
+                let base=claim_page(pageSize,mut used,root)?
+                extract_tree(encoding,d,d[base..base+pageSize],t.cols,mut t.rows,mut used,if review.enabled {root} else {0u64},mut review)?
+            }
+            if review.enabled && review.table.is_empty() && !review.message.is_empty() {review.table=t.name.clone()}
+            if result!="" { return result }
+            let restored=restoreVirtual(mut t)
+            if restored!="" {return restored}
+            db.tables.push(t)
+            continue
+        }
+        let at=db.objects.len()
+        if c[4].kind==0 {
+            if kind!="index" { return "missing schema definition" }
+            for j in 0..db.objects.len() {
+                let implicit=db.objects[j]
+                if implicit.name==c[1].text && implicit.sql=="" && implicit.seq==0 { at=j; break }
+            }
+        } else {
+            if kind!="index" && kind!="view" && kind!="trigger" { return "unsupported schema object" }
+            let msg=schemaObject(kind,c[4].text,mut db)
+            if msg!="" { return msg }
+            if db.objects.len()!=at+1 { return "schema object count mismatch" }
+        }
+        if at>=db.objects.len() || db.objects[at].kind!=kind || db.objects[at].name!=c[1].text ||
+            db.objects[at].tbl!=c[2].text { return "schema object name mismatch" }
+        db.objects[at].root=root
+        db.objects[at].seq=row.id.to_u64()
+        db.objects[at].legacy=row.legacy
+        db.objects[at].sql=c[4].text.clone()
+        if kind=="index" {
+            let ti=tableIndex(db,c[2].text)
+            if ti>=db.tables.len() { return "index table missing" }
+            if sparse {
+                let _=claim_page(pageSize,mut used,root)?
+                continue
+            }
+            let physical:Vec<i64> = []
+            let msg=if derivedIndex(db.objects[at]) {
+                let viewTable=try {indexTable(db.objects[at],db.tables[ti])?} catch {Problem {message,..} => {return message}}
+                inspectIndex(encoding,pageSize,d,db.objects[at],viewTable,mut used,mut physical)?
+            } else {inspectIndex(encoding,pageSize,d,db.objects[at],db.tables[ti],mut used,mut physical)?}
+            if msg!="" { return msg }
+            db.objects[at].physical=physical
+        } else if root!=0 { return "unexpected schema root" }
+    }
+    for obj in db.objects { if obj.seq==0 { return "missing automatic index" } }
+    if sparse {
+        let freeError=readFreelist(d,pageSize,mut db,mut used)?
+        if freeError!="" {return freeError}
+        db.pages=d.len()/pageSize
+        return ""
+    }
+    let valid=try { checkIndexes(db)?; true } catch { Problem {} => false }
+    if !valid { return "inconsistent unique index" }
+    let freeError=readFreelist(d,pageSize,mut db,mut used)?
+    if freeError!="" {return freeError}
+    for i in 0..used.len() { if used.byte(i)!=1 { return "unclaimed database page" } }
+    if db.autoVac!=0 && !(verifyVacuumMap(db,d) ?? false) {return "inconsistent pointer map"}
+    db.pages=d.len()/pageSize
+    ""
+}
+
+pub fn decode(data: [u8], mut db: Database) -> str {
+    let tmp = Database { tables: [] }
+    let error = try { load_pages(data, mut tmp, [])? } catch {
+        std.Malformed {} => "malformed database record",
+        std.NotFound {} => "missing schema table"
+    }
+    if error != "" { return error }
+    db = tmp
+    ""
+}
+
+// Preserve layout for ordinary edits to a single leaf. We always construct a
+// packed reference page first, so a change requiring rebalancing can use it.
+priv struct PageEdit {
+    extra:u64=0, rebalancing:bool=false
+    wipe:bool=false
+    entries: Vec<PageCell>, free: Vec<FreeBlock>, top: u64, fragments: u64, h:u64=0
+}
+
+priv fn sync_leaf(mut page: std.bytes.Bytes, state: PageEdit) {
+    let count = state.entries.len()
+    let head = if state.free.len() == 0 { 0u64 } else { state.free[0].pos }
+    page.put_u16_be(state.h+1, head.to_u16())
+    page.put_u16_be(state.h+3, count.to_u16())
+    page.put_u16_be(state.h+5, state.top.to_u16())
+    page.set(state.h+7, state.fragments.to_u8())
+    for i in 0..count {
+        page.put_u16_be(state.h + 8 + state.extra + 2 * i, state.entries[i].pos.to_u16())
+    }
+    for i in 0..state.free.len() {
+        let block = state.free[i]
+        let next = if i + 1 == state.free.len() { 0u64 } else { state.free[i + 1].pos }
+        page.put_u16_be(block.pos, next.to_u16())
+        page.put_u16_be(block.pos + 2, block.size.to_u16())
+    }
+}
+
+priv fn free_cell(mut page: std.bytes.Bytes, mut state: PageEdit, i: u64) -> bool fails { std.NotFound } {
+    let old = state.entries.remove(i)?
+    let a = old.pos
+    let b = a + old.size
+    let remaining: Vec<FreeBlock> = []
+    for block in state.free {
+        let end = block.pos + block.size
+        if end <= a && end + 3 >= a {
+            if state.fragments < a - end { return false }
+            state.fragments -= a - end
+            a = block.pos
+        } else if block.pos >= b && block.pos <= b + 3 {
+            if state.fragments < block.pos - b { return false }
+            state.fragments -= block.pos - b
+            b = end
+        } else {
+            remaining.push(FreeBlock { pos: block.pos, size: block.size })
+        }
+    }
+    if state.wipe {for k in a..b {page.set(k,0)}}
+    if a == state.top {
+        state.top = b
+    } else {
+        remaining.push(FreeBlock { pos: a, size: b - a })
+        remaining.sort_by { x, y => x.pos.cmp(y.pos) }
+    }
+    state.free = remaining
+    sync_leaf(mut page, state)
+    true
+}
+
+// If the directory and free blocks leave enough bytes in aggregate,
+// consolidate the current records first and insert the pending one last.
+priv fn compactForInsert(mut page:std.bytes.Bytes, mut state:PageEdit, need:u64) -> bool {
+    if state.rebalancing {return false}
+    let used=need
+    for cell in state.entries {
+        if cell.spilled {return false}
+        used+=cell.size
+    }
+    if used>page.len() {return false}
+    let snapshot=std.bytes.Bytes.new()
+    snapshot.push_bytes(page)
+    let top=page.len()
+    if state.free.len()<=2 && state.fragments<=4 && used+state.fragments<=page.len() {
+        // With only one or two holes, sliding the contiguous sections
+        // upward retains physical order, including out-of-order inserts.
+        top=state.top
+        for block in state.free {top+=block.size}
+        // Slide the original spans, including the fragment bytes between
+        // live cells. Copying just the records changes unused bytes.
+        let begin=state.top
+        let delta=top-state.top
+        for block in state.free {
+            if block.pos>begin {page.copy_from_slice(begin+delta,snapshot,begin,block.pos-begin)}
+            begin=block.pos+block.size
+            delta-=block.size
+        }
+        for c in mut state.entries {
+            let at=c.pos
+            for block in state.free {if block.pos>c.pos {at+=block.size}}
+            if at!=c.pos {
+                c.pos=at
+            }
+        }
+    } else {
+        for c in mut state.entries {
+            top-=c.size
+            page.copy_from_slice(top,snapshot,c.pos,c.size)
+            c.pos=top
+        }
+        state.fragments=0
+    }
+    for j in state.h+8+state.extra+state.entries.len()*2..top {page.set(j,0)}
+    state.top=top
+    state.free.clear()
+    true
+}
+
+priv fn add_cell(mut page: std.bytes.Bytes, mut state: PageEdit, packed: [u8], want: PageCell) -> bool fails { std.NotFound } {
+    insertPageCell(mut page,mut state,packed,want,false)?
+}
+
+// A live leaf already maintains a strictly ordered rowid directory. Insert
+// at its lower bound without sorting the entire set after every row.
+fn insertOrderedCell(mut entries:Vec<PageCell>,cell:PageCell) -> u64 {
+    let count=entries.len()
+    let low:u64=0
+    let high=count
+    if count!=0 && entries[count-1].key<cell.key {low=count}
+    while low<high {
+        let middle=(low+high)/2
+        if entries[middle].key<cell.key {low=middle+1} else {high=middle}
+    }
+    entries.push(cell.clone())
+    let i=count
+    while i>low {
+        entries[i]=entries[i-1].clone()
+        i-=1
+    }
+    if low<count {entries[low]=cell.clone()}
+    low
+}
+
+fn insertPageCell(mut page: std.bytes.Bytes, mut state: PageEdit, packed: [u8], want: PageCell,ordered:bool) -> bool fails { std.NotFound } {
+    let floor = state.h + 8 + state.extra + 2 * (state.entries.len() + 1)
+    let compact=ordered && !state.rebalancing && state.free.is_empty() && state.top>=floor+want.size
+    if state.top<floor && !compactForInsert(mut page,mut state,floor+want.size) {return false}
+    let at: u64 = 0
+    for i in 0..state.free.len() {
+        let size = state.free[i].size
+        if size >= want.size {
+            let spare = size - want.size
+            at = state.free[i].pos
+            if spare < 4 {
+                if state.fragments + spare > 60 { return false }
+                state.fragments += spare
+                let _ = state.free.remove(i)?
+            } else {
+                at += spare
+                state.free[i].size = spare
+            }
+            break
+        }
+    }
+    if at == 0 {
+        if state.top<floor+want.size && !compactForInsert(mut page,mut state,floor+want.size) {return false}
+        state.top -= want.size
+        at = state.top
+    }
+    let cell=PageCell {key:want.key,pos:at,size:want.size,spilled:want.spilled}
+    let index:u64=0
+    if ordered {index=insertOrderedCell(mut state.entries,cell)}
+    else {
+        state.entries.push(cell)
+        state.entries.sort_by {a,b=>a.key.cmp(b.key)}
+    }
+    page.copy_from_slice(at, packed, want.pos, want.size)
+    if compact {
+        let pos=state.h+8+state.extra+2*index
+        if pos<floor-2 {page.copy_within(pos+2,pos,floor-2-pos)}
+        page.put_u16_be(pos,at.to_u16())
+        page.put_u16_be(state.h+3,state.entries.len().to_u16())
+        page.put_u16_be(state.h+5,state.top.to_u16())
+    } else {sync_leaf(mut page, state)}
+    true
+}
+
+priv fn locate_cell(cells: Vec<PageCell>, key: i64) -> u64 {
+    let low: u64 = 0
+    let high = cells.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if cells[mid].key < key { low = mid + 1 } else { high = mid }
+    }
+    if low < cells.len() && cells[low].key == key { low } else { cells.len() }
+}
+
+priv fn edit_leaf(old:[u8], packed:[u8], mut page:std.bytes.Bytes, h:u64, rank:Vec<i64>, reserved:Vec<i64>, ids:Vec<i64>,wipe:bool) -> bool fails { std.Malformed, std.NotFound } {
+    editLeafRows(old,packed,mut page,h,rank,reserved,ids,wipe,false)?
+}
+priv fn editLeafRows(old:[u8], packed:[u8], mut page:std.bytes.Bytes, h:u64, rank:Vec<i64>, reserved:Vec<i64>, ids:Vec<i64>,wipe:bool,individual:bool) -> bool fails { std.Malformed, std.NotFound } {
+    editLeafRecords(old,packed,mut page,h,rank,reserved,ids,wipe,individual,false)?
+}
+priv fn editLeafRecords(old:[u8], packed:[u8], mut page:std.bytes.Bytes, h:u64, rank:Vec<i64>, reserved:Vec<i64>, ids:Vec<i64>,wipe:bool,individual:bool,primary:bool) -> bool fails { std.Malformed, std.NotFound } {
+    let pageSize=old.len()
+    if old[h]!=packed[h] || (old[h]!=13 && old[h]!=10) { return false }
+    let state=PageEdit {wipe,entries:[],free:[],top:contentTop(old,h),fragments:old[h+7].to_u64(),h:h}
+    let wanted: Vec<PageCell> = []
+    let blocks: Vec<FreeBlock> = []
+    if inspect_leaf(old,h,mut state.entries,mut state.free)?!="" { return false }
+    if inspect_leaf(packed,h,mut wanted,mut blocks)?!="" { return false }
+    // Overflow links are part of the local cell. The full packer has
+    // already allocated those pages, so copying this prefix is safe.
+    // The branch-edit path only calls here with unspilled candidates.
+    page.push_bytes(old)
+    if h>0 { page.copy_from_slice(0,packed,0,h) }
+    if wanted.len()==0 && h==0 && individual {
+        // A DELETE that visits rows shifts the pointer array after every
+        // removal. Its unused bytes differ from a b-tree clear.
+        if old[h]==10 && ids.len()==state.entries.len() {
+            let order:Vec<(i64,i64)> = []
+            for j in 0..ids.len() {order.push((ids[j],j.to_i64()))}
+            order.sort_by {a,b=>a.0.cmp(b.0)}
+            for pair in order {
+                let at=locate_cell(state.entries,pair.1)
+                if at>=state.entries.len() || !free_cell(mut page,mut state,at)? {return false}
+            }
+        } else {
+            while !state.entries.is_empty() {
+                if !free_cell(mut page,mut state,0)? {return false}
+            }
+        }
+        return true
+    }
+    if wanted.len()==0 && h==0 {
+        if wipe {for k in 8..pageSize {page.set(k,0)}}
+        page_start(pageSize,mut page,0,old[0])
+        return true
+    }
+    if old[h]==10 {
+        if rank.len()!=state.entries.len() { return false }
+        // A multi-row UPDATE replaces each index entry before advancing
+        // to the next table row. Consecutive changes can reuse free space.
+        let z:u64=0
+        let changed:Vec<(i64,i64)> = []
+        for k in 0..rank.len() {
+            let r=rank[k]
+            if r<0 {
+                if !free_cell(mut page,mut state,z)? { return false }
+                continue
+            }
+            if r.to_u64()>=wanted.len() { return false }
+            let src=state.entries[z]
+            let dest=wanted[r.to_u64()]
+            // Stable WITHOUT ROWID records are table payloads. Leave equal-sized
+            // cells in their current slots for the overwrite pass below. A secondary
+            // index still releases and reinserts each changed key.
+            let keep=primary && !src.spilled && !dest.spilled
+            if src.size!=dest.size || (!keep && !std.bytes.eq(old[src.pos..src.pos+src.size],packed[dest.pos..dest.pos+dest.size])) {
+                let key=if k<ids.len() {ids[k]} else {k.to_i64()}
+                changed.push((key,r))
+            }
+            state.entries[z].key=r
+            z+=1
+        }
+        state.entries.sort_by { a,b => a.key.cmp(b.key) }
+        changed.sort_by { a,b => a.0.cmp(b.0) }
+        sync_leaf(mut page,state)
+        for item in changed {
+            let at=locate_cell(state.entries,item.1)
+            if at>=state.entries.len() || !free_cell(mut page,mut state,at)? { return false }
+            if !add_cell(mut page,mut state,packed,wanted[item.1.to_u64()])? { return false }
+        }
+    }
+    let i: u64 = 0
+    while i < state.entries.len() {
+        let n = locate_cell(wanted, state.entries[i].key)
+        if n == wanted.len() {
+            if !free_cell(mut page, mut state, i)? { return false }
+        } else {
+            let cur = state.entries[i]
+            let target = wanted[n]
+            if cur.size == target.size {
+                page.copy_from_slice(cur.pos, packed, target.pos, target.size)
+            } else {
+                if !free_cell(mut page, mut state, i)? { return false }
+                if !add_cell(mut page, mut state, packed, target)? { return false }
+            }
+            i += 1
+        }
+    }
+    let order: Vec<(u64, u64)> = []
+    for j in 0..wanted.len() {
+        if locate_cell(state.entries, wanted[j].key) == state.entries.len() {
+            order.push((wanted[j].pos, j))
+        }
+    }
+    order.sort_by { a, b => b.0.cmp(a.0) }
+    // A table's reservation is live only while its implicit indexes
+    // are being inserted. A second table created by the same statement
+    // (for example sqlite_sequence) reserves its slot after the first
+    // definition has replaced its placeholder and released that space.
+    let next:u64=0
+    let holding=false
+    for item in order {
+        let target=wanted[item.1]
+        if !holding && next<reserved.len() && target.key>=reserved[next] {
+            let id=reserved[next]
+            let temp=std.bytes.Bytes.new()
+            put_var(mut temp,6)
+            put_var(mut temp,id.to_u64())
+            temp.push_byte(6)
+            temp.resize(temp.len()+5,0)
+            let hold=PageCell {key:id,pos:0,size:temp.len(),spilled:false}
+            if !add_cell(mut page,mut state,temp,hold)? {return false}
+            holding=true
+        }
+        if holding && target.key==reserved[next] {holding=false;next+=1}
+        let z=locate_cell(state.entries,target.key)
+        if z<state.entries.len() && !free_cell(mut page,mut state,z)? { return false }
+        if !add_cell(mut page,mut state,packed,target)? { return false }
+    }
+
+    // Only keep the edit if every cell still matches the canonical encoding.
+    let actual: Vec<PageCell> = []
+    if inspect_leaf(page, h, mut actual, mut blocks)? != "" || actual.len() != wanted.len() { return false }
+    for j in 0..actual.len() {
+        let a = actual[j]
+        let b = wanted[j]
+        if a.key != b.key || a.size != b.size { return false }
+        if !std.bytes.eq(page.view_range(a.pos, a.pos + a.size), packed[b.pos..b.pos + b.size]) { return false }
+    }
+    true
+}
+
+// A trigger can rewrite the same primary record several times. Released
+// bytes come from the version immediately before each resize, not from
+// the pre-statement image. Replay only on a stable, local primary leaf.
+priv fn replayPrimaryWrites(old:[u8],packed:[u8],mut page:std.bytes.Bytes,t:Table,encoding:u64,wipe:bool) -> bool fails {std.Malformed,std.NotFound} {
+    if old[0]!=10 || packed[0]!=10 || old.len()!=packed.len() {return false}
+    let state=PageEdit {wipe,entries:[],free:[],top:contentTop(old,0),fragments:old[7].to_u64(),h:0}
+    let wanted:Vec<PageCell> = []
+    let blocks:Vec<FreeBlock> = []
+    if inspect_leaf(old,0,mut state.entries,mut state.free)?!="" ||
+       inspect_leaf(packed,0,mut wanted,mut blocks)?!="" ||
+       state.entries.len()!=t.rows.len() || wanted.len()!=t.rows.len() {return false}
+    for c in state.entries {if c.spilled {return false}}
+    for c in wanted {if c.spilled {return false}}
+    let sorted=storageSorted(encoding,t.primary,t)
+    let slots=Map.new<i64,u64>()
+    for i in 0..sorted.len() {slots.insert(t.rows[sorted[i]].id,i)}
+    let key=storageKey(t.primary,t)
+    let edits=Table {name:"",sql:"",cols:t.cols.clone(),rows:t.replacementRows.clone(),without:true}
+    let data=std.bytes.Bytes.new()
+    page.push_bytes(old)
+    for i in 0..edits.rows.len() {
+        let at=slots.get(edits.rows[i].id) ?? sorted.len()
+        if at>=sorted.len() || !sameIndexKey(t.primary,t.rows[sorted[at]],edits.rows[i]) {return false}
+        if packIndexCell(encoding,mut data,key,edits,i)!="" {return false}
+        let pos:u64=0
+        let n=read_var(data,mut pos)?
+        if payloadBytes(old.len(),n,true)!=n || data.len()<4 {return false}
+        let c=state.entries[at]
+        if c.size==data.len() {
+            page.copy_from_slice(c.pos,data,0,c.size)
+        } else {
+            let next=PageCell {key:at.to_i64(),pos:0,size:data.len(),spilled:false}
+            if !free_cell(mut page,mut state,at)? || !add_cell(mut page,mut state,data,next)? {return false}
+        }
+    }
+    let actual:Vec<PageCell> = []
+    if inspect_leaf(page,0,mut actual,mut blocks)?!="" || actual.len()!=wanted.len() {return false}
+    for i in 0..actual.len() {
+        let a=actual[i]
+        let b=wanted[i]
+        if a.size!=b.size || !std.bytes.eq(page.view_range(a.pos,a.pos+a.size),packed[b.pos..b.pos+b.size]) {return false}
+    }
+    true
+}
+
+pub fn encode_again(db: Database, prior: [u8], mut dst: std.bytes.Bytes) -> str {
+    let candidate=db.clone()
+    encodeEdit(mut candidate,prior,mut dst)
+}
+fn encodeEdit(mut db: Database, prior: [u8], mut dst: std.bytes.Bytes) -> str {
+    if prior.is_empty() && firstTableImage(db,mut dst) {return ""}
+    let status=encodeOrdered(mut db,prior,mut dst)
+    for t in mut db.tables {t.individualDelete=false;t.replacementRows=[];t.keyEdits=[];t.rewriteKeys=false}
+    status
+}
+// Flush pending inserts before a conflicting REPLACE frees their cells.
+// The intermediate images never escape the statement or advance counters.
+fn encodeOrdered(mut db:Database,prior:[u8],mut dst:std.bytes.Bytes) -> str {
+    for k in 0..db.tables.len() {
+        if db.tables[k].without || db.tables[k].replacementRows.is_empty() {continue}
+        let stage=Database {tables:[]}
+        let msg=decode(prior,mut stage)
+        if msg!="" {return msg}
+        let i=tableIndex(stage,db.tables[k].name)
+        if i>=stage.tables.len() {break}
+        stage.clearMode=db.clearMode
+        // A decoded database image has no connection-level pager flags.
+        // Every intermediate replacement must use the caller's pager.
+        stage.memoryJournal=db.memoryJournal
+        let image=std.bytes.Bytes.new()
+        image.push_bytes(prior)
+        let changed=false
+        let unique=false
+        for o in stage.objects {if o.kind=="index" && o.unique && same(o.tbl,stage.tables[i].name) {unique=true;break}}
+        for row in db.tables[k].replacementRows {
+            let n=stage.tables[i].rows.len()
+            let idx=try {let (hit,_,_)=conflicting(stage.tables[i],row,stage.objects,n)?;hit} catch {_=>{return "invalid replacement key"}}
+            if idx<n && changed {
+                let frame=std.bytes.Bytes.new()
+                let err=encodeEditStep(mut stage,image.view_of(),mut frame)
+                if err!="" {return err}
+                image=frame
+                // The next conflict sees the preceding frame's size,
+                // including pages allocated from its freelist.
+                stage.pages=image.len()/stage.pageSize
+            }
+            let hit=idx
+            let root=(stage.tables[i].root-1)*stage.pageSize
+            let leaf=std.bytes.Bytes.new()
+            while hit<stage.tables[i].rows.len() {
+                let removed=stage.tables[i].rows.remove(hit) ?? emptyRow()
+                let next=try {let (found,_,_)=conflicting(stage.tables[i],row,stage.objects,stage.tables[i].rows.len())?;found} catch {_=>{return "invalid replacement key"}}
+                let more=next<stage.tables[i].rows.len()
+                if more && removed.id==row.id && image.byte(root)==13 {
+                    // A primary-key conflict releases its secondary index
+                    // entries immediately. The table cell remains in place
+                    // until the conflicting UNIQUE rows have been removed.
+                    leaf.push_bytes(image.view_range(root,root+stage.pageSize))
+                }
+                if more || stage.tables[i].rows.len()+1<n || (unique && image.byte(root)==5) {
+                    let frame=std.bytes.Bytes.new()
+                    let err=encodeEditStep(mut stage,image.view_of(),mut frame)
+                    if err!="" {return err}
+                    image=frame
+                    stage.pages=image.len()/stage.pageSize
+                }
+                hit=next
+            }
+            if !leaf.is_empty() && image.byte(root)==13 {
+                let updated=std.bytes.Bytes.new()
+                let target=image.view_range(root,root+stage.pageSize)
+                if edit_leaf(leaf,target,mut updated,0,[],[],[],db.clearMode!=0) ?? false {
+                    image.copy_from_slice(root,updated,0,stage.pageSize)
+                }
+            }
+            stage.tables[i].rows.push(row.clone())
+            changed=true
+        }
+        // Intermediate statements only stage row edits. Carry forward
+        // their physical page ownership, leaving SQL state and counters
+        // on the final candidate. The original list may now contain live
+        // overflow pages and must not be interpreted as dropped roots.
+        db.pages=stage.pages
+        db.freepages=stage.freepages
+        db.trunkOffsets=stage.trunkOffsets
+        let result=encodeEditStep(mut db,image.view_of(),mut dst)
+        if result=="" && db.clearMode!=1 {
+            // A page allocated and released in a single statement never
+            // reaches the file as a dirty freelist leaf. Retain the old
+            // file contents, or zeroes for pages past the prior file end.
+            let width=db.pageSize
+            let group:u64=0
+            let empty=std.bytes.Bytes.zeroed(width)
+            for j in 1..db.freepages.len() {
+                if group<db.trunkOffsets.len() && db.trunkOffsets[group]==j {
+                    group+=1
+                    continue
+                }
+                let base=(db.freepages[j]-1)*width
+                if base<prior.len() {dst.copy_from_slice(base,prior,base,width)}
+                else {dst.copy_from_slice(base,empty,0,width)}
+            }
+        }
+        return result
+    }
+    encodeEditStep(mut db,prior,mut dst)
+}
+// Repacking a catalog can recreate the original leaf promotion using
+// today's row contents. SQLite leaves the old gap in an untouched branch
+// alone. Keep it only when the header, directory and all packed separators
+// (including child page numbers) are identical, and no records changed.
+fn preserveBranchGap(old:[u8],next:[u8],a:Table,b:Table) -> bool {
+    if old.len()!=next.len() || old.len()<512 || old[0]!=5 || next[0]!=5 ||
+        be(old,1,2)!=0 || old[7]!=0 {return false}
+    let end=12+2*be(old,3,2)
+    let top=be(old,5,2)
+    if top<=end || top>=old.len() {return false}
+    for i in 0..end {if old[i]!=next[i] {return false}}
+    for i in top..old.len() {if old[i]!=next[i] {return false}}
+    sameSchemaStorage(a,b)
+}
+
+fn encodeEditStep(mut db: Database, prior: [u8], mut dst: std.bytes.Bytes) -> str {
+    let pageSize=db.pageSize
+    let encoding=db.encoding
+    if prior.len() == 0 { return encode(db, mut dst) }
+    let old = Database { tables: [] }
+    let error = decode(prior, mut old)
+    if error != "" { return error }
+    // The decoder visits physical slots. A just-committed split kept
+    // its live row directory in key order. Align only an ordered prefix
+    // before comparing every stored field for a follow-up edit or DDL.
+    if old.freepages.len()==1 && old.freepages[0]==prior.len()/pageSize && old.tables.len()==1 &&
+       old.objects.is_empty() && !old.tables[0].without && !db.tables.is_empty() &&
+       old.tables[0].root==db.tables[0].root && old.tables[0].sql==db.tables[0].sql &&
+       old.tables[0].rows.len()>1 && db.tables[0].rows.len()>=old.tables[0].rows.len() {
+        let ordered=true
+        for k in 1..old.tables[0].rows.len() {
+            if db.tables[0].rows[k-1].id>=db.tables[0].rows[k].id {ordered=false;break}
+        }
+        if ordered {old.tables[0].rows.sort_by {a,b=>a.id.cmp(b.id)}}
+    }
+    let normalize=normalizeColumnEdit(old,mut db)
+    let shrunk=std.bytes.Bytes.new()
+    let releasedChain:Vec<u64> = []
+    if shrinkBranch(old,db,prior,mut shrunk,mut releasedChain) ?? false {
+        let start=db.freepages.len()
+        let empty=std.bytes.Bytes.zeroed(pageSize)
+        for page in releasedChain {
+            if db.clearMode==1 {shrunk.copy_from_slice((page-1)*pageSize,empty,0,pageSize)}
+            db.freepages.push(page)
+        }
+        splitFreeList(mut db,start)
+        dst=shrunk
+        return emitFree(db,mut dst)
+    }
+    let cleared:Vec<u64> = []
+    let pending:Vec<u64> = []
+    let released=collectFreed(mut db,old,prior,mut cleared,mut pending) ?? "invalid page chain"
+    if released!="" {return released}
+    if db.cookie!=old.cookie {
+        let ordered=std.bytes.Bytes.new()
+        if orderedCatalogRoots(mut db,old,prior,mut ordered) ?? false {
+            dst=ordered
+            return emitFree(db,mut dst)
+        }
+        let recycled=std.bytes.Bytes.new()
+        if appendCatalogTable(mut db,old,prior,mut recycled) ?? false {
+            dst=recycled
+            return emitFree(db,mut dst)
+        }
+        let staged=std.bytes.Bytes.new()
+        if rewriteCatalogSpill(mut db,old,prior,mut staged) ?? false {
+            dst=staged
+            return emitFree(db,mut dst)
+        }
+    }
+    if db.cookie!=old.cookie && (spillCatalogPresent(prior,pageSize) ?? false) {
+        let edited=std.bytes.Bytes.new()
+        if preserveCatalogDrop(mut db,old,prior,mut edited) ?? false {
+            dst=edited
+            clearReleasedMemoryRoots(db,old,mut dst)
+            return emitFree(db,mut dst)
+        }
+    }
+    if db.freepages.len()==1 && pending.is_empty() && cleared.is_empty() {
+        let continued=std.bytes.Bytes.new()
+        let frame=RetiredLeaf {allowed:true,preserve:db.clearMode!=1}
+        if resumeMixedRows(old,db,prior,mut continued,mut frame) ?? false {
+            db.freepages.clear()
+            db.trunkOffsets.clear()
+            if frame.page!=0 {db.freepages.push(frame.page)}
+            db.tables[0].rows.sort_by {a,b=>a.id.cmp(b.id)}
+            dst=continued
+            return emitFree(db,mut dst)
+        }
+    }
+    let patched=std.bytes.Bytes.new()
+    let retired:Vec<u64> = []
+    let kept=try {patchBranches(old,db,prior,mut patched,mut retired)?} catch {_ => false}
+    if kept && (db.freepages.is_empty() || (retired.is_empty() && patched.len()==prior.len())) {
+        dst=patched
+        if retired.is_empty() && dst.len()==prior.len() {return ""}
+        let start=db.freepages.len()
+        let blank=std.bytes.Bytes.zeroed(pageSize)
+        for n in retired {
+            if db.clearMode==1 {dst.copy_from_slice((n-1)*pageSize,blank,0,pageSize)}
+            db.freepages.push(n)
+        }
+        splitFreeList(mut db,start)
+        dst.put_u32_be(28,(dst.len()/pageSize).to_u32())
+        return emitFree(db,mut dst)
+    }
+    // Reserve outgoing overflow pages in the packer, but only expose
+    // them as reusable slots after assigning their replacement chains.
+    let available=db.freepages.len()
+    let groups=db.trunkOffsets.len()
+    if !pending.is_empty() {
+        for page in pending {db.freepages.push(page)}
+        splitFreeList(mut db,available)
+    }
+    // Only the writer owning the sole tree can keep a detached frame
+    // through a rebuild. A shared, populated or auto-vacuum freelist
+    // needs normal allocation ordering and page-map maintenance.
+    let leafRelease=RetiredLeaf {allowed:db.autoVac==0 && db.freepages.is_empty() && old.freepages.is_empty() &&
+        db.objects.is_empty() && db.tables.len()==1 && old.tables.len()==1 && db.cookie==old.cookie &&
+        old.pageSize==pageSize && old.encoding==encoding && !db.tables[0].without,preserve:db.clearMode!=1}
+    let status = packWithDirectory(db,old,prior,mut dst,mut leafRelease)
+    while db.freepages.len()>available {let _=db.freepages.pop() ?? 0}
+    while db.trunkOffsets.len()>groups {let _=db.trunkOffsets.pop() ?? 0}
+    if status != "" || old.pageSize!=pageSize || old.encoding!=encoding { return status }
+    maintainBranchOrder(prior,mut dst,old,db)
+    for i in 0..db.tables.len() {
+        let t=db.tables[i]
+        let n=if t.root==0 { i+2 } else { t.root }
+        let j=tableIndex(old,t.name)
+        if j==old.tables.len() {
+            for k in 0..old.tables.len() {
+                if old.tables[k].root==n && old.tables[k].seq==t.seq { j=k; break }
+            }
+        }
+        if !t.primary.rebuild && j<old.tables.len() && old.tables[j].root==n && old.tables[j].without==t.without {
+            let base=pageSize*(n-1)
+            let page=std.bytes.Bytes.with_capacity(pageSize)
+            let ranks:Vec<i64> = []
+            if t.without {
+                if old.tables[j].sql==t.sql { ranks=primaryRanks(encoding,old.tables[j],t) }
+                else if old.tables[j].rows.len()==t.rows.len() {
+                    for slot in 0..t.rows.len() { ranks.push(slot.to_i64()) }
+                }
+            }
+            if !t.keyEdits.is_empty() {
+                let staged=std.bytes.Bytes.new()
+                if replayKeyEdits(prior[base..base+pageSize],dst.view_range(base,base+pageSize),mut staged,t,db.clearMode!=0) ?? false {
+                    dst.copy_from_slice(base,staged,0,pageSize)
+                    continue
+                }
+            }
+            if db.cookie!=old.cookie && !t.without &&
+                preserveBranchGap(prior[base..base+pageSize],dst.view_range(base,base+pageSize),old.tables[j],t) {
+                dst.copy_from_slice(base,prior,base,pageSize)
+                continue
+            }
+            let primary=t.without && old.tables[j].sql==t.sql && ranks.len()==t.rows.len()
+            if primary {
+                for k in 0..ranks.len() {if ranks[k]!=k.to_i64() {primary=false;break}}
+            }
+            if primary && !t.replacementRows.is_empty() {
+                let staged=std.bytes.Bytes.new()
+                if replayPrimaryWrites(prior[base..base+pageSize],dst.view_range(base,base+pageSize),mut staged,t,encoding,db.clearMode!=0) ?? false {
+                    dst.copy_from_slice(base,staged,0,pageSize)
+                    continue
+                }
+            }
+            let valid=editLeafRecords(prior[base..base+pageSize],dst.view_range(base,base+pageSize),mut page,0,ranks,[],[],db.clearMode!=0,t.individualDelete,primary) ?? false
+            if valid { dst.copy_from_slice(base,page,0,pageSize) }
+        }
+    }
+    if dst.len()>=pageSize {
+        let ids:Vec<i64> = []
+        for t in db.tables {
+            let exists=false
+            for prev in old.tables {
+                if prev.seq==t.seq && prev.root==t.root { exists=true; break }
+            }
+            if !exists { ids.push(t.seq.to_i64()) }
+        }
+        let first=std.bytes.Bytes.with_capacity(pageSize)
+        let staged=std.bytes.Bytes.new()
+        let valid=if normalize && (normalizeCatalogPage(old,db,prior,mut staged) ?? false) {
+            edit_leaf(staged.view_of(),dst.view_range(0,pageSize),mut first,100,[],ids,[],db.clearMode!=0) ?? false
+        } else {edit_leaf(prior[0..pageSize],dst.view_range(0,pageSize),mut first,100,[],ids,[],db.clearMode!=0) ?? false}
+        if valid { dst.copy_from_slice(0,first,0,pageSize) }
+    }
+    for o in db.objects {
+        if o.kind!="index" {continue}
+        for prev in old.objects {
+            if prev.kind!="index" || prev.root!=o.root || prev.name!=o.name || prev.sql!=o.sql { continue }
+            let base=pageSize*(o.root-1)
+            if o.rebuild {
+                // A leaf-root REINDEX overwrites its new directory and cell
+                // tail. Only secure deletion clears the gap between them.
+                if db.clearMode==0 && prior[base]==10 && dst.byte(base)==10 {
+                    let from=base+8+2*be(dst,base+3,2)
+                    let top=base+contentTop(dst.view_range(base,base+pageSize),0)
+                    if top>from {dst.copy_from_slice(from,prior,from,top-from)}
+                }
+                continue
+            }
+            let a=tableIndex(old,prev.tbl)
+            let b=tableIndex(db,o.tbl)
+            if a>=old.tables.len() || b>=db.tables.len() { return "missing index table" }
+            let ids:Vec<i64> = []
+            let rank=if derivedIndex(o) {
+                let at=try {indexTable(prev,old.tables[a])?} catch {Problem {message,..} => {return message}}
+                let bt=try {indexTable(o,db.tables[b])?} catch {Problem {message,..} => {return message}}
+                // A whole-tree clear bypasses per-row directory changes.
+                let clear=db.tables[b].rows.is_empty() && !db.tables[b].individualDelete
+                if !o.predicate.is_empty() && !clear && old.tables[a].rows.len()>=db.tables[b].rows.len() {
+                    let staged=std.bytes.Bytes.new()
+                    if partialMembership(prior[base..base+pageSize],dst.view_range(base,base+pageSize),mut staged,encoding,o,at,bt,db.clearMode!=0,db.tables[b].keyEdits,db.tables[b].rewriteKeys) ?? false {
+                        dst.copy_from_slice(base,staged,0,pageSize)
+                        continue
+                    }
+                }
+                indexRanks(encoding,prev,at,o,bt,mut ids)
+            } else {indexRanks(encoding,prev,old.tables[a],o,db.tables[b],mut ids)}
+            let block=std.bytes.Bytes.with_capacity(pageSize)
+            let ok=editLeafRows(prior[base..base+pageSize],dst.view_range(base,base+pageSize),mut block,0,rank,[],ids,db.clearMode!=0,db.tables[b].individualDelete) ?? false
+            if ok { dst.copy_from_slice(base,block,0,pageSize) }
+        }
+    }
+    // A clear operation changes only the eight-byte root header unless
+    // secure deletion also zeroes the old cells and unused space.
+    for n in cleared {
+        let base=pageSize*(n-1)
+        if db.clearMode==0 {
+            let individual=false
+            for t in db.tables {
+                if !t.individualDelete {continue}
+                if t.root==n {individual=true}
+                for o in db.objects {if o.root==n && same(o.tbl,t.name) {individual=true}}
+            }
+            if !individual {dst.copy_from_slice(base+8,prior,base+8,pageSize-8)}
+        }
+    }
+    let chainError=retainOverflow(db,old,prior,mut dst) ?? "invalid prior overflow chain"
+    if chainError!="" {return chainError}
+    preserveFreeFrames(db,old,prior,mut dst,!cleared.is_empty())
+    clearReleasedMemoryRoots(db,old,mut dst)
+    if !cleared.is_empty() {collapseDeletes(prior,old,mut db,mut dst)}
+    if leafRelease.page!=0 {
+        // This frame was already considered for reuse by every subsequent
+        // split in the statement. Do not assign it to earlier operations.
+        db.freepages.push(leafRelease.page)
+        db.tables[0].rows.sort_by {a,b=>a.id.cmp(b.id)}
+        return emitFree(db,mut dst)
+    }
+    let issue=emitFree(db,mut dst)
+    if issue!="" {return issue}
+    let growth=recycleGrowth(mut db,prior,mut dst)
+    if growth!="" || pending.is_empty() {return growth}
+    let start=db.freepages.len()
+    let empty=std.bytes.Bytes.zeroed(pageSize)
+    for page in pending {
+        let at=(page-1)*pageSize
+        db.freepages.push(page)
+        if db.clearMode==1 {dst.copy_from_slice(at,empty,0,pageSize)}
+        else {dst.copy_from_slice(at,prior,at,pageSize)}
+    }
+    splitFreeList(mut db,start)
+    emitFree(db,mut dst)
+}

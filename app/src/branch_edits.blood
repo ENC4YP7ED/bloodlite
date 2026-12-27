@@ -1,0 +1,347 @@
+namespace bloodlite
+
+// If no divider needs to move, replay edits in the original child pages.
+// A fresh tree would compact every sibling and lose the original freeblocks,
+// fragment counts, unused pointer bytes and allocation history.
+fn leafPatch(prior:[u8], mut image:std.bytes.Bytes, base:u64, pageSize:u64, packed:[u8], ranks:Vec<i64>, ids:Vec<i64>, child:bool,wipe:bool) -> bool fails { std.Malformed, std.NotFound } {
+    leafEdit(prior,mut image,base,pageSize,packed,ranks,ids,child,wipe,false)?
+}
+fn leafEdit(prior:[u8], mut image:std.bytes.Bytes, base:u64, pageSize:u64, packed:[u8], ranks:Vec<i64>, ids:Vec<i64>, child:bool,wipe:bool,primary:bool) -> bool fails { std.Malformed, std.NotFound } {
+    let old=prior[base..base+pageSize]
+    if packed.len()!=pageSize {return false}
+    let page=std.bytes.Bytes.with_capacity(pageSize)
+    if primary {
+        let staged=std.bytes.Bytes.with_capacity(pageSize)
+        if !stagePrimaryOverwrite(old,packed,ranks,mut staged)? {return false}
+        if !edit_leaf(staged.view_of(),packed,mut page,0,ranks,[],ids,wipe)? {return false}
+    } else if !edit_leaf(old,packed,mut page,0,ranks,[],ids,wipe)? {return false}
+    if std.bytes.eq(old,page) {return true}
+    if child {
+        let count=be(page,3,2)
+        if count==0 {return false}
+        let gap=contentTop(page,0)-8-count*2
+        let free=gap+page.byte(7).to_u64()
+        let block=be(page,1,2)
+        while block!=0 {
+            free+=be(page,block+2,2)
+            block=be(page,block,2)
+        }
+        // A sufficiently sparse child needs redistribution.
+        if free>pageSize*2/3 && count<be(old,3,2) {return false}
+    }
+    image.copy_from_slice(base,page,0,pageSize)
+    true
+}
+
+fn tablePatches(prior:[u8], mut image:std.bytes.Bytes, t:Table, width:u64, encoding:u64,wipe:bool) -> bool fails { std.Malformed, std.NotFound } {
+    let root=(t.root-1)*width
+    let page=prior[root..root+width]
+    let branch=page[0]==5
+    if !branch && page[0]!=13 {return false}
+    let dividers:Vec<PageCell> = []
+    let blocks:Vec<FreeBlock> = []
+    if branch && inspect_leaf(page,0,mut dividers,mut blocks)?!="" {return false}
+    let groups:Vec<Vec<Row>> = []
+    for i in 0..dividers.len()+1 {groups.push([])}
+    for row in t.rows {
+        let lo:u64=0
+        let hi=dividers.len()
+        while lo<hi {
+            let mid=(lo+hi)/2
+            if row.id>dividers[mid].key {lo=mid+1} else {hi=mid}
+        }
+        groups[lo].push(row.clone())
+    }
+    let empty=std.bytes.Bytes.new()
+    for i in 0..groups.len() {
+        let base=root
+        if branch {
+            let pointer=if i==dividers.len() {8u64} else {dividers[i].pos}
+            base=(be(page,pointer,4)-1)*width
+            if prior[base]!=13 {return false}
+        }
+        let packed=std.bytes.Bytes.zeroed(width)
+        if emit_page(encoding,width,mut packed,0,0,groups[i],t.cols,empty)!="" || packed.len()!=width {
+            if i==0 && dividers.len()==1 {
+                return redistributePair(prior,mut image,t,width,encoding,wipe,dividers[0])?
+            }
+            return false
+        }
+        if !branch && replayOrderedUpdate(prior,mut image,base,packed,t,wipe)? {return true}
+        if !leafPatch(prior,mut image,base,width,packed,[],[],branch,wipe)? {return false}
+    }
+    true
+}
+
+// Equal-sized primary records remain in their exact physical slots.
+// Stage them first so the normal edit pass reallocates only resized rows.
+fn stagePrimaryOverwrite(old:[u8],packed:[u8],ranks:Vec<i64>,mut staged:std.bytes.Bytes) -> bool fails {std.Malformed} {
+    if old[0]!=10 || packed[0]!=10 || be(old,3,2)!=ranks.len() {return false}
+    let before:Vec<PageCell> = []
+    let after:Vec<PageCell> = []
+    let free:Vec<FreeBlock> = []
+    if inspect_leaf(old,0,mut before,mut free)?!="" {return false}
+    free=[]
+    if inspect_leaf(packed,0,mut after,mut free)?!="" {return false}
+    staged.push_bytes(old)
+    for i in 0..before.len() {
+        if before[i].spilled {return false}
+        if ranks[i]<0 {continue}
+        let k=ranks[i].to_u64()
+        if k>=after.len() || after[k].spilled {return false}
+        if before[i].size==after[k].size {
+            staged.copy_from_slice(before[i].pos,packed,after[k].pos,after[k].size)
+        }
+    }
+    true
+}
+
+// New records enter in statement order, even when their key order is
+// different. The page directory remains sorted by their primary keys.
+fn orderPrimarySlots(width:u64,mut packed:std.bytes.Bytes,body:[u8],cells:Vec<IndexCell>,sorted:Vec<u64>,start:u64) {
+    let order:Vec<u64> = []
+    for i in 0..cells.len() {order.push(i)}
+    order.sort_by {a,b=>sorted[start+a].cmp(sorted[start+b])}
+    let top=width
+    for i in order {
+        top-=cells[i].size
+        packed.copy_from_slice(top,body,cells[i].pos,cells[i].size)
+        packed.put_u16_be(8+2*i,top.to_u16())
+    }
+}
+
+// Unlike a table separator, each interior index cell is a live record.
+// Keep its bytes only if that exact record still occurs at the mapped rank.
+fn indexPatches(prior:[u8], mut image:std.bytes.Bytes, before:SchemaObject, after:SchemaObject, a:Table, b:Table, width:u64, encoding:u64,wipe:bool) -> bool fails { std.Malformed, std.NotFound } {
+    let root=(after.root-1)*width
+    let page=prior[root..root+width]
+    let branch=page[0]==2
+    let primary=b.without && after.origin=="pk"
+    if !branch && page[0]!=10 {return false}
+    let dividers:Vec<PageCell> = []
+    let blocks:Vec<FreeBlock> = []
+    if branch && inspect_leaf(page,0,mut dividers,mut blocks)?!="" {return false}
+    let ids:Vec<i64> = []
+    let rank=indexRanks(encoding,before,a,after,b,mut ids)
+    if !branch {
+        // Keep physical insertion order even when the companion table
+        // has split into multiple children.
+        let packed=std.bytes.Bytes.zeroed(width)
+        let roots=std.bytes.Bytes.new()
+        let events:Vec<IndexAllocation> = []
+        // Resolving a WITHOUT ROWID primary key sets the table's real root.
+        // Redirect the resolved key, so binding cannot undo this override.
+        let temp=storageKey(after,b)
+        temp.root=1
+        if emitStoredIndex(encoding,width,mut packed,temp,b,roots,mut events,wipe)!="" || packed.len()!=width {return false}
+        if primary && replayOrderedUpdate(prior,mut image,root,packed,b,wipe)? {return true}
+        return leafEdit(prior,mut image,root,width,packed,rank,ids,false,wipe,primary)?
+    }
+    let key=storageKey(after,b)
+    let sorted=storageSorted(encoding,key,b)
+    let oldStart:u64=0
+    let start:u64=0
+    let cell=std.bytes.Bytes.new()
+    for i in 0..dividers.len()+1 {
+        let base=root
+        if branch {
+            let pointer=if i==dividers.len() {8u64} else {dividers[i].pos}
+            base=(be(page,pointer,4)-1)*width
+            if prior[base]!=10 {return false}
+        }
+        let oldEnd=oldStart+be(prior,base+3,2)
+        if oldEnd>rank.len() {return false}
+        let end=sorted.len()
+        if i<dividers.len() {
+            if oldEnd>=rank.len() {return false}
+            let divider=dividers[i]
+            if divider.spilled {return false}
+            let sameRecord=false
+            if rank[oldEnd]>=0 {
+                end=rank[oldEnd].to_u64()
+                if end>=sorted.len() {return false}
+                if packIndexCell(encoding,mut cell,key,b,sorted[end])!="" {return false}
+                sameRecord=std.bytes.eq(page[divider.pos+4..divider.pos+divider.size],cell)
+            }
+            if !sameRecord && (!primary || rank[oldEnd]<0) {
+                // Deleting an interior index key promotes its immediate
+                // surviving predecessor from the left leaf.
+                let at=oldEnd
+                while at>oldStart && rank[at-1]<0 {at-=1}
+                if at==oldStart {return false}
+                end=rank[at-1].to_u64()
+                if end>=sorted.len() || end<=start {return false}
+                if packIndexCell(encoding,mut cell,key,b,sorted[end])!="" {return false}
+            }
+            if !sameRecord {
+                let cursor:u64=0
+                let n=read_var(cell,mut cursor)?
+                if payloadBytes(width,n,true)!=n {return false}
+                let atCell=divider.pos
+                if cell.len()+4!=divider.size {
+                    if dividers.len()!=1 || divider.pos!=contentTop(page,0) || cell.len()+18>width || be(page,1,2)!=0 {return false}
+                    atCell=width-cell.len()-4
+                    if wipe && divider.pos<atCell {for p in divider.pos..atCell {image.set(root+p,0)}}
+                    image.put_u16_be(root+5,atCell.to_u16())
+                    image.put_u16_be(root+12,atCell.to_u16())
+                    image.put_u32_be(root+atCell,be(page,divider.pos,4).to_u32())
+                }
+                image.copy_from_slice(root+atCell+4,cell,0,cell.len())
+            }
+        }
+        if end<start {return false}
+        let body=std.bytes.Bytes.new()
+        let cells:Vec<IndexCell> = []
+        for j in start..end {
+            if packIndexCell(encoding,mut cell,key,b,sorted[j])!="" {return false}
+            let cursor:u64=0
+            let n=read_var(cell,mut cursor)?
+            if payloadBytes(width,n,true)!=n {return false}
+            if cell.len()<4 {cell.resize(4,0)}
+            cells.push(IndexCell {pos:body.len(),size:cell.len()})
+            body.push_bytes(cell)
+        }
+        let packed=std.bytes.Bytes.zeroed(width)
+        if writeIndexNode(width,mut packed,0,body,cells,0,cells.len(),0,false)!="" {return false}
+        let subrank:Vec<i64> = []
+        let subids:Vec<i64> = []
+        for j in oldStart..oldEnd {
+            let r=rank[j]
+            if r>=start.to_i64() && r<end.to_i64() {subrank.push(r-start.to_i64())}
+            else {subrank.push(-1)}
+            subids.push(ids[j])
+        }
+        if primary && b.rows.len()>a.rows.len()+1 {orderPrimarySlots(width,mut packed,body,cells,sorted,start)}
+        if !leafEdit(prior,mut image,base,width,packed,subrank,subids,branch,wipe,primary)? {
+            if i!=1 || dividers.len()!=1 || b.rows.len()>=a.rows.len() {return false}
+            if !leafEdit(prior,mut image,base,width,packed,subrank,subids,false,wipe,primary)? {return false}
+            return rebalanceSparseIndex(mut image,root,width,dividers[0],wipe)?
+        }
+        oldStart=oldEnd+1
+        start=end+1
+    }
+    true
+}
+
+fn patchBranches(old:Database, db:Database, prior:[u8], mut image:std.bytes.Bytes,mut retired:Vec<u64>) -> bool fails { std.Malformed, std.NotFound } {
+    if db.cookie!=old.cookie || db.tables.len()!=old.tables.len() || db.objects.len()!=old.objects.len() ||
+        db.encoding!=old.encoding || db.pageSize!=old.pageSize || db.wal!=old.wal ||
+        db.freepages!=old.freepages || db.userver!=old.userver || db.appid!=old.appid {return false}
+    let width=db.pageSize
+    let branched=prior[100]==5
+    for t in db.tables {
+        if t.individualDelete && !t.keyEdits.is_empty() && orderedDeletePair(old,db,prior,mut image,t)? {return true}
+    }
+    for i in 0..db.tables.len() {
+        let t=db.tables[i]
+        if t.root<2 || t.root!=old.tables[i].root || t.sql!=old.tables[i].sql || t.without!=old.tables[i].without {return false}
+        if t.without {
+            // First population may allocate recycled roots under a split schema.
+            if old.tables[i].rows.is_empty() {return false}
+            if t.primary.root!=t.root || t.primary.rebuild || t.rows.is_empty() {return false}
+            if prior[(t.root-1)*width]==2 {branched=true}
+        }
+        if prior[(t.root-1)*width]==5 {branched=true}
+    }
+    for i in 0..db.objects.len() {
+        let obj=db.objects[i]
+        if obj.rebuild || obj.root!=old.objects[i].root || obj.sql!=old.objects[i].sql || obj.name!=old.objects[i].name {return false}
+        if obj.kind=="index" {
+            if obj.root<2 || derivedIndex(obj) {return false}
+            if prior[(obj.root-1)*width]==2 {branched=true}
+        }
+    }
+    // A table split owns only that table's b-tree. Other tables and
+    // secondary indexes still need their own edits below. If a second
+    // tree needs a split, let the general allocator resolve their order.
+    let balanced:u64=0
+    if db.freepages.is_empty() {
+        for j in 0..db.tables.len() {
+            if db.tables[j].without || db.tables[j].rows.len()!=old.tables[j].rows.len()+1 {continue}
+            if insertWindow(prior,mut image,old.tables[j],db.tables[j],width,db.encoding,db.clearMode!=0,db.autoVac!=0)? {
+                balanced=db.tables[j].root
+                break
+            }
+            image.clear()
+        }
+    }
+    if balanced==0 {
+        if !branched {return false}
+        image.clear()
+        image.push_bytes(prior)
+    }
+    for t in db.tables {
+        if t.root==balanced {continue}
+        if t.without {
+            // WITHOUT ROWID primary storage is an index b-tree. Match
+            // records through the declared key, not transient decoder IDs.
+            let i=tableIndex(old,t.name)
+            if i>=old.tables.len() || !indexPatches(prior,mut image,old.tables[i].primary,t.primary,old.tables[i],t,width,db.encoding,db.clearMode!=0)? {return false}
+            continue
+        }
+        if deeperTree(prior,width,t.root) {
+            let i=tableIndex(old,t.name)
+            if i>=old.tables.len() || !editDeep(prior,mut image,old.tables[i],t,t.primary,false,width,db.encoding,db.clearMode!=0,mut retired)? {return false}
+            continue
+        }
+        if !tablePatches(prior,mut image,t,width,db.encoding,db.clearMode!=0)? {return false}
+    }
+    for i in 0..db.objects.len() {
+        let obj=db.objects[i]
+        if obj.kind!="index" {continue}
+        let ti=tableIndex(db,obj.tbl)
+        if ti>=db.tables.len() {return false}
+        if deeperTree(prior,width,obj.root) {
+            if !editDeep(prior,mut image,old.tables[ti],db.tables[ti],obj,true,width,db.encoding,db.clearMode!=0,mut retired)? {return false}
+            continue
+        }
+        if !indexPatches(prior,mut image,old.objects[i],obj,old.tables[ti],db.tables[ti],width,db.encoding,db.clearMode!=0)? {return false}
+    }
+    if !db.memoryJournal {
+        image.put_u32_be(24,db.changes.to_u32())
+        image.put_u32_be(92,db.changes.to_u32())
+        image.put_u32_be(96,FORMAT_VERSION)
+    }
+    true
+}
+
+// Rebuilding a growing tree visits tables in schema order. In a live
+// database their splits happened in statement order instead. Retain the
+// existing child page identities first, then assign new child pages in
+// allocation order. Parent links are updated before moving page bodies.
+fn branchOrder(prior:[u8], packed:[u8], width:u64, root:u64, existing:bool, mut plan:Vec<IndexAllocation>) {
+    if root<2 || root>packed.len()/width {return}
+    let base=(root-1)*width
+    let kind=packed[base]
+    if kind!=5 && kind!=2 {return}
+    let count=be(packed,base+3,2)
+    let reused=existing && root<=prior.len()/width && prior[base]==kind
+    let previous=if reused {be(prior,base+3,2)} else {0u64}
+    for i in 0..count+1 {
+        let slot=if i==count {base+8} else {base+be(packed,base+12+2*i,2)}
+        let no=be(packed,slot,4)
+        let order=prior.len()/width+no
+        if reused && i<=previous {
+            let at=if i==previous {base+8} else {base+be(prior,base+12+2*i,2)}
+            order=be(prior,at,4)
+        }
+        plan.push(IndexAllocation {slot,page:no,row:order,priority:0})
+    }
+}
+fn maintainBranchOrder(prior:[u8], mut packed:std.bytes.Bytes, old:Database, db:Database) {
+    let events:Vec<IndexAllocation> = []
+    for t in db.tables {
+        let j=tableIndex(old,t.name)
+        let existing=j<old.tables.len() && old.tables[j].root==t.root
+        branchOrder(prior,packed,db.pageSize,t.root,existing,mut events)
+    }
+    for o in db.objects {
+        if o.kind!="index" {continue}
+        let existing=false
+        for prev in old.objects {
+            if prev.kind=="index" && prev.name==o.name && prev.root==o.root {existing=true;break}
+        }
+        branchOrder(prior,packed,db.pageSize,o.root,existing,mut events)
+    }
+    sequencePages(db.pageSize,mut packed,mut events)
+}

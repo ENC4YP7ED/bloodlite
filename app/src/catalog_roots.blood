@@ -1,0 +1,193 @@
+namespace bloodlite
+
+// Named roots and catalog records are allocated in statement order.
+// An implicit index can force a leaf split before its next sibling
+// receives a root. Auto-vacuum keeps named roots in a dense prefix.
+fn assignCatalogRoot(mut image:std.bytes.Bytes,prior:[u8],mut pool:Database,no:u64,tag:u8) -> bool fails {std.Malformed} {
+    let width=pool.pageSize
+    let pages=image.len()/width
+    if no<2 {return false}
+    if no>pages {
+        let expected=if pool.autoVac==0 {pages+1} else {nextVacuumRoot(width,pages)}
+        if no!=expected {return false}
+        image.resize(no*width,0)
+    } else if pool.autoVac==0 {
+        if pool.freepages.is_empty() {return false}
+        let trunk=pool.freepages[activeTrunk(pool)]==no
+        if reservePage(mut pool,1)!=no {return false}
+        // An unsecure memory pager can reuse the resident contents of
+        // a leaf as well as a trunk. Only its node header is initialized.
+        if (!trunk && !pool.memoryJournal) || pool.clearMode!=0 {
+            image.copy_from_slice((no-1)*width,std.bytes.Bytes.zeroed(width),0,width)
+        }
+        // Keep the updated trunk image, including entries that become
+        // unused if the trunk itself becomes a later index root.
+        if emitFree(pool,mut image)!="" {return false}
+    } else {
+        if reservedFrame(width,no) {return false}
+        // The named root is fixed in auto-vacuum mode. It can select any
+        // trunk in the chain, including one promoted by the previous root.
+        let trunk=!pool.freepages.is_empty() && pool.freepages[0]==no
+        for offset in pool.trunkOffsets {
+            if pool.freepages[offset]==no {trunk=true;break}
+        }
+        let hit=takeVacuumFrame(mut pool,no)
+        if !hit {
+            let links=VacuumLinks {width,kind:std.bytes.Bytes.zeroed(pages+1)}
+            for _i in 0..pages+1 {links.slot.push(0)}
+            if !traceVacuumPage(image,1,0,mut links)? || links.kind.byte(no)<3 {return false}
+            let dest:u64=0
+            if !pool.freepages.is_empty() {dest=reservePage(mut pool,no)}
+            else {
+                dest=nextVacuumRoot(width,pages)
+                image.resize(dest*width,0)
+            }
+            image.put_u32_be(links.slot[no],dest.to_u32())
+            image.copy_within((dest-1)*width,(no-1)*width,width)
+        }
+        if pool.clearMode!=0 || no>prior.len()/width || (hit && !trunk) {image.copy_from_slice((no-1)*width,std.bytes.Bytes.zeroed(width),0,width)}
+        // Unused bytes in a displaced frame retain the original disk image.
+        else if !hit {image.copy_from_slice((no-1)*width,prior,(no-1)*width,width)}
+        if emitFree(pool,mut image)!="" {return false}
+    }
+    page_start(width,mut image,(no-1)*width,tag)
+    true
+}
+
+// A leaf root can split between a CREATE and the nested CREATE for
+// sqlite_sequence. The second root must be assigned after that split.
+fn appendOrderedRecord(mut image:std.bytes.Bytes,db:Database,row:Row) -> bool fails {std.Malformed,std.NotFound} {
+    if image.byte(100)==5 {return appendCatalogValue(mut image,db,row)?}
+    let width=db.pageSize
+    let leaves:Vec<SchemaLeaf> = [catalogNode(image,width,1,db.clearMode!=0)?]
+    let roots=std.bytes.Bytes.zeroed(1)
+    if db.autoVac!=0 {roots.set(0,2)}
+    if addSchemaRecord(db.encoding,width,mut image,roots,mut leaves,row,false)?!="" {return false}
+    flushSchemaLeaves(width,mut image,leaves)==""
+}
+
+// Leaf redistribution assigns the participating frames in ascending
+// page-number order. Newly appended pages sort last until the allocator
+// substitutes a freelist slot. Carry the entire frame across that swap.
+fn sortRecycledLeaves(mut image:std.bytes.Bytes,width:u64,previous:u64,parent:u64) -> bool fails {std.Malformed} {
+    if parent==0 || image.byte(100)!=5 {return true}
+    let base=(parent-1)*width
+    let h=if parent==1 {100u64} else {0u64}
+    let count=be(image,base+h+3,2)+1
+    if count<=previous {return true}
+    let root=catalogNode(image,width,parent,false)?
+    let first=if previous>3 {previous-3} else {0u64}
+    let offsets:Vec<u64> = []
+    let targets:Vec<u64> = []
+    let pages=std.bytes.Bytes.new()
+    for i in first..count {
+        let offset=base+if i+1==count {h+8} else {root.state.entries[i].pos}
+        let n=be(image,offset,4)
+        if n<2 || n>image.len()/width {return false}
+        let at=(n-1)*width
+        if image.byte(at)!=13 {return true}
+        offsets.push(offset)
+        targets.push(n)
+        pages.push_bytes(image.view_range(at,at+width))
+    }
+    targets.sort_by {a,b=>a.cmp(b)}
+    for j in 0..targets.len() {
+        image.put_u32_be(offsets[j],targets[j].to_u32())
+        image.copy_from_slice((targets[j]-1)*width,pages,j*width,width)
+    }
+    true
+}
+
+// Schema overflow and splits can consume free frames before the next
+// named root. Resolve each growth event before assigning that next root.
+fn allocateCatalogRecord(mut image:std.bytes.Bytes,prior:[u8],mut pool:Database,row:Row) -> bool fails {std.Malformed,std.NotFound} {
+    let before=image.len()
+    let parent=catalogBalanceParent(image,pool.pageSize,row)?
+    let count=if parent>1 {be(image,(parent-1)*pool.pageSize+3,2)+1}
+        else if image.byte(100)==5 {be(image,103,2)+1} else {0u64}
+    if !appendOrderedRecord(mut image,pool,row)? {return false}
+    if image.len()==before {return true}
+    if !pool.freepages.is_empty() {
+        if before!=prior.len() {return false}
+        if recycleTreePagesAt(mut pool,prior,mut image,[1u64],parent)!="" {return false}
+        if !pool.freepages.is_empty() && image.len()!=before {return false}
+    } else if parent<=1 {return true}
+    sortRecycledLeaves(mut image,pool.pageSize,count,parent)?
+}
+
+fn nextCatalogAllocation(image:[u8],pool:Database,suggested:u64) -> u64 {
+    if pool.autoVac!=0 {return suggested}
+    if pool.freepages.is_empty() {return image.len()/pool.pageSize+1}
+    pool.freepages[closestPage(pool,1)]
+}
+
+fn orderedCatalogRoots(mut db:Database,old:Database,prior:[u8],mut image:std.bytes.Bytes) -> bool fails {std.Malformed,std.NotFound} {
+    let pair=db.tables.len()==old.tables.len()+2
+    let added=if pair {2u64} else {1u64}
+    if db.tables.len()!=old.tables.len()+added || db.objects.len()<old.objects.len() ||
+       old.pageSize!=db.pageSize || old.autoVac!=db.autoVac || old.encoding!=db.encoding {return false}
+    let indexed=db.objects.len()>old.objects.len()
+    let t=db.tables[old.tables.len()]
+    // Even a single ordinary table can use additional free frames when
+    // its stored CREATE statement spills or splits the schema leaf.
+    if old.freepages.is_empty() && (t.without || (!pair && !indexed)) {return false}
+    let width=db.pageSize
+    let right=be(prior,108,4)
+    if prior[100]==5 && (right<2 || right>prior.len()/width) {return false}
+    if pair {
+        let seq=db.tables[old.tables.len()+1]
+        if !t.auto || seq.name!="sqlite_sequence" || !seq.rows.is_empty() {return false}
+    }
+    if !t.rows.is_empty() || t.seq!=nextSeq(old) {return false}
+    for i in 0..old.tables.len() {if !sameSchemaStorage(old.tables[i],db.tables[i]) {return false}}
+    let before=catalog(old).rows
+    let after=catalog(db).rows
+    if after.len()!=before.len()+added+db.objects.len()-old.objects.len() {return false}
+    for i in 0..before.len() {if !sameStoredRow(before[i],after[i]) {return false}}
+    let table=after[before.len()]
+    if table.id!=t.seq.to_i64() {return false}
+    let pool=Database {tables:[],pageSize:width,encoding:db.encoding,autoVac:db.autoVac,
+        memoryJournal:db.memoryJournal,clearMode:db.clearMode,freepages:old.freepages.clone(),trunkOffsets:old.trunkOffsets.clone()}
+    image.push_bytes(prior)
+    // A WITHOUT ROWID primary key owns the table's root directly. Only
+    // its secondary indexes need additional schema rows and root pages.
+    let tag=if t.without {10u8} else {13u8}
+    if !assignCatalogRoot(mut image,prior,mut pool,t.root,tag)? {return false}
+    let temp=Row {id:table.id,cells:[Value {},Value {},Value {},Value {},Value {}]}
+    if !allocateCatalogRecord(mut image,prior,mut pool,temp)? {return false}
+    let assigned:Vec<u64> = []
+    for i in old.objects.len()..db.objects.len() {
+        let obj=db.objects[i]
+        let rec=after[before.len()+1+i-old.objects.len()].clone()
+        if obj.kind!="index" || obj.sql!="" || !same(obj.tbl,t.name) || obj.seq.to_i64()!=rec.id {return false}
+        let n=nextCatalogAllocation(image,pool,obj.root)
+        if !assignCatalogRoot(mut image,prior,mut pool,n,10)? {return false}
+        assigned.push(n)
+        rec.cells[3]=intv(n.to_i64())
+        if !allocateCatalogRecord(mut image,prior,mut pool,rec)? {return false}
+    }
+    if !allocateCatalogRecord(mut image,prior,mut pool,table)? {return false}
+    let second:u64=0
+    if pair {
+        let seq=after[after.len()-1].clone()
+        if seq.cells[1].text!="sqlite_sequence" {return false}
+        second=nextCatalogAllocation(image,pool,db.tables[old.tables.len()+1].root)
+        if !assignCatalogRoot(mut image,prior,mut pool,second,13)? {return false}
+        seq.cells[3]=intv(second.to_i64())
+        let blank=Row {id:seq.id,cells:[Value {},Value {},Value {},Value {},Value {}]}
+        if !allocateCatalogRecord(mut image,prior,mut pool,blank)? || !allocateCatalogRecord(mut image,prior,mut pool,seq)? {return false}
+    }
+    if pair {db.tables[old.tables.len()+1].root=second}
+    db.freepages=pool.freepages
+    db.trunkOffsets=pool.trunkOffsets
+    for i in 0..assigned.len() {db.objects[old.objects.len()+i].root=assigned[i]}
+    image.put_u32_be(28,(image.len()/width).to_u32())
+    image.put_u32_be(40,db.cookie.to_u32())
+    if old.blankFormat {image.put_u32_be(44,4);image.put_u32_be(56,db.encoding.to_u32());db.blankFormat=false}
+    if !db.memoryJournal {
+        image.put_u32_be(24,db.changes.to_u32())
+        image.put_u32_be(92,db.changes.to_u32())
+        image.put_u32_be(96,FORMAT_VERSION)
+    }
+    true
+}

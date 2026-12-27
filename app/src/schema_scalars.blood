@@ -1,0 +1,279 @@
+namespace bloodlite
+
+// Shell metadata is scoped to one query. Nested SQL calls
+// need a snapshot of table contents. Metadata calls keep signatures.
+struct ShellLookup {
+    available:Map<str,bool>, descriptions:Map<str,str>,queryDb:Database=Database {tables:[]}
+}
+fn needsSchemaLookup(c:Cursor) -> bool {
+    for k in c.at..c.ts.len() {
+        let t=c.ts[k]
+        if (tryEvalName(t) || t.key=="SHA1_QUERY" || t.key=="SHA3_QUERY" || t.key=="CAPABLE" || t.key=="SHELL_MODULE_SCHEMA") && k+1<c.ts.len() && c.ts[k+1].key=="(" {return true}
+    }
+    false
+}
+fn namedColumns(t:Table) -> str {
+    let names:Vec<str> = []
+    for col in t.cols {if !col.hidden && col.policy!="#argument" && col.generated.is_empty() {names.push(shellIdent(col.name))}}
+    std.text.join(names,",")
+}
+fn describeLookup(c:Cursor,db:Database,s:Session) -> u64 {
+    let info=ShellLookup {available:Map.new<str,bool>(),descriptions:Map.new<str,str>()}
+    let nested=false
+    let modules=false
+    let capabilities=false
+    for tok in c.ts {
+        if (tryEvalName(tok) && s.evalHost==0) || tok.key=="SHA1_QUERY" || tok.key=="SHA3_QUERY" {nested=true}
+        if tok.key=="CAPABLE" {capabilities=true}
+        if tok.key=="SHELL_MODULE_SCHEMA" {modules=true}
+    }
+    if nested && !s.describe {info.queryDb=db.clone()}
+    if capabilities {
+        for row in functionCatalog(s.hostSource!=0).rows {info.available.insert(upper(row.cells[0].text),true)}
+        for row in moduleNames(db.modules).rows {info.available.insert(upper(row.cells[0].text),true)}
+    }
+    if modules {
+        for tab in db.tables {info.descriptions.insert(upper(tab.name),namedColumns(tab))}
+        for obj in db.objects {
+            if obj.kind!="view" || obj.active {continue}
+            // Only compile the projection. A metadata call must not execute a view.
+            let desc=describeSchemaView(obj.sql,db,s) ?? ""
+            if desc!="" {info.descriptions.insert(upper(obj.name),desc)}
+        }
+    }
+    std.hot.box_new_shared(move info)
+}
+fn describeSchemaView(sql:str,db:Database,s:Session) -> str fails {Problem} {
+    let q=cursorOf(sql)
+    need(mut q,"CREATE")?;need(mut q,"VIEW")?
+    let _=dbName(mut q)?
+    let cols:Vec<str> = []
+    if peek(q)=="(" {
+        for name in namesIn(mut q)? {cols.push(shellIdent(name))}
+    } else {
+        need(mut q,"AS")?
+        let plan=QPlan {}
+        let state=s
+        state.describe=true
+        let _=qPrepare(mut q,db,state,0,mut plan)?
+        for term in plan.terms {cols.push(shellIdent(term.label))}
+    }
+    std.text.join(cols,",")
+}
+fn closeLookup(id:u64) {
+    if id!=0 {let _=std.hot.try_box_drop<ShellLookup>(id)}
+}
+fn shellLookup(op:str,v:Value,id:u64) -> Value {
+    if v.kind==0 {return Value {}}
+    let raw=valueBytes(v)
+    let name=plain(textFromBytes(raw[0..rawEnd(raw)]))
+    let key=upper(name)
+    if op=="CAPABLE" {
+        if id==0 {
+            for row in functionCatalog(false).rows {if same(row.cells[0].text,key) {return intv(1)}}
+            for row in moduleNames([]).rows {if same(row.cells[0].text,key) {return intv(1)}}
+            return intv(0)
+        }
+        let present=std.hot.try_with_box_mut<ShellLookup,bool>(id,|mut info|{info.available.get(key) ?? false}) ?? false
+        return flag(present)
+    }
+    let columns=""
+    if id!=0 {
+        columns=std.hot.try_with_box_mut<ShellLookup,str>(id,|mut info|{info.descriptions.get(key) ?? ""}) ?? ""
+    }
+    if columns=="" {
+        let t=emptyTable()
+        if mainCatalog(name) {t=catalog(Database {tables:[]})}
+        else if !(virtualColumns(name,mut t) ?? false) {return Value {}}
+        columns=namedColumns(t)
+    }
+    let escaped=shellIdent(name)
+    txt("/* ${escaped}($columns) */")
+}
+fn formatSchemaValue(sql:Value,flags:Value) -> Value {
+    if (integerValue(flags) & 1)==0 {return sql.clone()}
+    let raw=valueBytes(sql)
+    let input=plain(textFromBytes(raw[0..rawEnd(raw)]))
+    let key=upper(input)
+    if key.starts_with("CREATE VIEW") || key.starts_with("CREATE TRIGGER") {return sql.clone()}
+    // Whitespace folding is independent of quote context. Delimiter
+    // recognition on long strings, on the other hand, respects quoting.
+    let folded=""
+    let gap:u8=0
+    let prev:u8=0
+    for i in 0..input.len() {
+        let b=input.byte(i)
+        if b==32 || (b>=9 && b<=13) {
+            if gap==0 {gap=b}
+            continue
+        }
+        if gap!=0 && prev!=0 && prev!=40 && b!=40 && b!=41 {folded.push_byte(gap)}
+        gap=0
+        folded.push_byte(b)
+        prev=b
+    }
+    if input.len()<=78 {return txt(folded)}
+    let output=""
+    let depth:u64=0
+    let quote:u8=0
+    let skip=false
+    for i in 0..folded.len() {
+        let b=folded.byte(i)
+        if skip && (b==32 || (b>=9 && b<=13)) {continue}
+        skip=false
+        if quote!=0 {
+            if b==quote {quote=0}
+        } else if b==39 || b==34 || b==96 || b==91 {
+            quote=if b==91 {93u8} else {b}
+        } else if b==40 {
+            depth+=1
+            if depth==1 {output.push("(\n  ");continue}
+        } else if b==41 && depth>0 {
+            depth-=1
+            if depth==0 {output.push("\n)");continue}
+        } else if b==44 && depth==1 {
+            output.push(",\n  ")
+            skip=true
+            continue
+        } else if b==10 && depth==1 {
+            output.push("\n  ")
+            continue
+        }
+        output.push_byte(b)
+    }
+    txt(output)
+}
+
+
+// Preserve the caller's connection while the outer query reads a stable
+// table image. Its live pager, savepoints, session and write state move
+// together. Nested results are consumed by the SQL expression, never by
+// the shell. Restore the connection even if the outer projection fails.
+fn tryEvalName(t:Token) -> bool {
+    t.key=="TRYEVAL" || (t.tag==3 && same(t.value,"tryeval"))
+}
+fn hasTryEval(c:Cursor) -> bool {
+    if c.ts.len()<5 {return false}
+    for k in c.at..c.ts.len() {
+        if k+1<c.ts.len() && c.ts[k+1].key=="(" && tryEvalName(c.ts[k]) {return true}
+    }
+    false
+}
+fn usesStoredView(c:Cursor,db:Database) -> bool {
+    for o in db.objects {
+        if o.kind!="view" {continue}
+        for j in c.at..c.ts.len() {if viewSource(c,j,o.name) {return true}}
+    }
+    false
+}
+fn queryWithEval(mut c:Cursor,mut eng:Engine) -> ResultSet fails {Problem} {
+    let source=eng.db.clone()
+    let state=eng.state
+    let capture=eng.capture
+    let result=std.mem.replace(mut eng.result,ResultSet {})
+    let live=Connection.new()
+    live.engine=std.mem.replace(mut eng,Engine {data:std.bytes.Bytes.new(),snapshot:std.bytes.Bytes.new()})
+    live.engine.capture=true
+    state.evalHost=std.hot.box_new_shared(move live)
+    let pending=Problem {message:""}
+    let rs=try {runQuery(mut c,source,state,0)?} catch {p=>{pending=p;ResultSet {}}}
+    let restored=std.hot.try_with_box_mut<Connection,Connection>(state.evalHost,|mut db|{
+        std.mem.replace(mut db,Connection.new())
+    }) ?? {fail Problem {message:"unable to restore nested database",runtime:true}}
+    let _=std.hot.try_box_drop<Connection>(state.evalHost)
+    eng=restored.engine
+    eng.capture=capture
+    eng.result=result
+    if pending.message!="" {fail pending}
+    rs
+}
+fn evalCounters(s:Session) -> Session {
+    if s.evalHost==0 {return s}
+    std.hot.try_with_box_mut<Connection,Session>(s.evalHost,|mut db|{db.engine.state}) ?? s
+}
+struct NestedResult {v:Value=Value {},error:Problem=Problem {message:""}}
+fn stepTryEval(sql:str,mut db:Connection,live:bool) -> Value fails {Problem} {
+    // A snapshot may lack a table the real database contains. Diagnose
+    // writes before name resolution can turn that into a silent NULL.
+    if !live {
+        let start:u64=0
+        let line:u64=1
+        while start<sql.len() {
+            let frame=scan(sql,mut start,mut line)
+            if done(frame) {continue}
+            let lead=peek(frame)
+            if lead=="INSERT" || lead=="REPLACE" || lead=="UPDATE" || lead=="DELETE" ||
+               lead=="CREATE" || lead=="DROP" || lead=="ALTER" || lead=="VACUUM" ||
+               lead=="BEGIN" || lead=="COMMIT" || lead=="END" || lead=="ROLLBACK" ||
+               lead=="SAVEPOINT" || lead=="RELEASE" || lead=="ATTACH" || lead=="DETACH" ||
+               lead=="ANALYZE" || lead=="REINDEX" {
+                fail Problem {message:"tryeval() requires a read-only query",runtime:true}
+            }
+            if lead=="WITH" {
+                let check=Statement {source:frame}
+                if !check.is_readonly() {fail Problem {message:"tryeval() requires a read-only query",runtime:true}}
+            }
+            break
+        }
+    }
+    let off:u64=0
+    let prepared=try {db.prepare_next(sql,mut off)?} catch {_=>.None}
+    let st=prepared ?? {return Value {}}
+    let k=peek(st.source)
+    if !live {
+        if !st.is_readonly() || (k!="SELECT" && k!="VALUES" && k!="WITH" && k!="PRAGMA" && k!="EXPLAIN") {
+            fail Problem {message:"tryeval() requires a read-only query",runtime:true}
+        }
+        if k=="PRAGMA" {
+            let name=st.source.ts[1].key
+            let metadata=name=="TABLE_INFO" || name=="TABLE_XINFO" || name=="TABLE_LIST" ||
+                name=="INDEX_INFO" || name=="INDEX_XINFO" || name=="INDEX_LIST" ||
+                name=="FOREIGN_KEY_LIST" || name=="FOREIGN_KEY_CHECK" || name=="QUICK_CHECK" || name=="INTEGRITY_CHECK"
+            for t in st.source.ts {
+                if t.key=="=" || (t.key=="(" && !metadata) {
+                    fail Problem {message:"tryeval() requires a read-only query",runtime:true}
+                }
+            }
+        }
+    }
+    let row=try {st.step(mut db)?} catch {p=>{
+        if p.message=="tryeval() requires a read-only query" || p.message=="tryeval() limit exceeded" {fail p}
+        false
+    }}
+    if !row || st.column_count()==0 {return Value {}}
+    st.column(0) ?? Value {}
+}
+// The shell evaluates all arguments but binds none to the first SQL
+// statement. Failed preparation, execution errors and no rows yield NULL.
+fn tryEvalQuery(input:Value,s:Session) -> Value fails {Problem} {
+    if input.kind==0 || s.describe {return Value {}}
+    let raw=valueBytes(input)
+    let sql=plain(textFromBytes(raw[0..rawEnd(raw)]))
+    if s.evalDepth>=4 || sql.len()>1048576 {fail Problem {message:"tryeval() limit exceeded",runtime:true}}
+    sql=evalLiteralTail(sql)?
+    if s.evalHost!=0 && s.digestCalls==0 {
+        let got=std.hot.try_with_box_mut<Connection,NestedResult>(s.evalHost,|mut db|{
+            db.engine.state.evalDepth+=1
+            let res=try {
+                let v=if db.engine.evalTarget==std.u64.MAX {stepTryEval(sql,mut db,true)?} else {evalStageSql(sql,mut db)?}
+                NestedResult {v}
+            } catch {p=>NestedResult {error:p}}
+            db.engine.state.evalDepth-=1
+            res
+        }) ?? {fail Problem {message:"nested database unavailable",runtime:true}}
+        if got.error.message!="" {fail got.error}
+        return got.v
+    }
+    // DML, triggers and schema expressions do not own the active pager.
+    // Reject writes in those contexts instead of discarding their effects.
+    let db=Connection.new()
+    if s.schemaSource!=0 {
+        db.engine.db=std.hot.try_with_box_mut<ShellLookup,Database>(s.schemaSource,|mut info|{info.queryDb.clone()}) ?? Database {tables:[]}
+    }
+    db.engine.state=s
+    db.engine.state.schemaSource=0
+    db.engine.state.evalDepth+=1
+    db.engine.state.evalSnapshot=true
+    db.engine.state.evalHost=0
+    stepTryEval(sql,mut db,false)?
+}

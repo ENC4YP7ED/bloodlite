@@ -1,0 +1,752 @@
+namespace bloodlite
+
+// JSON expressions keep original token spellings including escaped Unicode,
+// duplicate object keys and exponent notation. Children stay in input order.
+struct JsonTree {
+    kind:str="", atom:str="", key:str="", quotedKey:str="", children:Vec<JsonTree> = []
+    encoding:u64=0, keyEncoding:u64=0, lexeme:str="", keyLexeme:str="", storedWidth:u64=0
+}
+fn jsonError() -> Problem {Problem {message:"malformed JSON",runtime:true}}
+fn jsonSpaceWidth(s:str,i:u64) -> u64 {
+    let a=ch(s,i)
+    let b=ch(s,i+1)
+    if a==194 && b==160 {return 2}
+    let c=ch(s,i+2)
+    if a==226 && b==128 && ((c>=128 && c<=138) || c==168 || c==169 || c==175) {return 3}
+    if (a==239 && b==187 && c==191) || (a==225 && b==154 && c==128) ||
+       (a==226 && b==129 && c==159) || (a==227 && b==128 && c==128) {return 3}
+    0
+}
+fn jsonPart(s:str,mut at:u64,relaxed:bool) fails { Problem } {
+    loop (i:u64=at) {
+        let c=ch(s,i)
+        if c==32 || c==9 || c==10 || c==13 || (relaxed && (c==11 || c==12)) {continue(i+1)}
+        if relaxed && c>=128 {
+            let width=jsonSpaceWidth(s,i)
+            if width>0 {continue(i+width)}
+        }
+        if relaxed && c==47 && ch(s,i+1)==47 {
+            let end=loop (j:u64=i+2) {if j>=s.len() || s.byte(j)==10 || s.byte(j)==13 {break j};continue(j+1)}
+            continue(end)
+        }
+        if relaxed && c==47 && ch(s,i+1)==42 {
+            let end=loop (j:u64=i+2) {
+                if j>=s.len() {fail jsonError()}
+                if s.byte(j)==42 && ch(s,j+1)==47 {break j+2}
+                continue(j+1)
+            }
+            continue(end)
+        }
+        at=i;break
+    }
+}
+fn jsonReadString(s:str,mut at:u64,relaxed:bool) -> str fails {Problem} {
+    let q=ch(s,at)
+    if q!=34 && (!relaxed || q!=39) {fail jsonError()}
+    let result="\""
+    loop (i:u64=at+1,part:u64=at+1) {
+        if i>=s.len() {at=s.len();fail jsonError()}
+        let b=s.byte(i)
+        if b==q {
+            result.push(s[part..i]); result.push("\""); at=i+1
+            break
+        }
+        if b==92 {
+            let esc=ch(s,i+1)
+            if esc==117 {
+                for j in i+2..i+6 {if !std.text.is_ascii_hexdigit(ch(s,j)) {at=i+1;fail jsonError()}}
+                continue(i+6,part)
+            }
+            if esc==34 || esc==92 || esc==47 || esc==98 || esc==102 || esc==110 || esc==114 || esc==116 {continue(i+2,part)}
+            if !relaxed {at=i;fail jsonError()}
+            result.push(s[part..i])
+            if esc==39 {result.push("'")}
+            else if esc==118 {result.push("\\u000b")}
+            else if esc==48 && !digit(ch(s,i+2)) {result.push("\\u0000")}
+            else if esc==120 && std.text.is_ascii_hexdigit(ch(s,i+2)) && std.text.is_ascii_hexdigit(ch(s,i+3)) {
+                result.push("\\u00");result.push(s[i+2..i+4]);continue(i+4,i+4)
+            } else if esc==13 && ch(s,i+2)==10 {continue(i+3,i+3)}
+            else if esc==226 && ch(s,i+2)==128 && (ch(s,i+3)==168 || ch(s,i+3)==169) {continue(i+4,i+4)}
+            else if esc!=10 && esc!=13 {at=i+1;fail jsonError()}
+            continue(i+2,i+2)
+        }
+        if b==34 || b<32 {
+            if !relaxed {at=i;fail jsonError()}
+            result.push(s[part..i])
+            if b==34 {result.push("\\\"")}
+            else if b==8 {result.push("\\b")}
+            else if b==9 {result.push("\\t")}
+            else if b==10 {result.push("\\n")}
+            else if b==12 {result.push("\\f")}
+            else if b==13 {result.push("\\r")}
+            else {result.push("\\u");result.push(std.text.fmt_hex_u64(b.to_u64(),4))}
+            continue(i+1,i+1)
+        }
+        continue(i+1,part)
+    }
+    result
+}
+fn decodeJsonString(atom:str) -> str fails {Problem} {
+    let val=try {std.json.Value.parse(atom)?} catch {_=>{fail jsonError()}}
+    val.as_str() ?? ""
+}
+// JSON strings may contain a standalone UTF-16 surrogate escape.
+// Keep it as raw bytes for SQL, while normal pairs use standard decoding.
+fn jsonDecodedText(s:str) -> Value fails {Problem} {
+    if !s.contains("\\ud") && !s.contains("\\uD") {return txt(decodeJsonString(s)?)}
+    let out=std.bytes.Bytes.new()
+    loop (i:u64=1,part:u64=1) {
+        if i+1>=s.len() {
+            if part==1 {return txt(decodeJsonString(s)?)}
+            let tail=s[part..s.len()-1]
+            out.push_str(decodeJsonString("\"$tail\"")?)
+            return textFromBytes(out)
+        }
+        if s.byte(i)!=92 {continue(i+1,part)}
+        if ch(s,i+1)!=117 || i+6>=s.len() {continue(i+2,part)}
+        let cp=std.num.parse_u64_radix(s[i+2..i+6],16) ?? 0
+        if cp<55296 || cp>57343 {continue(i+6,part)}
+        if cp<56320 && i+12<s.len() && ch(s,i+6)==92 && ch(s,i+7)==117 {
+            let next=std.num.parse_u64_radix(s[i+8..i+12],16) ?? 0
+            if next>=56320 && next<=57343 {continue(i+12,part)}
+        }
+        let prefix=s[part..i]
+        out.push_str(decodeJsonString("\"$prefix\"")?)
+        out.push_byte(237)
+        out.push_byte((128+cp/64%64).to_u8())
+        out.push_byte((128+cp%64).to_u8())
+        continue(i+6,i+6)
+    }
+}
+fn jsonAtom(s:str,mut at:u64,relaxed:bool) -> JsonTree fails {Problem} {
+    let begin=at
+    let neg=ch(s,at)==45
+    if neg || (relaxed && ch(s,at)==43) {at=at+1}
+    if letter(ch(s,at)) {
+        let end=loop (i:u64=at) {if !letter(ch(s,i)) {break i};continue(i+1)}
+        let word=s[at..end].clone()
+        if relaxed && begin!=at && upper(word).starts_with("INF") {
+            at=at+if upper(word).starts_with("INFINITY") {8} else {3}
+            return JsonTree {kind:"real",atom:if neg {"-9e999"} else {"9e999"}}
+        }
+        if digit(ch(s,end)) {at=begin;fail jsonError()}
+        if begin==at && (word=="true" || word=="false" || word=="null") {at=end;return JsonTree {kind:word.clone(),atom:word}}
+        if relaxed {
+            if same(word,"INFINITY") || same(word,"INF") {at=end;return JsonTree {kind:"real",atom:if neg {"-9e999"} else {"9e999"}}}
+            if begin==at && (same(word,"NAN") || same(word,"QNAN") || same(word,"SNAN")) {at=end;return JsonTree {kind:"null",atom:"null"}}
+        }
+        at=begin;fail jsonError()
+    }
+    let raw=if neg {"-"} else {""}
+    let start=at
+    if relaxed && ch(s,at)==48 && (ch(s,at+1)==120 || ch(s,at+1)==88) {
+        at=loop (i:u64=start+2) {if !std.text.is_ascii_hexdigit(ch(s,i)) {break i};continue(i+1)}
+        if at==start+2 {at=start+1;fail jsonError()}
+        let digits=s[start+2..at]
+        let n=std.num.parse_u64_radix(digits,16) ?? std.u64.MAX
+        if n>9223372036854775807 && !(neg && n==9223372036854775808) {
+            let f:f64=0.0
+            for i in 0..digits.len() {
+                let b=digits.byte(i)
+                let value=if digit(b) {b-48} else if b>=97 {b-87} else {b-55}
+                f=f*16.0+value.to_i64().to_f64()
+            }
+            raw.push(if f.is_infinite() {"9.0e+999"} else {realText(f)})
+        } else if n==0 {raw="0"} else {raw.push("$n")}
+        return JsonTree {kind:"integer",atom:raw,encoding:4,lexeme:s[if neg {begin} else {start}..at].clone()}
+    }
+    let kind="integer"
+    if ch(s,at)==48 {
+        at=at+1
+        if digit(ch(s,at)) {at=begin+1;fail jsonError()}
+    } else {
+        at=loop (i:u64=start) {if !digit(ch(s,i)) {break i};continue(i+1)}
+    }
+    if at==start {
+        if !relaxed || ch(s,at)!=46 || !digit(ch(s,at+1)) {
+            at=if at!=begin && ch(s,at)==46 {at+1} else {begin}
+            fail jsonError()
+        }
+        raw.push("0")
+    } else {raw.push(s[start..at])}
+    if ch(s,at)==46 {
+        kind="real"
+        let part=at+1
+        at=loop (i:u64=part) {if !digit(ch(s,i)) {break i};continue(i+1)}
+        raw.push(".")
+        if at==part {if !relaxed {fail jsonError()};raw.push("0")} else {raw.push(s[part..at])}
+    }
+    if ch(s,at)==101 || ch(s,at)==69 {
+        kind="real"
+        let exp=at
+        let part=at+1
+        if ch(s,part)==45 || ch(s,part)==43 {part=part+1}
+        at=loop (i:u64=part) {if !digit(ch(s,i)) {break i};continue(i+1)}
+        if at==part {at=part-1;fail jsonError()}
+        raw.push(s[exp..at])
+    }
+    if kind=="real" {
+        let lexeme=s[begin..at].clone()
+        if lexeme.starts_with("+") {lexeme=lexeme[1..lexeme.len()].clone()}
+        if lexeme!=raw {return JsonTree {kind,atom:raw,encoding:6,lexeme}}
+    }
+    JsonTree {kind,atom:raw}
+}
+fn readJsonTree(s:str,mut at:u64,relaxed:bool,depth:u64) -> JsonTree fails {Problem} {
+    if depth>256 {fail jsonError()}
+    let base=at
+    jsonPart(s,mut at,relaxed)?
+    let b=ch(s,at)
+    if b==0 || b==125 {at=base;fail jsonError()}
+    if b==34 || (relaxed && b==39) {
+        let start=at+1
+        let atom=jsonReadString(s,mut at,relaxed)?
+        let raw=s[start..at-1]
+        if atom[1..atom.len()-1]!=raw {return JsonTree {kind:"text",atom,encoding:9,lexeme:raw.clone()}}
+        return JsonTree {kind:"text",atom}
+    }
+    if b!=123 && b!=91 {return jsonAtom(s,mut at,relaxed)?}
+    let object=b==123
+    let close:u8=if object {125} else {93}
+    let node=JsonTree {kind:if object {"object"} else {"array"}}
+    at=at+1
+    loop (n:u64=0) {
+        let initial=at
+        jsonPart(s,mut at,relaxed)?
+        if ch(s,at)==close && (n==0 || relaxed) {at=at+1;break}
+        if !object {at=initial}
+        let key=""
+        let quotedKey=""
+        let keyLexeme=""
+        if object {
+            if relaxed && letter(ch(s,at)) {
+                let begin=at
+                at=loop (i:u64=begin) {if !letter(ch(s,i)) && !digit(ch(s,i)) {break i};continue(i+1)}
+                key=s[begin..at].clone()
+                quotedKey=std.json.encode(key)
+            } else {
+                let keyStart=at+1
+                quotedKey=jsonReadString(s,mut at,relaxed)?
+                key=decodeJsonString(quotedKey)?
+                if quotedKey[1..quotedKey.len()-1]!=s[keyStart..at-1] {keyLexeme=s[keyStart..at-1].clone()}
+            }
+            jsonPart(s,mut at,relaxed)?
+            if ch(s,at)!=58 {fail jsonError()}
+            at=at+1
+        }
+        let item=readJsonTree(s,mut at,relaxed,depth+1)?
+        item.key=key
+        if keyLexeme!="" {item.keyEncoding=9;item.keyLexeme=keyLexeme}
+        item.quotedKey=quotedKey
+        node.children.push(item)
+        jsonPart(s,mut at,relaxed)?
+        if ch(s,at)==close {at=at+1;break}
+        if ch(s,at)!=44 {fail jsonError()}
+        at=at+1
+        continue(n+1)
+    }
+    node
+}
+fn parseJsonText(s:str,relaxed:bool,mut at:u64) -> JsonTree fails {Problem} {
+    let value=readJsonTree(s,mut at,relaxed,0)?
+    jsonPart(s,mut at,relaxed)?
+    if at!=s.len() {fail jsonError()}
+    value
+}
+fn parseJsonNode(s:str) -> JsonTree fails {Problem} {
+    let at:u64=0
+    parseJsonText(s,true,mut at)?
+}
+fn jsonRender(node:JsonTree,indent:str,pretty:bool,level:u64,mut out:str) {
+    let object=node.kind=="object"
+    if !object && node.kind!="array" {out.push(node.atom);return}
+    out.push(if object {"{"} else {"["})
+    for i in 0..node.children.len() {
+        let child=node.children[i]
+        if i>0 {out.push(",")}
+        if pretty {out.push("\n");out.push(std.text.repeat(indent,level+1))}
+        if object {out.push(child.quotedKey);out.push(if pretty {": "} else {":"})}
+        jsonRender(child,indent,pretty,level+1,mut out)
+    }
+    if pretty && node.children.len()>0 {out.push("\n");out.push(std.text.repeat(indent,level))}
+    out.push(if object {"}"} else {"]"})
+}
+fn jsonText(node:JsonTree,indent:str) -> Value {
+    let out=""
+    jsonRender(node,indent,false,0,mut out)
+    Value {kind:3,num:74,text:out}
+}
+fn jsonValue(node:JsonTree) -> Value fails {Problem} {
+    if node.kind=="" || node.kind=="null" {return Value {}}
+    if node.kind=="true" || node.kind=="false" {return flag(node.kind=="true")}
+    if node.kind=="integer" || node.kind=="real" {return parseNumber(node.atom)}
+    if node.kind=="text" {return jsonDecodedText(node.atom)?}
+    jsonText(node,"")
+}
+fn toJsonNode(v:Value) -> JsonTree fails {Problem} {
+    if v.kind==0 {return JsonTree {kind:"null",atom:"null"}}
+    if v.kind==4 {
+        let decoded=decodeJsonBlob(v) ?? JsonTree {}
+        if decoded.kind!="" {return decoded}
+        fail Problem {message:"JSON cannot hold BLOB values",runtime:true}
+    }
+    if v.kind==3 {
+        if v.num==74 {return parseJsonNode(v.text)?}
+        return JsonTree {kind:"text",atom:std.json.encode(v.text)}
+    }
+    let scalar=if v.kind==2 && v.real.is_infinite() {if v.real<0.0 {"-9.0e+999"} else {"9.0e+999"}} else {plain(v)}
+    JsonTree {kind:if v.kind==1 {"integer"} else {"real"},atom:scalar}
+}
+
+struct JsonStep {
+    object:bool=false,key:str="",index:u64=0,fromEnd:bool=false
+    escaped:str=""
+}
+fn pathError(s:str) -> Problem {Problem {message:"bad JSON path: '$s'",runtime:true}}
+// Read one step at a time. Once the container cannot be reached SQLite
+// stops looking at the rest of the path, including any malformed suffix.
+fn jsonPath(root:JsonTree,s:str,display:str,create:bool,arrayInsert:bool) -> Vec<JsonStep> fails {Problem} {
+    let path:Vec<JsonStep> = []
+    let missing:Vec<JsonStep> = [JsonStep {index:std.u64.MAX}]
+    if ch(s,0)!=36 {fail pathError(display)}
+    let node=root.clone()
+    loop (i:u64=1) {
+        if i==s.len() {break}
+        if path.len()>256 {fail pathError(display)}
+        let end=i+1
+        let step=JsonStep {}
+        if s.byte(i)==46 {
+            step.object=true
+            if ch(s,end)==34 {
+                let first=end+1
+                let last=loop (j:u64=first) {
+                    if j>=s.len() {fail pathError(display)}
+                    if ch(s,j)==34 {break j}
+                    if ch(s,j)==92 {continue(j+2)}
+                    continue(j+1)
+                }
+                let raw=s[first..last].clone()
+                if raw.contains("\\") {
+                    step.escaped=raw.clone()
+                    step.key=decodeJsonString(s[end..last+1]) ?? raw.clone()
+                } else {step.key=raw}
+                end=last+1
+            } else {
+                end=loop (j:u64=i+1) {if j>=s.len() || s.byte(j)==46 || s.byte(j)==91 {break j};continue(j+1)}
+                if end==i+1 {fail pathError(display)}
+                step.key=s[i+1..end].clone()
+            }
+            if node.kind!="" && node.kind!="object" {return missing}
+        } else if s.byte(i)==91 {
+            if node.kind!="" && node.kind!="array" {return missing}
+            let j=i+1
+            step.fromEnd=ch(s,j)==35
+            if step.fromEnd {
+                j=j+1
+                if ch(s,j)==45 {j=j+1}
+                else if ch(s,j)!=93 {fail pathError(display)}
+            }
+            end=loop (k:u64=j) {if !digit(ch(s,k)) {break k};continue(k+1)}
+            if ch(s,end)!=93 || (end==j && ch(s,j-1)!=35) {fail pathError(display)}
+            if end!=j {step.index=std.num.parse_u64(s[j..end]) ?? std.u64.MAX}
+            end=end+1
+        } else {fail pathError(display)}
+        if node.kind=="" {node.kind=if step.object {"object"} else {"array"}}
+        let idx=jsonIndex(node,step)
+        // A missing object key would create its whole subtree. An array
+        // insertion must still address an element at the end of that path.
+        if arrayInsert && step.object && idx==node.children.len() && ch(s,s.len()-1)!=93 {
+            fail Problem {message:"not an array element: '$display'",runtime:true}
+        }
+        if idx>node.children.len() || (!create && idx==node.children.len()) {return missing}
+        if end<s.len() {node=if idx<node.children.len() {node.children[idx].clone()} else {JsonTree {}}}
+        path.push(step)
+        continue(end)
+    }
+    path
+}
+fn jsonIndex(node:JsonTree,step:JsonStep) -> u64 {
+    if step.object {
+        if node.kind!="object" {return std.u64.MAX}
+        for i in 0..node.children.len() {if node.children[i].key==step.key {return i}}
+        return node.children.len()
+    }
+    if node.kind!="array" {return std.u64.MAX}
+    if step.fromEnd {
+        if step.index>node.children.len() {return std.u64.MAX}
+        return node.children.len()-step.index
+    }
+    step.index
+}
+fn jsonFind(root:JsonTree,path:Vec<JsonStep>,depth:u64) -> JsonTree {
+    if depth>=path.len() {return root.clone()}
+    let i=jsonIndex(root,path[depth])
+    if i>=root.children.len() {return JsonTree {}}
+    jsonFind(root.children[i],path,depth+1)
+}
+fn jsonLookup(root:JsonTree,path:str) -> JsonTree fails {Problem} {
+    jsonFind(root,jsonPath(root,path,path,false,false)?,0)
+}
+fn jsonArrow(root:JsonTree,key:Value) -> JsonTree fails {Problem} {
+    let s=plain(key)
+    let path=s.clone()
+    if key.kind==1 {
+        path=if key.num<0 {"$[#$s]"} else {"$[$s]"}
+    } else if s=="" {fail pathError(s)}
+    else if ch(s,0)==91 {path="$";path.push(s)}
+    else if ch(s,0)!=36 {path="$.\"$s\""}
+    jsonFind(root,jsonPath(root,path,s,false,false)?,0)
+}
+fn jsonModify(root:JsonTree,path:Vec<JsonStep>,depth:u64,op:str,value:JsonTree) -> JsonTree {
+    if depth==path.len() {
+        if op=="JSON_REMOVE" {return JsonTree {}}
+        if (op=="JSON_INSERT" && root.kind!="") || (op=="JSON_REPLACE" && root.kind=="") {return root.clone()}
+        if op=="JSON_PATCH" {return value.clone()}
+        return jsonReplacement(root,value)
+    }
+    let step=path[depth]
+    let out=root.clone()
+    if out.kind=="" {out.kind=if step.object {"object"} else {"array"}}
+    let n=out.children.len()
+    let i=jsonIndex(out,step)
+    if op=="JSON_ARRAY_INSERT" && i<=n && depth+1==path.len() && !step.object {
+        let fresh:Vec<JsonTree> = []
+        for j in 0..n {
+            if i==j {fresh.push(value.clone())}
+            fresh.push(out.children[j].clone())
+        }
+        if i==n {fresh.push(value.clone())}
+        out.children=fresh
+        return out
+    }
+    if i>n || (i==n && (op=="JSON_REMOVE" || op=="JSON_REPLACE")) {return root.clone()}
+    let old=if i<n {out.children[i].clone()} else {JsonTree {}}
+    let item=jsonModify(old,path,depth+1,op,value)
+    if item.kind=="" {
+        let fresh:Vec<JsonTree> = []
+        for j in 0..n {if i!=j {fresh.push(out.children[j].clone())}}
+        out.children=fresh
+        if n==0 && root.kind=="" {return JsonTree {}}
+    } else {
+        item.key=step.key.clone()
+        if i<n {
+            item.keyEncoding=old.keyEncoding
+            item.quotedKey=old.quotedKey.clone()
+            item.keyLexeme=old.keyLexeme.clone()
+        } else if step.escaped!="" {
+            item.keyEncoding=9
+            item.keyLexeme=step.escaped.clone()
+            item.quotedKey="\"${step.escaped}\""
+        } else {
+            item.keyEncoding=10
+            item.quotedKey=std.json.encode(step.key)
+        }
+        if i<n {out.children[i]=item} else {out.children.push(item)}
+    }
+    out
+}
+fn jsonMerge(root:JsonTree,patch:JsonTree) -> JsonTree {
+    if patch.kind!="object" {return jsonReplacement(root,patch)}
+    let out=if root.kind=="object" {root.clone()} else {JsonTree {kind:"object"}}
+    for p in patch.children {
+        let path:Vec<JsonStep> = []
+        path.push(JsonStep {object:true,key:p.key.clone()})
+        let old=jsonFind(out,path,0)
+        if p.kind=="null" {out=jsonModify(out,path,0,"JSON_REMOVE",p)}
+        else {
+            let idx=jsonIndex(out,path[0])
+            out=jsonModify(out,path,0,"JSON_PATCH",jsonMerge(old,p))
+            if old.kind=="" && idx<out.children.len() {
+                out.children[idx].keyLexeme=p.keyLexeme.clone()
+                out.children[idx].keyEncoding=p.keyEncoding
+                out.children[idx].quotedKey=p.quotedKey.clone()
+            }
+        }
+    }
+    out
+}
+fn jsonArity(k:str,n:str,argc:u64,pos:i64) -> bool fails { Problem } {
+    if k=="JSONB" {return argc==1}
+    if k=="JSONB_PATCH" {return argc==2}
+    if k=="JSON_ARRAY_INSERT" || k=="JSONB_ARRAY_INSERT" || k=="JSONB_ARRAY" || k=="JSONB_OBJECT" || k=="JSONB_EXTRACT" || k=="JSONB_INSERT" || k=="JSONB_REPLACE" || k=="JSONB_SET" || k=="JSONB_REMOVE" {return true}
+    if k=="JSON" || k=="JSON_QUOTE" || k=="JSON_ERROR_POSITION" {return argc==1}
+    if k=="JSON_ARRAY_LENGTH" || k=="JSON_VALID" || k=="JSON_TYPE" || k=="JSON_PRETTY" {return argc==1 || argc==2}
+    if k=="JSON_PATCH" {return argc==2}
+    if k=="JSON_ARRAY" || k=="JSON_OBJECT" || k=="JSON_EXTRACT" || k=="JSON_SET" || k=="JSON_INSERT" || k=="JSON_REPLACE" || k=="JSON_REMOVE" {return true}
+    fail Problem {message:"no such function: $n",pos}
+}
+fn jsonCall(fullName:str,vals:Vec<Value>) -> Value fails { Problem } {
+    let binary=fullName.starts_with("JSONB")
+    let op=if binary {fullName.replace("JSONB","JSON")} else {fullName.clone()}
+    let n=vals.len()
+    if op=="JSON_OBJECT" || op=="JSON_ARRAY" {
+        let object=op=="JSON_OBJECT"
+        let out=JsonTree {kind:if object {"object"} else {"array"}}
+        if object && n%2==1 {fail Problem {message:"json_object() requires an even number of arguments",runtime:true}}
+        loop (i:u64=0) {
+            if i>=n {break}
+            if object && vals[i].kind!=3 {fail Problem {message:"json_object() labels must be TEXT",runtime:true}}
+            let val=toJsonNode(vals[if object {i+1} else {i}])?
+            if object {val.key=vals[i].text.clone();val.quotedKey=std.json.encode(val.key)}
+            out.children.push(val)
+            continue(if object {i+2} else {i+1})
+        }
+        return jsonResult(out,binary)
+    }
+    if op=="JSON_QUOTE" {return jsonText(toJsonNode(vals[0])?,"")}
+    let flags=if op=="JSON_VALID" && n==2 {integerValue(vals[1])} else {1i64}
+    if flags<1 || flags>15 {fail Problem {message:"FLAGS parameter to json_valid() must be between 1 and 15",runtime:true}}
+    if n==0 || vals[0].kind==0 {return Value {}}
+    if vals[0].kind==4 {
+        let bytes=valueBytes(vals[0])
+        let cell=jsonCell(bytes,0,bytes.len())
+        if jsonBlobHeader(bytes,cell) {
+            if op=="JSON_VALID" {
+                if (flags & 4)!=0 {return intv(1)}
+                return flag((flags & 8)!=0 && jsonBlobIssue(bytes,cell,0)==0)
+            }
+            if op=="JSON_ERROR_POSITION" {return intv(jsonBlobIssue(bytes,cell,0).to_i64())}
+            if op=="JSON" && binary {return vals[0].clone()}
+            if op=="JSON" {
+                let decoded=decodeJsonBlob(vals[0]) ?? JsonTree {}
+                if decoded.kind!="" {return jsonText(decoded,"")}
+                return jsonLooseText(bytes,cell)?
+            }
+            if op=="JSON_TYPE" && n==1 {return txt(jsonCellType(cell.tag))}
+            if op=="JSON_ARRAY_LENGTH" && n==1 {return intv(jsonCellLength(bytes,cell))}
+        }
+    }
+    let input=beforeZero(plain(vals[0]))
+    if op=="JSON_VALID" || op=="JSON_ERROR_POSITION" {
+        let at:u64=0
+        let relaxed=(flags & 2)!=0 || op=="JSON_ERROR_POSITION"
+        let parsed=parseJsonText(input,relaxed,mut at) ?? JsonTree {}
+        if op=="JSON_VALID" {return flag((flags & 3)!=0 && parsed.kind!="")}
+        if parsed.kind!="" {return intv(0)}
+        if at>input.len() {at=input.len()}
+        at=std.text.floor_char_boundary(input,at)
+        return intv(input[0..at].char_count().to_i64()+1)
+    }
+    let root=jsonInput(vals[0])?
+    if op=="JSON" {return jsonResult(root,binary)}
+    if op=="JSON_PRETTY" {
+        let out=""
+        let indent=if n==2 && vals[1].kind!=0 {plain(vals[1])} else {"    "}
+        jsonRender(root,indent,true,0,mut out)
+        return Value {kind:3,num:74,text:out}
+    }
+    if op=="JSON_PATCH" {
+        if vals[1].kind==0 {return Value {}}
+        return jsonResult(jsonMerge(root,jsonInput(vals[1])?),binary)
+    }
+    if op=="JSON_ARRAY_INSERT" || op=="JSON_SET" || op=="JSON_REMOVE" || op=="JSON_REPLACE" || op=="JSON_INSERT" {
+        let remove=op=="JSON_REMOVE"
+        if !remove && n%2==0 {
+            let fname=std.text.ascii_lower_str(fullName)
+            fail Problem {message:"$fname() needs an odd number of arguments",runtime:true}
+        }
+        loop (i:u64=1) {
+            if i>=n {break}
+            if vals[i].kind==0 {
+                if remove {return Value {}}
+                continue(i+2)
+            }
+            let label=plain(vals[i])
+            let path=jsonPath(root,label,label,!remove && op!="JSON_REPLACE",op=="JSON_ARRAY_INSERT")?
+            let val=if remove {JsonTree {}} else {toJsonNode(vals[i+1])?}
+            if op=="JSON_ARRAY_INSERT" && (path.len()==0 || path[path.len()-1].object) {
+                let s=plain(vals[i])
+                fail Problem {message:"not an array element: '$s'",runtime:true}
+            }
+            if val.kind=="text" && vals[i+1].kind==3 && vals[i+1].num!=74 {val.encoding=10;val.lexeme=vals[i+1].text.clone()}
+            root=jsonModify(root,path,0,op,val)
+            if root.kind=="" {return Value {}}
+            continue(if remove {i+1} else {i+2})
+        }
+        return jsonResult(root,binary)
+    }
+    if op=="JSON_EXTRACT" && n!=2 {
+        if n==1 {return Value {}}
+        let result=JsonTree {kind:"array"}
+        for i in 1..n {
+            if vals[i].kind==0 {return Value {}}
+            let item=jsonLookup(root,plain(vals[i]))?
+            if item.kind=="" {item.kind="null";item.atom="null"}
+            result.children.push(item)
+        }
+        // Multiple paths produce a newly serialized JSON array.
+        let text=jsonText(result,"")
+        if binary {return jsonResult(parseJsonNode(text.text)?,true)}
+        return text
+    }
+    if n==2 {
+        if vals[1].kind==0 {return Value {}}
+        root=if op=="->" || op=="->>" {jsonArrow(root,vals[1])?} else {jsonLookup(root,plain(vals[1]))?}
+    }
+    if root.kind=="" {return Value {}}
+    if op=="JSON_TYPE" {return txt(root.kind)}
+    if op=="JSON_ARRAY_LENGTH" {return intv(if root.kind=="array" {root.children.len().to_i64()} else {0})}
+    if op=="->" {return jsonText(root,"")}
+    if binary && (root.kind=="array" || root.kind=="object") {return jsonResult(root,true)}
+    let value=jsonValue(root)?
+    if op=="->>" {if value.kind==3 {value.num=0}}
+    value
+}
+
+// JSONB is a sequence of typed length-prefixed nodes. Use hex throughout
+// the SQL blob interface; lengths in headers always count bytes.
+fn jsonHex(s:str) -> str {upper(std.text.to_hex(std.bytes.of_str(s)))}
+fn jsonBlobPart(tag:u64,payload:str) -> str {
+    let size=payload.len()/2
+    let out=""
+    if size<12 {out.push(std.text.fmt_hex_u64_upper(size*16+tag,2))}
+    else {
+        let code:u64=if size<256 {12} else if size<65536 {13} else {14}
+        let width:u64=if code==12 {2} else if code==13 {4} else {8}
+        out.push(std.text.fmt_hex_u64_upper(code*16+tag,2))
+        out.push(std.text.fmt_hex_u64_upper(size,width))
+    }
+    out.push(payload)
+    out
+}
+fn jsonBlobText(atom:str,raw:str,encoding:u64) -> str {
+    if encoding==10 {return jsonBlobPart(10,jsonHex(raw))}
+    if encoding==9 {return jsonBlobPart(9,jsonHex(raw))}
+    let tag:u64=if atom.contains("\\") {8} else {7}
+    jsonBlobPart(tag,jsonHex(atom[1..atom.len()-1].clone()))
+}
+fn jsonBlobKey(node:JsonTree) -> str {
+    let raw=if node.keyEncoding==9 {node.keyLexeme.clone()} else {node.key.clone()}
+    jsonBlobText(node.quotedKey,raw,node.keyEncoding)
+}
+// JSONB can keep a replacement the same size as its old cell by
+// expanding the new length header to 2, 3, 5 or 9 bytes.
+fn jsonReplacement(old:JsonTree,newNode:JsonTree) -> JsonTree {
+    let result=newNode.clone()
+    if old.kind!="" && result.kind!="null" && result.kind!="true" && result.kind!="false" {
+        result.storedWidth=encodeJsonBlob(old).len()/2
+    }
+    result
+}
+fn encodeJsonBlob(tree:JsonTree) -> str {
+    let compact=compactJsonBlob(tree)
+    if tree.storedWidth<=compact.len()/2 {return compact}
+    let first=ch(compact,0)
+    let width:u64=if first==67 {2} else if first==68 {3} else if first==69 {5} else if first==70 {9} else {1}
+    let size=compact.len()/2-width
+    let need=tree.storedWidth-size
+    let prefix=if need==2 {"C"} else if need==3 {"D"} else if need==5 {"E"} else if need==9 {"F"} else {""}
+    if prefix=="" {return compact}
+    let out=prefix.clone()
+    out.push(compact[1..2])
+    out.push(std.text.fmt_hex_u64_upper(size,(need-1)*2))
+    out.push(compact[width*2..compact.len()])
+    out
+}
+fn compactJsonBlob(tree:JsonTree) -> str {
+    if tree.kind=="null" {return "00"}
+    if tree.kind=="true" {return "01"}
+    if tree.kind=="false" {return "02"}
+    if tree.kind=="integer" || tree.kind=="real" {
+        if tree.encoding==4 || tree.encoding==6 {return jsonBlobPart(tree.encoding,jsonHex(tree.lexeme))}
+        return jsonBlobPart(if tree.kind=="integer" {3} else {5},jsonHex(tree.atom))
+    }
+    if tree.kind=="text" {return jsonBlobText(tree.atom,tree.lexeme,tree.encoding)}
+    let payload=""
+    for child in tree.children {
+        if tree.kind=="object" {payload.push(jsonBlobKey(child))}
+        payload.push(encodeJsonBlob(child))
+    }
+    jsonBlobPart(if tree.kind=="array" {11} else {12},payload)
+}
+fn jsonResult(root:JsonTree,binary:bool) -> Value {
+    if binary {return Value {kind:4,text:encodeJsonBlob(root)}}
+    jsonText(root,"")
+}
+fn readJsonBlob(bs:Vec<u8>,mut at:u64,limit:u64,depth:u64) -> JsonTree fails {Problem} {
+    let start=at
+    let tree=readJsonBlobCell(bs,mut at,limit,depth)?
+    // Retain explicit padding only. Ordinary minimal headers must be free
+    // to shrink when a child is subsequently removed.
+    if bs[start]>=192 {
+        let marker=bs[start]/16
+        let width:u64=if marker==12 {2} else if marker==13 {3} else if marker==14 {5} else {9}
+        let size=at-start-width
+        let minimal:u64=if size<12 {1} else if size<256 {2} else if size<65536 {3} else {5}
+        if width>minimal {tree.storedWidth=at-start}
+    }
+    tree
+}
+fn readJsonBlobCell(bs:Vec<u8>,mut at:u64,limit:u64,depth:u64) -> JsonTree fails {Problem} {
+    if at>=limit || depth>256 {fail jsonError()}
+    let tag=(bs[at]%16).to_u64()
+    let prefix=(bs[at]/16).to_u64()
+    at=at+1
+    let size=prefix
+    if prefix>=12 {
+        let span:u64=if prefix==12 {1} else if prefix==13 {2} else if prefix==14 {4} else {8}
+        if span>limit-at {fail jsonError()}
+        size=0
+        for i in 0..span {
+            if size>limit {fail jsonError()}
+            size=size*256+bs[at].to_u64()
+            at=at+1
+        }
+    }
+    if size>limit-at || tag>12 {fail jsonError()}
+    let end=at+size
+    if tag<3 {
+        if size!=0 {fail jsonError()}
+        let kind=if tag==0 {"null"} else if tag==1 {"true"} else {"false"}
+        return JsonTree {kind:kind.clone(),atom:kind}
+    }
+    if tag<=10 {
+        let raw:Vec<u8> = []
+        for i in at..end {raw.push(bs[i])}
+        let s=try {std.text.from_utf8(raw)?} catch {_=>{fail jsonError()}}
+        at=end
+        if tag==10 {return JsonTree {kind:"text",atom:std.json.encode(s),encoding:10,lexeme:s}}
+        if tag>=7 {
+            let wrapped=if tag==9 && s.contains("\"") {"'$s'"} else {"\"$s\""}
+            let cur:u64=0
+            let atom=jsonReadString(wrapped,mut cur,tag==9)?
+            if cur!=wrapped.len() {fail jsonError()}
+            return JsonTree {kind:"text",atom,encoding:tag,lexeme:s}
+        }
+        let pos:u64=0
+        let result=jsonAtom(s,mut pos,tag==4 || tag==6)?
+        if pos!=s.len() || (result.kind!="integer" && result.kind!="real") {fail jsonError()}
+        return result
+    }
+    let tree=JsonTree {kind:if tag==11 {"array"} else {"object"}}
+    loop (idx:u64=0) {
+        if at==end {break}
+        let key=if tag==12 {readJsonBlob(bs,mut at,end,depth+1)?} else {JsonTree {}}
+        let child=readJsonBlob(bs,mut at,end,depth+1)?
+        if tag==12 {
+            if key.kind!="text" {fail jsonError()}
+            child.key=decodeJsonString(key.atom)?
+            child.quotedKey=key.atom.clone()
+            child.keyEncoding=key.encoding
+            child.keyLexeme=key.lexeme.clone()
+        }
+        tree.children.push(child)
+        continue(idx+1)
+    }
+    tree
+}
+fn decodeJsonBlob(value:Value) -> JsonTree fails {Problem} {
+    let bytes=try {std.text.from_hex(value.text)?} catch {_=>{fail jsonError()}}
+    if !jsonBlobHeader(bytes,jsonCell(bytes,0,bytes.len())) {fail jsonError()}
+    let at:u64=0
+    let out=readJsonBlob(bytes,mut at,bytes.len(),0)?
+    if at!=bytes.len() {fail jsonError()}
+    out
+}
+fn jsonInput(value:Value) -> JsonTree fails {Problem} {
+    if value.kind==4 {
+        let decoded=decodeJsonBlob(value) ?? JsonTree {}
+        if decoded.kind!="" {return decoded}
+    }
+    parseJsonNode(beforeZero(plain(value)))?
+}

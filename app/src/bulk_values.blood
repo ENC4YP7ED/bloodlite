@@ -1,0 +1,196 @@
+namespace bloodlite
+
+// A terminal list of literal tuples has no parameters or expression
+// bindings. Keep the original byte span in one token, then decode its
+// cells only at step time. A miss does not move the statement cursor.
+fn bulkHeader(c:Cursor) -> bool {
+    let n=c.ts.len()
+    if n<4 || c.ts[n-1].key!="VALUES" || (c.ts[0].key!="INSERT" && c.ts[0].key!="REPLACE") {return false}
+    let i=if c.ts[1].key=="OR" {3u64} else {1u64}
+    if i+2>=n || c.ts[i].key!="INTO" {return false}
+    i+=2
+    if i+2<n && c.ts[i].key=="." {i+=2}
+    if i==n-1 {return true}
+    if c.ts[i].key!="(" || c.ts[n-2].key!=")" {return false}
+    for j in i+1..n-2 {
+        let t=c.ts[j]
+        if t.tag!=1 && t.tag!=2 && t.tag!=3 && t.key!="," {return false}
+    }
+    true
+}
+
+fn bulkSpace(s:str,mut pos:u64,mut lines:u64) {
+    while pos<s.len() && s.byte(pos)<=32 {
+        if s.byte(pos)==10 {lines+=1}
+        pos+=1
+    }
+}
+
+// Use the same restricted integer range as unboundValues. Decimal and
+// hexadecimal numbers, expressions, comments, variables, trailing clauses
+// and malformed lists remain the responsibility of the ordinary lexer.
+fn literalTuple(s:str,mut pos:u64,mut lines:u64,mut r:Row,capture:bool) -> u64 {
+    if ch(s,pos)!=40 {return 0}
+    // Keep offsets local while scanning characters. Publish them together
+    // only after the closing parenthesis has been consumed.
+    let at=pos+1
+    let extra:u64=0
+    let end=s.len()
+    loop (field:u64=0) {
+        while at<end && s.byte(at)<=32 {
+            if s.byte(at)==10 {extra+=1}
+            at+=1
+        }
+        if at>=end {return 0}
+        let b=s.byte(at)
+        if digit(b) || b==43 || b==45 {
+            if b==43 || b==45 {
+                at+=1
+                while at<end && s.byte(at)<=32 {
+                    if s.byte(at)==10 {extra+=1}
+                    at+=1
+                }
+            }
+            let start=at
+            let value:i64=0
+            while at<end {
+                let x=s.byte(at)
+                if !digit(x) {break}
+                if at-start==18 {return 0}
+                value=value*10+(x-48).to_i64()
+                at+=1
+            }
+            if at==start {return 0}
+            if capture {r.cells.push(intv(if b==45 {-value} else {value}))}
+        } else if b==39 {
+            at+=1
+            let start=at
+            let escaped=false
+            loop (quoteStep:u64=0) {
+                if at>=end {return 0}
+                let next=s.byte(at)
+                if next==39 {
+                    if ch(s,at+1)!=39 {break}
+                    escaped=true
+                    at+=2
+                } else {
+                    if next==10 {extra+=1}
+                    at+=1
+                }
+                continue(quoteStep+1)
+            }
+            if capture {
+                let content=s[start..at].clone()
+                if escaped {r.cells.push(Value {kind:3,text:content.replace("''","'")})}
+                else {r.cells.push(Value {kind:3,text:content})}
+            }
+            at+=1
+        } else {
+            let start=at
+            while at<end && letter(s.byte(at)) {at+=1}
+            let name=s[start..at]
+            let v=Value {}
+            if same(name,"TRUE") {v=intv(1)}
+            else if same(name,"FALSE") {v=intv(0)}
+            else if !same(name,"NULL") {return 0}
+            if capture {r.cells.push(v)}
+        }
+        while at<end && s.byte(at)<=32 {
+            if s.byte(at)==10 {extra+=1}
+            at+=1
+        }
+        if at>=end {return 0}
+        let delim=s.byte(at)
+        at+=1
+        if delim==41 {
+            pos=at
+            lines+=extra
+            return field+1
+        }
+        if delim!=44 {return 0}
+        continue(field+1)
+    }
+}
+
+fn bulkSpan(s:str,mut pos:u64,mut lines:u64,mut rows:Vec<Row>,capture:bool) -> u64 {
+    let width:u64=0
+    let count:u64=0
+    loop (step:u64=0) {
+        let r=if capture && width>0 {Row {id:0,cells:Vec.with_capacity<Value>(width)}} else {emptyRow()}
+        let n=literalTuple(s,mut pos,mut lines,mut r,capture)
+        if n==0 {return 0}
+        if width==0 {width=n}
+        if n!=width {return 0}
+        if capture {rows.push(r)}
+        count+=1
+        bulkSpace(s,mut pos,mut lines)
+        if pos==s.len() || s.byte(pos)==59 {break}
+        if s.byte(pos)!=44 {return 0}
+        pos+=1
+        bulkSpace(s,mut pos,mut lines)
+        continue(step+1)
+    }
+    if count<2 && !capture {0} else {width}
+}
+
+fn bulkRows(c:Cursor,at:u64,describe:bool) -> Vec<Row> fails {Problem} {
+    let rows:Vec<Row> = []
+    let width=c.ts[at].bound.num.to_u64()
+    if describe {
+        let shape=emptyRow()
+        for i in 0..width {shape.cells.push(Value {})}
+        rows.push(shape)
+    } else {
+        let pos=c.ts[at].start
+        let lines:u64=0
+        if bulkSpan(c.sql,mut pos,mut lines,mut rows,true)!=width {fail syntax(c)}
+    }
+    rows
+}
+
+// An unconstrained positional list needs no mutation history when no
+// foreign keys, triggers or conflict handlers can observe intermediate
+// rows. Check every storage class and rowid first. On a miss nothing
+// has touched the table or connection, so the ordinary path can retry.
+fn bulkInsert(mut c:Cursor,mut t:Table,db:Database,mut session:Session,high:i64) -> u64 fails {Problem} {
+    if c.at+3!=c.ts.len() || peek(c)!="VALUES" || c.ts[c.at+1].tag!=9 {return 0}
+    if session.describe || session.fk || session.inTrigger || !c.input.is_empty() || !db.objects.is_empty() {return 0}
+    if t.auto || t.without || t.strict || !t.refs.is_empty() || !t.checks.is_empty() || t.sql.is_empty() {return 0}
+    if c.ts[c.at+1].bound.num!=t.cols.len().to_i64() {return 0}
+    let pk=t.cols.len()
+    let types:Vec<i64> = []
+    for j in 0..t.cols.len() {
+        let col=t.cols[j]
+        if !col.generated.is_empty() || !col.dflt.is_empty() {return 0}
+        if col.pk {pk=j}
+        types.push(affinityKind(col.decl))
+    }
+    let rows=bulkRows(c,c.at+1,false)?
+    let count=rows.len()
+    let previous=high
+    let any= !t.rows.is_empty()
+    for r in mut rows {
+        for j in 0..types.len() {
+            let code=r.cells[j].kind
+            if code==0 {
+                if t.cols[j].required && j!=pk {return 0}
+            } else if types[j]!=0 && types[j]!=4 && types[j]!=code {return 0}
+        }
+        if pk<types.len() && r.cells[pk].kind!=0 {
+            if r.cells[pk].kind!=1 {return 0}
+            r.id=r.cells[pk].num
+            if any && r.id<=previous {return 0}
+        } else {
+            if previous==std.i64.MAX {return 0}
+            r.id=previous+1
+            if pk<types.len() {r.cells[pk]=intv(r.id)}
+        }
+        previous=r.id
+        any=true
+    }
+    if t.rows.is_empty() {t.rows=rows}
+    else {for row in move rows {t.rows.push(row)}}
+    session.last=previous
+    c.at+=2
+    count
+}

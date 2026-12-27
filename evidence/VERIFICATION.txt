@@ -1,0 +1,10 @@
+Historical 0.6.33 Preview compiler receipt (paths removed; no binaries bundled):
+Blood 0.0.23
+ok: check
+ok listed=0 picked=177 executed=177 passed=177 failed=0 skipped=0 refused=0
+ok: built bloodlite -> libbloodlite.a
+Historical Linux executable SHA256 b3f49c6aa036a2d01b716dfd79ac12f2505a3240ad070e8b98ff5bb1a8384e62
+Historical SQLite 3.55.0 reference CLI SHA256 cff8823697f67068f11eb2ca988a875c3c3b839895f6ac35635df0f7a14f8072
+Historical workload records: 573 comparisons; 569 faster, 507 at least 2x.
+Publication review: verified original source checksum guards for CLI and combined adapter; verified exact historical executable SHA256; ran the existing native executable on the synthetic in-memory query, exit 0 stdout 1|ok.
+This is a prior measured executable and source identity check, not a new build or benchmark of the sanitized package.

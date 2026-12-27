@@ -1,0 +1,269 @@
+namespace bloodlite
+
+// One canonical key represents one SQL equality class in DISTINCT/GROUP/UNION.
+fn qKey(v:Value) -> str {
+    if v.kind==0 { return "N" }
+    if v.kind==1 { return "I${v.num};" }
+    if v.kind==2 {
+        if v.real>=-9223372036854775808.0 && v.real<9223372036854775808.0 {
+            let z=v.real.to_i64()
+            if z.to_f64()==v.real { return "I$z;" }
+        }
+        return "R${plain(v)};"
+    }
+    "T${v.kind}.${v.text.len()}:${v.text}"
+}
+fn qTuple(cells:Vec<Value>) -> str {
+    let k=""
+    for v in cells { k.push(qKey(v)) }
+    k
+}
+fn qCompareTuple(a:Vec<Value>,b:Vec<Value>) -> std.Ordering {
+    for k in 0..std.num.min(a.len(),b.len()) {
+        let d=compare(a[k],b[k])
+        if d!=0 { return d.cmp(0) }
+    }
+    a.len().cmp(b.len())
+}
+fn qAggregate(e:Expr) -> bool {
+    if aggregation(e.op) { return true }
+    for a in e.args { if qAggregate(a) { return true } }
+    false
+}
+// Neumaier summation with exact high/low limbs for integers wider than the
+// binary64 significand. Retain the integer accumulator for a pure integer SUM.
+fn qAddFloat(mut sum:f64,mut correction:f64,x:f64) {
+    let tmp=sum+x
+    if (if sum<0.0 { -sum } else { sum }) >= (if x<0.0 { -x } else { x }) {
+        correction=correction+((sum-tmp)+x)
+    } else { correction=correction+((x-tmp)+sum) }
+    sum=tmp
+}
+fn qAggOrder(e:Expr,t:Table,ids:Vec<u64>,s:Session) -> Vec<u64> fails {Problem} {
+    let items:Vec<QItem> = []
+    let sorts:Vec<QSort> = []
+    for k in 0..e.order.len() {
+        let flags=e.orderFlags[k]
+        sorts.push(QSort {expr:e.order[k].clone(),desc:flags%2==1,nulls:flags/2,collate:e.order[k].collate.clone()})
+    }
+    for i in ids {
+        let item=QItem {row:Row {id:items.len().to_i64(),cells:[]}}
+        for term in sorts {item.keys.push(qOrderVal(evalExpr(term.expr,t.rows[i],s)?,term.collate))}
+        items.push(item)
+    }
+    items.sort_by {a,b=>qOrder(a,b,sorts)}
+    let result:Vec<u64> = []
+    for item in items { result.push(ids[item.row.id.to_u64()]) }
+    result
+}
+// COUNT can use group cardinality directly. Fold integer column reductions
+// over the row references, without building temporary SQL values for
+// every row. Retry on mixed storage classes or overflow so promotion,
+// compensation, NULL behavior and diagnostics stay in the scalar path.
+fn qGroupNumbers(e:Expr,t:Table,ids:Vec<u64>,mut chosen:u64) -> Option<Value> {
+    let count=e.op=="COUNT"
+    let minimum=e.op=="MIN"
+    let maximum=e.op=="MAX"
+    if !count && !minimum && !maximum && e.op!="SUM" {return .None}
+    if count && e.args.is_empty() {return .Some(intv(ids.len().to_i64()))}
+    if e.args.len()!=1 {return .None}
+    let arg=e.args[0]
+    let add=arg.op=="+" && arg.args.len()==2 && arg.args[0].op=="COL" && arg.args[1].op=="COL"
+    if !add && arg.op!="COL" {return .None}
+    let col=if add {arg.args[0].index} else {arg.index}
+    let other=if add {arg.args[1].index} else {col}
+    let number:i64=0
+    let found=false
+    let selected=chosen
+    for i in ids {
+        let row=t.rows[i]
+        if col>=row.cells.len() || other>=row.cells.len() {return .None}
+        if row.cells[col].kind==0 || (add && row.cells[other].kind==0) {continue}
+        if count {
+            if add && (row.cells[col].kind!=1 || row.cells[other].kind!=1) {return .None}
+            number+=1
+            continue
+        }
+        if row.cells[col].kind!=1 {return .None}
+        let v=row.cells[col].num
+        if add {
+            if row.cells[other].kind!=1 {return .None}
+            let b=row.cells[other].num
+            if (b>0 && v>std.i64.MAX-b) || (b<0 && v<std.i64.MIN-b) {return .None}
+            v+=b
+        }
+        if minimum || maximum {
+            if !found || (minimum && v<number) || (maximum && v>number) {
+                number=v
+                selected=i
+            }
+        } else {
+            if (v>0 && number>std.i64.MAX-v) || (v<0 && number<std.i64.MIN-v) {return .None}
+            number+=v
+        }
+        found=true
+    }
+    if !found && !count {return .Some(Value {})}
+    chosen=selected
+    .Some(intv(number))
+}
+fn aggregate(e:Expr,t:Table,ids:Vec<u64>,s:Session,mut chosen:u64) -> Value fails { Problem } {
+    if !e.order.is_empty() {
+        let sorted=qAggOrder(e,t,ids,s)?
+        let plainCall=e.clone()
+        plainCall.order=[]
+        return aggregate(plainCall,t,sorted,s,mut chosen)?
+    }
+    if e.op=="SHA3_AGG" {return digestGroup(e,t,ids,s)?}
+    if !e.distinct && e.filter.is_empty() {
+        let fast=qGroupNumbers(e,t,ids,mut chosen)
+        if fast is .Some(v) {return v}
+    }
+    let count:i64=0
+    let vals:Vec<Value> = []
+    let exact=ExactNumber {}
+    let overflow=false
+    let n:i64=0
+    let sum:f64=0.0
+    let correction:f64=0.0
+    let integer=true
+    let best=Value {}
+    let concat=""
+    let seen=Set.new<str>()
+    if e.distinct && e.args.len()!=1 { fail Problem {message:"DISTINCT aggregates must have exactly one argument"} }
+    for i in ids {
+        if !e.filter.is_empty() && !truth(evalExpr(e.filter[0],t.rows[i],s)?) { continue }
+        let v=if e.args.is_empty() { intv(1) } else { evalExpr(e.args[0],t.rows[i],s)? }
+        if e.distinct && !seen.insert(qKey(qOrderVal(v,e.args[0].collate))) { continue }
+        if e.op=="DECIMAL_SUM" {
+            count+=1
+            if v.kind!=0 {exact=exactAdd(exact,exactParse(plain(v))?)}
+            continue
+        }
+        if e.op=="JSON_GROUP_ARRAY" || e.op=="JSONB_GROUP_ARRAY" {vals.push(v);continue}
+        if v.kind==0 { continue }
+        if e.op=="JSON_GROUP_OBJECT" || e.op=="JSONB_GROUP_OBJECT" {
+            vals.push(txt(plain(v)))
+            vals.push(evalExpr(e.args[1],t.rows[i],s)?)
+            continue
+        }
+        count=count+1
+        if e.op=="MIN" || e.op=="MAX" {
+            if best.kind==0 || (e.op=="MIN" && compareCollated(v,best,e.args[0].collate)<0) || (e.op=="MAX" && compareCollated(v,best,e.args[0].collate)>0) { best=v.clone(); chosen=i }
+        } else if e.op=="GROUP_CONCAT" || e.op=="STRING_AGG" {
+            if count>1 {
+                if e.args.len()>1 { concat.push(plain(evalExpr(e.args[1],t.rows[i],s)?)) }
+                else { concat.push(",") }
+            }
+            concat.push(plain(v))
+            if concat.len()>67108864 { fail Problem {message:"string or blob too big",runtime:true} }
+        } else if e.op!="COUNT" {
+            let a=sqlNumeric(v)
+            if a.kind!=1 || (!numeric(v) && parseNumber(plain(v).trim()).kind!=1) { integer=false }
+            if integer && !overflow && e.op=="SUM" {
+                if (a.num>0 && n>std.i64.MAX-a.num)||(a.num<0 && n<std.i64.MIN-a.num) { overflow=true }
+                else { n=n+a.num }
+            }
+            if a.kind==1 && (a.num>9007199254740991 || a.num< -9007199254740991) {
+                let remainder=a.num%16384
+                qAddFloat(mut sum,mut correction,(a.num-remainder).to_f64())
+                qAddFloat(mut sum,mut correction,remainder.to_f64())
+            } else {qAddFloat(mut sum,mut correction,number(a))}
+        }
+    }
+    if e.op=="DECIMAL_SUM" {return if count==0 {Value {}} else {txt(exactString(exact,false))}}
+    if e.op=="JSONB_GROUP_ARRAY" {return jsonCall("JSONB_ARRAY",vals)?}
+    if e.op=="JSONB_GROUP_OBJECT" {return jsonCall("JSONB_OBJECT",vals)?}
+    if e.op=="JSON_GROUP_ARRAY" {return jsonCall("JSON_ARRAY",vals)?}
+    if e.op=="JSON_GROUP_OBJECT" {return jsonCall("JSON_OBJECT",vals)?}
+    if integer && overflow {fail Problem {message:"integer overflow",runtime:true}}
+    if !correction.is_nan() { sum=sum+correction }
+    if e.op=="COUNT" { return intv(count) }
+    if e.op=="TOTAL" { return realv(sum) }
+    if count==0 { return Value {} }
+    if e.op=="AVG" { return realv(sum/count.to_f64()) }
+    if e.op=="SUM" { if integer { return intv(n) }; return realv(sum) }
+    if e.op=="GROUP_CONCAT" || e.op=="STRING_AGG" { return txt(concat) }
+    best
+}
+// Replace aggregate subtrees with values before invoking the ordinary scalar evaluator.
+fn qFold(mut e:Expr,t:Table,ids:Vec<u64>,s:Session,mut chosen:u64) fails {Problem} {
+    if aggregation(e.op) {
+        let v=aggregate(e,t,ids,s,mut chosen)?
+        e=Expr {val:v}
+    } else {
+        for arg in mut e.args { qFold(mut arg,t,ids,s,mut chosen)? }
+    }
+}
+struct QGroup { keys:Vec<Value> = [], ids:Vec<u64> = [], synthetic:bool=false }
+// Window output can represent an empty aggregate with a synthetic row.
+fn qFoldGroup(mut e:Expr,t:Table,g:QGroup,s:Session,mut chosen:u64) fails {Problem} {
+    if g.synthetic {qFold(mut e,t,[],s,mut chosen)?}
+    else {qFold(mut e,t,g.ids,s,mut chosen)?}
+}
+fn qGroupOrder(a:QGroup,b:QGroup,sorts:Vec<QSort>) -> std.Ordering {
+    if sorts.len()!=a.keys.len() { return qCompareTuple(a.keys,b.keys) }
+    for k in 0..sorts.len() {
+        let d=compare(a.keys[k],b.keys[k])
+        if d!=0 { if sorts[k].desc {return 0i64.cmp(d)}; return d.cmp(0) }
+    }
+    std.Ordering.Equal
+}
+// A single integer key can use its signed representation directly.
+// Validate all rows first because REAL 1.0 and INTEGER 1 share a group.
+fn qIntegerGroups(t:Table,terms:Vec<Expr>) -> u64 {
+    if terms.len()!=1 || terms[0].op!="COL" {return std.u64.MAX}
+    let column=terms[0].index
+    for row in t.rows {
+        if column>=row.cells.len() || row.cells[column].kind!=1 {return std.u64.MAX}
+    }
+    column
+}
+fn qGroups(t:Table,whereExpr:Expr,groupBy:Vec<Expr>,combine:bool,sorts:Vec<QSort>,scanOrder:bool,s:Session) -> Vec<QGroup> fails {Problem} {
+    let groups:Vec<QGroup> = []
+    let index=Map.new<str,u64>()
+    let size:u64=0
+    if combine && groupBy.is_empty() { groups.push(QGroup {}) }
+    let integers=Map.new<i64,u64>()
+    let col=qIntegerGroups(t,groupBy)
+    let all=whereExpr.op=="" && truth(whereExpr.val)
+    let guard=qTopGuard(whereExpr)
+    for i in 0..t.rows.len() {
+        let row=t.rows[i]
+        if !all {
+            if guard.col<row.cells.len() && row.cells[guard.col].kind==1 {
+                if !qGuardMatches(guard,row.cells[guard.col].num) {continue}
+            } else if !truth(evalExpr(whereExpr,row,s)?) {continue}
+        }
+        if !combine { groups.push(QGroup {ids:[i]}); continue }
+        if groupBy.is_empty() { groups[0].ids.push(i); continue }
+        if col!=std.u64.MAX {
+            size+=48
+            if size>67108864 {fail Problem {message:"grouping exceeds limit",runtime:true}}
+            let v=row.cells[col].num
+            let slot=integers.get(v) ?? groups.len()
+            if slot==groups.len() {
+                integers.insert(v,slot)
+                groups.push(QGroup {keys:[intv(v)]})
+            }
+            groups[slot].ids.push(i)
+            continue
+        }
+        let keys:Vec<Value> = []
+        for term in groupBy {
+            let val=evalExpr(term,row,s)?
+            size=size+val.text.len()+48
+            if size>67108864 { fail Problem {message:"grouping exceeds limit",runtime:true} }
+            keys.push(qOrderVal(val,term.collate))
+        }
+        let key=qTuple(keys)
+        let slot=index.get(key) ?? groups.len()
+        if slot==groups.len() {
+            index.insert(key,slot)
+            groups.push(QGroup {keys})
+        }
+        groups[slot].ids.push(i)
+    }
+    if !scanOrder && !groupBy.is_empty() { groups.sort_by {a,b=>qGroupOrder(a,b,sorts)} }
+    groups
+}

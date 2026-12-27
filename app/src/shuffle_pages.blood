@@ -1,0 +1,159 @@
+namespace bloodlite
+
+// A private bulk writer can retire the rightmost leaf during a
+// redistribution. Keep its ownership local until the whole image passes
+// validation. Subsequent splits may consume the same frame.
+struct RetiredLeaf {allowed:bool=false,preserve:bool=false,page:u64=0}
+
+// Non-monotone rowid streams have to preserve both key order and physical
+// insertion order. Start from the already packed root. The private page
+// builder can abandon this attempt and repack if any shape is unsupported.
+fn emitMixedRows(encoding:u64,width:u64,mut dst:std.bytes.Bytes,base:u64,rows:Vec<Row>,cols:Vec<Column>,
+                 roots:[u8],track:bool,wipe:bool,mut events:Vec<IndexAllocation>,mut retired:RetiredLeaf) -> bool fails {std.Malformed,std.NotFound} {
+    let staged=retired.allowed && !track
+    if staged && (be(dst,32,4)!=0 || be(dst,36,4)!=0) {return false}
+    let source=catalogNode(dst.view_of(),width,base/width+1,wipe)?
+    if source.page.byte(0)!=13 || source.state.entries.is_empty() {return false}
+    for c in source.state.entries {if c.spilled {return false}}
+    let start=source.state.entries.len()
+    let root=if wipe {freshGrowthNode(width,base,5,[])} else {freshGrowthNode(width,base,5,source.page)}
+    root.state.wipe=wipe
+    let tree=GrowthTree {width,row:start+1}
+    source.base=growPage(mut tree,mut dst,roots)
+    // Only the directory and live cell tail are transferred on promotion.
+    for j in 8+start*2..source.state.top {source.page.set(j,0)}
+    let leaves:Vec<SchemaLeaf> = [source]
+    finishMixedRows(encoding,width,mut dst,base,rows,cols,roots,track,wipe,mut events,mut retired,
+                    start,mut root,mut leaves,mut tree)?
+}
+
+// A later statement may start with a single tail trunk. Resume at the
+// existing directory rather than repacking live pages in sorted order.
+fn resumeMixedRows(old:Database,db:Database,prior:[u8],mut image:std.bytes.Bytes,mut retired:RetiredLeaf) -> bool fails {std.Malformed,std.NotFound} {
+    let width=db.pageSize
+    if old.freepages.len()!=1 || db.freepages!=old.freepages || old.freepages[0]!=prior.len()/width ||
+       db.autoVac!=0 || old.autoVac!=0 || db.cookie!=old.cookie || db.encoding!=old.encoding || width!=old.pageSize ||
+       db.userver!=old.userver || db.appid!=old.appid || db.wal!=old.wal ||
+       !db.objects.is_empty() || !old.objects.is_empty() || db.tables.len()!=1 || old.tables.len()!=1 {return false}
+    let t=db.tables[0]
+    let before=old.tables[0]
+    let start=before.rows.len()
+    if t.without || before.without || t.sql!=before.sql || t.root!=before.root || t.root<2 ||
+       t.seq!=before.seq || start>=t.rows.len() || t.primary.rebuild {return false}
+    for i in 0..start {if !sameStoredRow(before.rows[i],t.rows[i]) {return false}}
+    let wipe=db.clearMode!=0
+    let root=catalogNode(prior,width,t.root,wipe)?
+    if root.page.byte(0)!=5 {return false}
+    let leaves:Vec<SchemaLeaf> = []
+    let n=root.state.entries.len()
+    for i in 0..n+1 {
+        let slot=if i==n {8u64} else {root.state.entries[i].pos}
+        let page=be(root.page,slot,4)
+        if page<2 || page>=prior.len()/width {return false}
+        let leaf=catalogNode(prior,width,page,wipe)?
+        if leaf.page.byte(0)!=13 {return false}
+        for c in leaf.state.entries {if c.spilled {return false}}
+        leaves.push(leaf)
+    }
+    image.push_bytes(prior)
+    let tree=GrowthTree {width,row:start+1}
+    let events:Vec<IndexAllocation> = []
+    if !finishMixedRows(db.encoding,width,mut image,(t.root-1)*width,t.rows,t.cols,[],false,wipe,
+                        mut events,mut retired,start,mut root,mut leaves,mut tree)? {return false}
+    image.put_u32_be(28,(image.len()/width).to_u32())
+    if !db.memoryJournal {
+        image.put_u32_be(24,db.changes.to_u32())
+        image.put_u32_be(92,db.changes.to_u32())
+        image.put_u32_be(96,FORMAT_VERSION)
+    }
+    true
+}
+
+fn finishMixedRows(encoding:u64,width:u64,mut dst:std.bytes.Bytes,base:u64,rows:Vec<Row>,cols:Vec<Column>,
+                   roots:[u8],track:bool,wipe:bool,mut events:Vec<IndexAllocation>,mut retired:RetiredLeaf,
+                   start:u64,mut root:SchemaLeaf,mut leaves:Vec<SchemaLeaf>,mut tree:GrowthTree) -> bool fails {std.Malformed,std.NotFound} {
+    let staged=retired.allowed && !track
+    let cell=std.bytes.Bytes.new()
+    let extra=std.bytes.Bytes.new()
+    let tags=std.bytes.Bytes.new()
+    let body=std.bytes.Bytes.new()
+    for i in start..rows.len() {
+        let row=rows[i]
+        if packWithBuffers(encoding,width,row,cols,mut cell,mut extra,[],mut tags,mut body)!="" || !extra.is_empty() {return false}
+        let at:u64=0
+        while at<root.state.entries.len() && row.id>root.state.entries[at].key {at+=1}
+        if at>=leaves.len() {return false}
+        let current=leaves[at].state.entries
+        if locate_cell(current,row.id)<current.len() {return false}
+        let append=at+1==leaves.len() && !current.is_empty() && row.id>current[current.len()-1].key
+        let slot=PageCell {pos:0,size:cell.len(),key:row.id,spilled:false}
+        if trySchemaInsert(mut leaves[at],cell,slot)? {continue}
+        let before=dst.len()
+        tree.row=i+1
+        if append {
+            let child=claimLeafFrame(width,mut dst,roots,staged) ?? {return false}
+            child.state.wipe=wipe
+            if !trySchemaInsert(mut child,cell,slot)? {return false}
+            let prior=leaves.pop()?
+            let added:Vec<SchemaLeaf> = [prior,child]
+            if !storeCatalogWindow(mut dst,mut root,mut added,at,1,width)? {return false}
+            for leaf in move added {leaves.push(leaf)}
+        } else {
+            // Use the two or three siblings adjacent to the overflowing
+            // page. Reassign only that interval of the parent directory.
+            let count=std.num.min(3u64,leaves.len())
+            let first=if at==0 {0u64} else {std.num.min(at-1,leaves.len()-count)}
+            let window:Vec<SchemaLeaf> = []
+            for j in 0..count {window.push(leaves.remove(first)?)}
+            if balanceWindowCore(width,mut dst,roots,mut window,at-first,row.id,cell,true,staged,true,retired.preserve)?!="" {return false}
+            if window.len()+1<count || window.len()>count+1 {return false}
+            // The allocator orders the participating frames by page
+            // number. A split in the middle can put a newer page before
+            // an older sibling. Carry that reassignment into future edits.
+            let pages=Vec.with_capacity<u64>(window.len())
+            for leaf in window {pages.push(leaf.base)}
+            pages.sort_by {a,b=>a.cmp(b)}
+            for j in 0..window.len() {window[j].base=pages[j]}
+            if !storeCatalogWindow(mut dst,mut root,mut window,first,count,width)? {return false}
+            let suffix:Vec<SchemaLeaf> = []
+            while leaves.len()>first {suffix.push(leaves.pop()?)}
+            for leaf in move window {
+                leaf.state.wipe=wipe
+                leaves.push(leaf)
+            }
+            while !suffix.is_empty() {leaves.push(suffix.pop()?)}
+        }
+        if track {stampChain(mut tree,before,dst.len(),roots)}
+    }
+    // Check the final parent links and leaf ranges before accepting
+    // this layout. A missed window update must never publish stale rows.
+    if root.state.entries.len()+1!=leaves.len() {return false}
+    let free=if staged {be(dst,32,4)} else {0u64}
+    if staged && free==0 && be(dst,36,4)!=0 {return false}
+    if free!=0 {
+        if free!=dst.len()/width || be(dst,36,4)!=1 || free==base/width+1 {return false}
+        let trunk=(free-1)*width
+        if be(dst,trunk,4)!=0 || be(dst,trunk+4,4)!=0 {return false}
+    }
+    let total:u64=0
+    for j in 0..leaves.len() {
+        let leaf=leaves[j]
+        let cells=leaf.state.entries
+        if cells.is_empty() || leaf.base/width+1==free {return false}
+        let at=if j==root.state.entries.len() {8u64} else {root.state.entries[j].pos}
+        if be(root.page,at,4)!=leaf.base/width+1 {return false}
+        if j>0 && cells[0].key<=root.state.entries[j-1].key {return false}
+        if j<root.state.entries.len() && cells[cells.len()-1].key!=root.state.entries[j].key {return false}
+        total+=cells.len()
+        dst.copy_from_slice(leaf.base,leaf.page,0,width)
+    }
+    if total!=rows.len() {return false}
+    if staged {retired.page=free}
+    if track {
+        let allocations:Vec<IndexAllocation> = []
+        if !growthEvents(tree,dst,base,mut allocations)? {return false}
+        for e in move allocations {events.push(e)}
+    }
+    true
+}
+

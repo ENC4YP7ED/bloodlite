@@ -1,0 +1,26 @@
+namespace bloodlite
+
+test "join aliases, NULL extension and USING visibility" {
+    let eng=Engine {data:std.bytes.Bytes.new(),snapshot:std.bytes.Bytes.new()}
+    let sql="CREATE TABLE a(k INTEGER,v TEXT); INSERT INTO a VALUES(1,'x'),(2,'y');CREATE TABLE b(k INTEGER,n INTEGER); INSERT INTO b VALUES(1,8),(1,9),(3,7);SELECT a.*,b.n FROM a LEFT JOIN b ON a.k=b.k ORDER BY a.k,b.n; SELECT k,x.k,y.k FROM a x FULL JOIN b y USING(k) ORDER BY k;"
+    assert runScript(sql,mut eng)==0
+    assert eng.out.to_str()?=="1|x|8\n1|x|9\n2|y|\n1|1|1\n1|1|1\n2|2|\n3||3\n"
+}
+test "grouped aggregate expressions and HAVING aliases" {
+    let eng=Engine {data:std.bytes.Bytes.new(),snapshot:std.bytes.Bytes.new()}
+    let sql="SELECT column1,sum(column2)+1 AS n,count(DISTINCT column2),group_concat(column2,':') FROM (VALUES('a',1),('b',2),('a',1),('b',3),('x',NULL)) GROUP BY 1 HAVING n>=3 ORDER BY n DESC; SELECT sum(column1) FILTER(WHERE column1>2) FROM (VALUES(1),(2),(3),(4));"
+    assert runScript(sql,mut eng)==0
+    assert eng.out.to_str()?=="b|6|2|2:3\na|3|1|1:1\n7\n"
+}
+test "compound SELECT duplicate handling and shared order" {
+    let eng=Engine {data:std.bytes.Bytes.new(),snapshot:std.bytes.Bytes.new()}
+    let sql="SELECT 1 AS x UNION ALL SELECT 2 UNION ALL SELECT 2 ORDER BY x DESC LIMIT 2; VALUES(1),(2),(3) EXCEPT SELECT 2 INTERSECT SELECT 3; SELECT 1 UNION SELECT 1.0; SELECT DISTINCT column1 COLLATE NOCASE FROM (VALUES('A'),('a'),('b'));"
+    assert runScript(sql,mut eng)==0
+    assert eng.out.to_str()?=="2\n2\n3\n1.0\nA\nb\n"
+}
+test "correlated scalar, EXISTS and IN subqueries" {
+    let eng=Engine {data:std.bytes.Bytes.new(),snapshot:std.bytes.Bytes.new()}
+    let sql="CREATE TABLE t(k INTEGER); INSERT INTO t VALUES(2),(3),(2); SELECT x.k,(SELECT COUNT(*) FROM t y WHERE y.k=x.k) FROM t x WHERE EXISTS (SELECT 1 FROM t y WHERE y.k=x.k) AND x.k IN (SELECT MAX(k) FROM t); SELECT (SELECT k FROM t WHERE k=0),EXISTS(SELECT 1);"
+    assert runScript(sql,mut eng)==0
+    assert eng.out.to_str()?=="3|1\n|1\n"
+}

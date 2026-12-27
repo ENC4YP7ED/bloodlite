@@ -1,0 +1,141 @@
+namespace bloodlite
+
+// The shell derives a column label from its original SQL through the
+// last comment before the comma or terminator. A trailing semicolon can
+// itself be comment text, so consume only trivia between lexer spans.
+fn literalLabelEnd(sql:str,start:u64,limit:u64) -> u64 {
+    let pos=start
+    while pos<limit {
+        let b=sql.byte(pos)
+        if b<=32 {pos+=1}
+        else if b==45 && ch(sql,pos+1)==45 {
+            pos+=2
+            while pos<limit && sql.byte(pos)!=10 {pos+=1}
+        } else if b==47 && ch(sql,pos+1)==42 {
+            pos+=2
+            while pos<limit {
+                if sql.byte(pos)==42 && ch(sql,pos+1)==47 {pos+=2;break}
+                pos+=1
+            }
+        } else {break}
+    }
+    while pos>start && sql.byte(pos-1)<=32 {pos-=1}
+    pos
+}
+
+// Column-free literal lists require neither a table scan nor a sort.
+// Keep token spelling for shell headers. Operators, aliases, numbers
+// with special syntax and any trailing clause use the full planner.
+fn literalProjection(c:Cursor) -> Option<ResultSet> {
+    let n=c.ts.len()
+    if c.at!=0 || n<3 || n>129 || n%2==0 {return .None}
+    let first=c.ts[1]
+    if first.tag!=4 && first.tag!=2 && first.key!="NULL" && first.key!="TRUE" && first.key!="FALSE" {return .None}
+    let names=Vec.with_capacity<str>(n/2)
+    let cells=Vec.with_capacity<Value>(n/2)
+    for i in 0..n/2 {
+        let j=1+i*2
+        if j>1 && c.ts[j-1].key!="," {return .None}
+        let tok=c.ts[j]
+        let v=Value {}
+        if tok.tag==4 {
+            if tok.value.is_empty() || tok.value.len()>18 {return .None}
+            let x:i64=0
+            for k in 0..tok.value.len() {
+                let b=tok.value.byte(k)
+                if !digit(b) {return .None}
+                x=x*10+(b-48).to_i64()
+            }
+            v=intv(x)
+        } else if tok.tag==2 {v=txt(tok.value)}
+        else if tok.key=="TRUE" {v=intv(1)}
+        else if tok.key=="FALSE" {v=intv(0)}
+        else if tok.key!="NULL" {return .None}
+        let end=literalLabelEnd(c.sql,tok.end,c.ts[j+1].start)
+        names.push(c.sql[tok.start..end].clone())
+        cells.push(v)
+    }
+    .Some(ResultSet {names,rows:[Row {id:1,cells}]})
+}
+
+test "literal projection retains labels and rejects trailing operations" {
+    let a=cursorOf("SELECT 007,'it''s',NULL,False")
+    let rs=literalProjection(a) ?? ResultSet {}
+    assert rs.names.len()==4 && rs.names[0]=="007" && rs.names[1]=="'it''s'"
+    assert rs.rows[0].cells[0].num==7 && rs.rows[0].cells[1].text=="it's"
+    let labels=literalProjection(cursorOf("SELECT 'x' /* ok */ , 2 -- hi;")) ?? ResultSet {}
+    assert labels.names[0]=="'x' /* ok */" && labels.names[1]=="2 -- hi;"
+    for sql in ["SELECT 5+7","SELECT 1.5","SELECT 1 AS x","SELECT 1 FROM t","SELECT NULL LIMIT 0"] {
+        assert literalProjection(cursorOf(sql)) is .None
+    }
+}
+
+// A complete list-mode script of constants against an empty database does
+// not need a catalog, session, token arrays or a materialized ResultSet.
+// Stage the result privately. Anything outside the grammar, even at the
+// very end, must run from the beginning with the ordinary shell.
+fn constantSpace(s:str,mut pos:u64) {
+    while pos<s.len() {
+        let b=s.byte(pos)
+        if b!=32 && b!=9 && b!=10 && b!=13 && b!=12 {break}
+        pos+=1
+    }
+}
+fn constantScript(s:str,mut dst:std.bytes.Bytes) -> bool {
+    let pos:u64=0
+    constantSpace(s,mut pos)
+    if pos==s.len() {return false}
+    while pos<s.len() {
+        if !literalKeyword(s,mut pos,"SELECT") {return false}
+        loop (col:u64=0) {
+            if col>=64 {return false}
+            constantSpace(s,mut pos)
+            let b=ch(s,pos)
+            if digit(b) {
+                let start=pos
+                while digit(ch(s,pos)) {pos+=1}
+                if pos-start>18 {return false}
+                let first=start
+                while first+1<pos && s.byte(first)==48 {first+=1}
+                dst.push_str(s[first..pos])
+            } else if b==39 {
+                pos+=1
+                loop (quoteStep:u64=0) {
+                    if pos==s.len() {return false}
+                    let x=s.byte(pos)
+                    pos+=1
+                    if x==39 {
+                        if ch(s,pos)!=39 {break}
+                        pos+=1
+                    }
+                    if x<32 {return false}
+                    dst.push_byte(x)
+                    continue(quoteStep+1)
+                }
+            } else if literalKeyword(s,mut pos,"TRUE") {dst.push_byte(49)}
+            else if literalKeyword(s,mut pos,"FALSE") {dst.push_byte(48)}
+            else if !literalKeyword(s,mut pos,"NULL") {return false}
+            constantSpace(s,mut pos)
+            if ch(s,pos)!=44 {break}
+            dst.push_byte(124)
+            pos+=1
+            continue(col+1)
+        }
+        dst.push_byte(10)
+        if pos==s.len() {break}
+        if s.byte(pos)!=59 {return false}
+        pos+=1
+        constantSpace(s,mut pos)
+    }
+    true
+}
+
+test "constant scripts reject mixed tails and unsupported expressions" {
+    let dst=std.bytes.Bytes.new()
+    assert constantScript(" SeLeCt 007, 'it''s útil', Null,False; SELECT 000,True",mut dst)
+    assert dst.to_str()?=="7|it's útil||0\n0|1\n"
+    for s in ["SELECT 5+7","SELECT 1.5","SELECT 1 AS x","SELECT 000 FROM t","SELECT NULL LIMIT 0","SELECT 2; SELECT 1,","SELECT 'a","SELECT 1; CREATE TABLE t(x)","SELECT 1; .print ok","SELECT 1; SELECT 42e0","SELECT 0x7f","SELECT TrueX","SELECT 'a\nb'","SELECT 7; SELECT -5",""] {
+        let skip=std.bytes.Bytes.new()
+        assert !constantScript(s,mut skip)
+    }
+}

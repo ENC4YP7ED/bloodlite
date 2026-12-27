@@ -1,0 +1,293 @@
+namespace bloodlite
+
+// Shell-only operating system services. WebAssembly has neither a process
+// working directory nor a blocking clock and never registers these calls.
+fn hostScalarName(t:Token) -> bool {
+    if std.os.target_os()==3u8 {return false}
+    t.key=="SHELL_TEMP_FILENAME" || t.key=="USLEEP" || t.key=="REALPATH" ||
+        (t.tag==3 && (same(t.value,"shell_temp_filename") || same(t.value,"realpath") || same(t.value,"usleep")))
+}
+fn hostReadToken(t:Token) -> bool {
+    std.os.target_os()!=3u8 && (writeFileToken(t) || t.key=="READFILE" || t.key=="DISKUSED" || (t.tag==3 && (same(t.value,"readfile") || same(t.value,"diskused"))))
+}
+fn rejectStoredReads(c:Cursor,start:u64,stop:u64) fails {Problem} {
+    for k in start..stop {
+        if k+1<stop && c.ts[k+1].key=="(" && hostReadToken(c.ts[k]) {
+            let name=std.text.ascii_lower_str(c.ts[k].value)
+            fail Problem {message:"unsafe use of $name()"}
+        }
+    }
+}
+fn checkHostScalar(t:Token) fails {Problem} {
+    if hostScalarName(t) {
+        let name=std.text.ascii_lower_str(t.value)
+        fail Problem {message:"unsafe use of $name()"}
+    }
+}
+
+// Resolve the longest existing prefix through the OS before folding a
+// nonexistent tail. Preserve a final unresolved "." or ".." component.
+fn posixShellPath(path:str,wd:str) -> str needs {std.sys.Fs} {
+    let full=if path.starts_with("/") {path.clone()} else {std.path.join(wd,path)}
+    let i=full.len()
+    while i>1 && full.byte(i-1)==47 {i-=1}
+    let end=i
+    let base="/"
+    while i>1 {
+        let prefix=full[0..i].clone()
+        let real=try {
+            let _=std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(prefix))?
+            std.path.resolve(prefix)?
+        } catch {_=>""}
+        if real!="" {base=real;break}
+        while i>1 && full.byte(i-1)!=47 {i-=1}
+        while i>1 && full.byte(i-1)==47 {i-=1}
+    }
+    while i<end {
+        if full.byte(i)==47 {i+=1;continue}
+        let at=i
+        while i<end && full.byte(i)!=47 {i+=1}
+        let part=full[at..i]
+        if i<end && part=="." {continue}
+        if i<end && part==".." {base=std.path.parent(base) ?? "/";continue}
+        if base!="/" {base.push("/")}
+        base.push(part)
+    }
+    base
+}
+fn nativeShellPath(s:str) -> str needs {std.sys.Fs} {
+    let wd=std.path.resolve(".") ?? {return ""}
+    if s.is_empty() {return wd}
+    if std.os.target() is .Windows {
+        // The shell removes trailing separators before resolving DOS drives.
+        // On the current drive, C: therefore denotes the working directory.
+        let end=s.len()
+        while end>1 && (s.byte(end-1)==47 || s.byte(end-1)==92) {end-=1}
+        if end>=2 && s.byte(1)==58 && wd.len()>=2 && same(s[0..2].clone(),wd[0..2].clone()) {
+            if end==2 {return wd}
+            if s.byte(2)!=47 && s.byte(2)!=92 {
+                return std.path.normalize_in(.Windows,std.path.join_in(.Windows,wd,s[2..end].clone()))
+            }
+        }
+        let base=if (s.starts_with("/") || s.starts_with("\\")) && !s.starts_with("\\\\") && wd.len()>=2 && wd.byte(1)==58 {let drive=wd[0..2].clone();drive.push(s);drive} else {std.path.join_in(.Windows,wd,s)}
+        return std.path.normalize_in(.Windows,base)
+    }
+    posixShellPath(s,wd)
+}
+
+// The expression interpreter holds no filesystem or clock service. Collect
+// a missing pathname here and resolve it only at the native shell boundary.
+// No database image, stream, or delay is published by a speculative pass.
+struct ShellServices {
+    log:ExportLog=ExportLog {}
+    schemas:Vec<str> = []
+    shadow:bool=false
+    home:str=""
+    read:bool=false
+    files:Map<str,Value> = Map.new<str,Value>()
+    bytes:u64=0
+    paths:Map<str,str> = Map.new<str,str>()
+    pending:str=""
+    asked:bool=false
+    micros:u64=0
+}
+// First look for the discriminating bytes away from the start of the
+// identifier. Most ordinary SQL can use the original interpreter directly.
+fn usesHostServices(input:[u8]) -> bool {
+    let i:u64=4
+    while i<input.len() {
+        i=std.bytes.find_byte2(input,i,input.len(),80,112)
+        if i==input.len() {break}
+        if i>=5 && std.bytes.eq_ignore_ascii_case(input,i-5,i+1,"usleep") {return true}
+        if i+4<=input.len() && std.bytes.eq_ignore_ascii_case(input,i-4,i+4,"realpath") {return true}
+        if i>=9 && i+10<=input.len() && std.bytes.eq_ignore_ascii_case(input,i-9,i+10,"shell_temp_filename") {return true}
+        i+=1
+    }
+    i=3
+    while i+5<=input.len() {
+        i=std.bytes.find_byte2(input,i,input.len(),75,107)
+        if i+5>input.len() {break}
+        if (input[i-1]|32u8)==115u8 && std.bytes.eq_ignore_ascii_case(input,i-3,i+5,"diskused") {return true}
+        i+=1
+    }
+    i=4
+    while i+4<=input.len() {
+        i=std.bytes.find_byte2(input,i,input.len(),70,102)
+        if i+4>input.len() {break}
+        if i>=5 && std.bytes.eq_ignore_ascii_case(input,i-5,i+4,"writefile") {return true}
+        if std.bytes.eq_ignore_ascii_case(input,i-4,i+4,"readfile") {return true}
+        i+=1
+    }
+    false
+}
+fn needsHostServices(sql:[u8],db:Database) -> bool {
+    if usesHostServices(sql) {return true}
+    for t in db.tables {if usesHostServices(std.bytes.of_str(t.sql)) {return true}}
+    for obj in db.objects {if usesHostServices(std.bytes.of_str(obj.sql)) {return true}}
+    false
+}
+fn readShellFile(key:str,remaining:u64) -> Value needs {std.sys.Fs,std.os.Libc} {
+    if key.is_empty() {return Value {}}
+    let path=std.path.OsPath.from_bytes(std.text.from_hex(key) ?? {return Value {}})
+    let stat=std.sys.Fs.stat_follow_os(path) ?? {return Value {}}
+    if !(stat.kind is .File) && (!(stat.kind is .Dir) || std.os.target() is .Windows) {return Value {}}
+    let mode=if std.os.target() is .Windows {std.sys.OpenHow.Read} else {std.sys.OpenHow.ReadNonBlock}
+    let fd=std.sys.Fs.open_os(path,mode) ?? {return Value {}}
+    defer std.sys.Fs.close_quiet(move fd)
+    let actual=std.sys.Fs.stat_fd(fd) ?? {return Value {}}
+    if actual.kind is .Dir && !(std.os.target() is .Windows) {
+        let size=std.os.Fd.lseek(fd,0,std.os.SEEK_END) ?? {return Value {text:"io"}}
+        if size>10000000 {return Value {text:"large"}}
+        return Value {text:"io"}
+    }
+    if !(actual.kind is .File) {return Value {}}
+    if actual.len>10000000 || actual.len>remaining {return Value {text:"large"}}
+    let raw=std.bytes.Bytes.new()
+    while raw.len()<actual.len {
+        let n=std.sys.Fs.read_some_max(fd,mut raw,actual.len-raw.len()) ?? {return Value {}}
+        if n==0 {return Value {}}
+    }
+    Value.from_blob(raw.view_of())
+}
+fn tempHome() -> str needs {std.sys.Env} {
+    if std.os.target() is .Windows {
+        let profile=std.sys.Env.var_non_empty("USERPROFILE") ?? ""
+        if !profile.is_empty() {return profile}
+        let home=std.sys.Env.var_non_empty("HOME") ?? ""
+        if !home.is_empty() {return home}
+        let drive=std.sys.Env.var_non_empty("HOMEDRIVE") ?? ""
+        let dir=std.sys.Env.var_non_empty("HOMEPATH") ?? ""
+        if !drive.is_empty() && !dir.is_empty() {drive.push(dir);return drive}
+        return "c:\\"
+    }
+    std.sys.home_dir() ?? "/tmp"
+}
+fn shellTemporaryName(s:Session,extension:Value) -> Value fails {Problem} {
+    let name=std.hot.try_with_box_mut<ShellServices,str>(s.hostSource,|mut service|{service.home.clone()}) ?? ""
+    name.push(if std.os.target() is .Windows {"\\temp-"} else {"/temp-"})
+    let alphabet="0123456789abcdefghijklmnopqrstuvwxyz"
+    let bytes=randomBytes(s.randomSource,31)?
+    for b in bytes.view_of() {
+        let slot=b.to_u64()%36
+        name.push(alphabet[slot..slot+1])
+    }
+    name.push(".")
+    if extension.kind==0 {return txt(name)}
+    let suffix=valueBytes(extension)
+    let buf=std.bytes.Bytes.new()
+    buf.push_str(name)
+    buf.push_bytes(suffix[0..rawEnd(suffix)])
+    textFromBytes(buf.view_of())
+}
+fn hostScalar(op:str,v:Value,s:Session) -> Value fails {Problem} {
+    let name=std.text.ascii_lower_str(op)
+    if s.inTrigger && (!s.settings.trusted || op=="READFILE" || op=="DISKUSED") {fail Problem {message:"unsafe use of $name()"}}
+    if s.describe {return Value {}}
+    if s.hostSource==0 {fail Problem {message:"no such function: $name"}}
+    if op=="DISKUSED" {return shellDiskUsed(s,v)?}
+    if op=="SHELL_TEMP_FILENAME" {return shellTemporaryName(s,v)?}
+    if op=="USLEEP" {
+        let count=integerValue(v).to_i32().to_i64()
+        if count>0 {
+            let ok=std.hot.try_with_box_mut<ShellServices,bool>(s.hostSource,|mut service|{
+                if service.micros>9223372036854775u64-count.to_u64() {return false}
+                service.micros+=count.to_u64()
+                true
+            }) ?? false
+            if !ok {fail Problem {message:"integer overflow",runtime:true}}
+        }
+        return intv(count)
+    }
+    if v.kind==0 {return Value {}}
+    let source=valueBytes(v)
+    let end=rawEnd(source)
+    if op=="READFILE" {
+        let input=std.enc.hex_str_in(source[0..end],.Upper)
+        let file=std.hot.try_with_box_mut<ShellServices,Value>(s.hostSource,|mut service|{
+            if shellOverlay(service.log,input) is .Some(v) {return v}
+            let item=service.files.get(input) ?? {
+                if !service.asked {service.asked=true;service.pending=input.clone();service.read=true}
+                return Value {}
+            }
+            item
+        }) ?? Value {}
+        if file.kind==0 && file.text=="io" {fail Problem {message:"disk I/O error",code:10,runtime:true}}
+        if file.kind==0 && !file.text.is_empty() {fail Problem {message:"string or blob too big",code:18,runtime:true}}
+        return file
+    }
+    let input=std.text.from_utf8_lossy(source[0..end])
+    let suffix=end
+    if !(std.os.target() is .Windows) && std.path.OsPath.from_bytes(source[0..end]).is_valid_utf8()==false {
+        // Preserve the raw POSIX leaf even when it cannot be decoded as UTF-8.
+        suffix=0
+        for i in 0..end {if source[i]==47 {suffix=i+1}}
+        input=std.text.from_utf8_lossy(source[0..suffix])
+    }
+    let path=std.hot.try_with_box_mut<ShellServices,str>(s.hostSource,|mut service|{
+        let result=service.paths.get(input) ?? {
+            if !service.asked {service.asked=true;service.pending=input.clone()}
+            return ""
+        }
+        result
+    }) ?? ""
+    if path.is_empty() {return Value {}}
+    if suffix<end {
+        let raw=std.bytes.Bytes.new()
+        raw.push_str(path)
+        if path!="/" {raw.push_str("/")}
+        raw.push_bytes(source[suffix..end])
+        return textFromBytes(raw.view_of())
+    }
+    txt(path)
+}
+fn runHostedBatch(script:str,frames:[i64],mut eng:Engine) -> i64 needs {std.sys.Fs,std.sys.Clock,std.sys.Env,std.sys.Random,std.os.Libc} {
+    let service=ShellServices {home:tempHome()}
+    let previous=eng.state.randomSource
+    let random=if previous==0 {openSqlRandom()} else {previous}
+    defer {if previous==0 {closeSqlRandom(random)}}
+    eng.state.randomSource=random
+    let block=if random==0 {0u64} else {std.hot.try_with_box_mut<SqlRandom,u64>(random,|mut rng|{rng.block}) ?? 0}
+    loop (requests:u64=0) {
+        let copy=eng.clone()
+        let id=std.hot.box_new_shared(move service)
+        copy.state.hostSource=id
+        let code=runBatch(script,frames,mut copy)
+        copy.state.hostSource=0
+        copy.state.randomSource=previous
+        service=std.hot.box_take<ShellServices>(id)
+        if service.log.changed || (service.log.committed!=0 && (!copy.requestPath.is_empty() || service.log.next<service.log.committed)) {
+            eng.errors="BloodLite: inconsistent external file operation during replay\n"
+            return 2
+        }
+        let replay=false
+        if !service.asked && copy.requestPath.is_empty() && code<2 && service.log.next!=0 {
+            replay= !publishShellExports(mut service.log,copy)
+        }
+        if !replay && (!service.asked || !copy.requestPath.is_empty()) {
+            if service.micros>0 && copy.requestPath.is_empty() {
+                std.time.sleep(std.time.nanos(service.micros*1000))
+            }
+            eng=move copy
+            return code
+        }
+        if requests>=512 {eng.errors="BloodLite: too many distinct path requests\n";return 2}
+        if random!=0 {
+            let _=std.hot.try_with_box_mut<SqlRandom,bool>(random,|mut rng|{rng.block=block;true})
+        }
+        rewindShellExports(mut service.log)
+        if replay {service.micros=0;continue(requests+1)}
+        let input=std.mem.replace(mut service.pending,"")
+        if service.read {
+            let item=readShellFile(input,67108864-service.bytes)
+            service.bytes+=item.text.len()/2
+            service.files.insert(input,move item)
+            service.read=false
+        } else {
+            let path=nativeShellPath(input)
+            service.paths.insert(input,path)
+        }
+        service.asked=false
+        service.micros=0
+        continue(requests+1)
+    }
+}

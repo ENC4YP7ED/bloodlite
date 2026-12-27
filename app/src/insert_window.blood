@@ -1,0 +1,165 @@
+namespace bloodlite
+
+// An insert below the high key cannot use the right-edge split. Assemble
+// the two or three neighboring leaves from the existing image, keeping
+// their old cell positions wherever a separator need not move that row.
+fn insertWindow(prior:[u8],mut image:std.bytes.Bytes,old:Table,t:Table,width:u64,encoding:u64,wipe:bool,vacuum:bool) -> bool fails {std.Malformed,std.NotFound} {
+    let n=old.rows.len()
+    if n==0 || t.rows.len()!=n+1 || t.rows[n].id>=old.rows[n-1].id {return false}
+    let row=t.rows[n]
+    // Overflow chains are allocated before sibling splits. In databases
+    // with an auto-vacuum map all new frames must skip its reserved slots.
+    for k in 0..n {if !sameStoredRow(old.rows[k],t.rows[k]) {return false}}
+    image.push_bytes(prior)
+    insertWindowRow(mut image,t,row,width,encoding,wipe,vacuum,false)?
+}
+
+// Use the actual image at the previous insertion, including rows staged
+// earlier in the current statement. The target leaf rejects duplicate keys.
+fn insertWindowRow(mut image:std.bytes.Bytes,t:Table,row:Row,width:u64,encoding:u64,wipe:bool,vacuum:bool,staged:bool) -> bool fails {std.Malformed,std.NotFound} {
+    let roots=std.bytes.Bytes.new()
+    if vacuum {roots.resize(1,2)}
+    let cell=std.bytes.Bytes.new()
+    let oldSize=image.len()
+    if pack_record(encoding,width,row,t.cols,mut cell,mut image,roots)!="" {return false}
+    if staged && image.len()>oldSize && be(image,36,4)!=0 {return false}
+    let root=catalogNode(image.view_of(),width,t.root,wipe)?
+    let promote=root.page.byte(0)==13
+    let i:u64=0
+    let count:u64=1
+    let first:u64=0
+    let siblings:Vec<SchemaLeaf> = []
+    if promote {
+        siblings.push(root.clone())
+    } else {
+        // Only the immediate parent owns this window of leaf dividers.
+        // Higher levels keep their pointers and bounds when this branch
+        // has room to absorb the new separator.
+        for depth in 0..16 {
+            if root.page.byte(0)!=5 {return false}
+            i=0
+            while i<root.state.entries.len() && root.state.entries[i].key<row.id {i+=1}
+            let at=if i==root.state.entries.len() {8u64} else {root.state.entries[i].pos}
+            let next=be(root.page,at,4)
+            if next<2 || next>oldSize/width {return false}
+            if image.view_of()[(next-1)*width]==13 {break}
+            if depth==15 {return false}
+            root=catalogNode(image.view_of(),width,next,wipe)?
+        }
+        let children=root.state.entries.len()+1
+        count=std.num.min(children,3u64)
+        if i>0 {first=std.num.min(i-1,children-count)}
+        for j in first..first+count {
+            let at=if j==children-1 {8u64} else {root.state.entries[j].pos}
+            let leaf=catalogNode(image.view_of(),width,be(root.page,at,4),wipe)?
+            if leaf.page.byte(0)!=13 {return false}
+            siblings.push(leaf)
+        }
+    }
+    let used=10+cell.len()
+    for c in siblings[i-first].state.entries {used+=c.size+2}
+    for c in siblings[i-first].state.entries {if c.key==row.id {return false}}
+    if used<=width {
+        let slot=PageCell {pos:0,size:cell.len(),key:row.id,spilled:image.len()>oldSize}
+        if !trySchemaInsert(mut siblings[i-first],cell,slot)? {return false}
+        image.copy_from_slice(siblings[i-first].base,siblings[i-first].page,0,width)
+        return true
+    }
+    if promote {
+        // A root split moves only the directory and live cell tail.
+        // Old root payload survives beneath its replacement branch.
+        let child=newPage(width,mut image,roots)
+        siblings[0].base=child
+        let header=8+2*root.state.entries.len()
+        for k in header..root.state.top {siblings[0].page.set(k,0)}
+        root=if wipe {freshGrowthNode(width,root.base,5,[])} else {freshGrowthNode(width,root.base,5,root.page)}
+    }
+    // Interior separators reuse their old pointer slots. The final
+    // separator may be new, as in a row replacement that grew.
+    if balanceStagedWindow(width,mut image,roots,mut siblings,i-first,row.id,cell,true,staged)?!="" {return false}
+    let before=root.state.entries.len()
+    if storeCatalogWindow(mut image,mut root,mut siblings,first,count,width)? {return true}
+    // A single new separator did not fit. The earlier ones already
+    // replaced the old window, leaving only this final key unplaced.
+    if wipe || siblings.len()!=count+1 || root.state.entries.len()!=before {return false}
+    splitInsertParent(mut image,roots,width,t.root,mut root,siblings,first+count-1)?
+}
+
+
+// The pending divider belongs in the sorted stream, without a physical
+// slot on the old interior page. All other slots retain their offsets.
+fn splitInsertParent(mut image:std.bytes.Bytes,roots:[u8],width:u64,table:u64,mut node:SchemaLeaf,siblings:Vec<SchemaLeaf>,pending:u64) -> bool fails {std.Malformed,std.NotFound} {
+    let count=siblings.len()
+    let last=siblings[count-2].state.entries
+    if pending>node.state.entries.len() || last.is_empty() {return false}
+    let key=last[last.len()-1].key
+    if pending>0 && node.state.entries[pending-1].key>=key {return false}
+    if pending<node.state.entries.len() && node.state.entries[pending].key<=key {return false}
+    let pages:Vec<u64> = []
+    for leaf in siblings {pages.push(leaf.base)}
+    pages.sort_by {a,b=>a.cmp(b)}
+    let at=if pending==node.state.entries.len() {8u64} else {node.state.entries[pending].pos}
+    node.page.put_u32_be(at,(pages[count-1]/width+1).to_u32())
+    image.copy_from_slice(pages[count-1],siblings[count-1].page,0,width)
+    let tree=GrowthTree {width}
+    let level=GrowthLevel {tag:5}
+    let parent=GrowthLevel {tag:5}
+    let divider=pages[count-2]/width+1
+    if node.base==(table-1)*width {
+        loadInsertLevel(mut level,mut node,pending,divider,key)
+    } else {
+        let upper=catalogNode(image.view_of(),width,table,false)?
+        if upper.page.byte(0)!=5 {return false}
+        let end=upper.state.entries.len()
+        let found=false
+        // Bring each promoted divider back between adjacent branches.
+        // splitGrowth works on the final two or three parent pages.
+        for j in 0..end+1 {
+            let at=if j==end {8u64} else {upper.state.entries[j].pos}
+            let no=be(upper.page,at,4)
+            if no==node.base/width+1 {
+                if found || (end>2 && j+1<end) {return false}
+                loadInsertLevel(mut level,mut node,pending,divider,key)
+                found=true
+            } else {
+                let child=catalogNode(image.view_of(),width,no,false)?
+                if child.page.byte(0)!=5 {return false}
+                loadCatalogLevel(mut level,mut child)
+            }
+            if j<end {
+                let pos=level.raw.len()
+                level.raw.push_u32_be(level.right.to_u32())
+                put_var(mut level.raw,upper.state.entries[j].key.to_u64())
+                level.slots.push(PageCell {key:level.slots.len().to_i64(),pos,size:level.raw.len()-pos,spilled:false})
+            }
+        }
+        if !found {return false}
+        loadCatalogLevel(mut parent,mut upper)
+    }
+    tree.levels.push(level)
+    if !parent.nodes.is_empty() {tree.levels.push(parent)}
+    if !splitGrowth(mut tree,mut image,roots,0)? {return false}
+    flushGrowth(tree,mut image)
+    true
+}
+
+fn loadInsertLevel(mut level:GrowthLevel,mut node:SchemaLeaf,pending:u64,child:u64,key:i64) {
+    for i in 0..node.state.entries.len()+1 {
+        if i==pending {
+            let pos=level.raw.len()
+            level.raw.push_u32_be(child.to_u32())
+            put_var(mut level.raw,key.to_u64())
+            level.slots.push(PageCell {key:level.slots.len().to_i64(),pos,size:level.raw.len()-pos,spilled:false})
+        }
+        if i<node.state.entries.len() {
+            let c=node.state.entries[i]
+            let rank=level.slots.len().to_i64()
+            level.slots.push(PageCell {key:rank,pos:level.raw.len(),size:c.size,spilled:false})
+            level.raw.push_bytes(node.page.view_range(c.pos,c.pos+c.size))
+            node.state.entries[i].key=rank
+        }
+    }
+    level.nodes.push(node.clone())
+    level.ends.push(level.slots.len()-1)
+    level.right=be(node.page,8,4)
+}

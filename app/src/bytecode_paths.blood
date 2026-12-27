@@ -1,0 +1,132 @@
+namespace bloodlite
+
+// An ordered prefix fixes zero or more index fields, followed by at most
+// one interval. Residual terms still run against each row in the scan.
+struct BCPath {
+    cursor:i64=0, prefix:Vec<Value> = [], point:bool=false
+    low:Value=Value {}, high:Value=Value {}, seek:str="", stop:str=""
+    skipNull:bool=false, tests:Vec<Expr> = [], rank:i64=0, full:bool=false, uncovered:bool=false, width:i64=0
+}
+fn bcIndexPath(t:Table,ix:SchemaObject,terms:Vec<Expr>,cursor:i64) -> BCPath {
+    let path=BCPath {cursor,tests:terms.clone()}
+    let nullable=false
+    for j in 0..ix.columns.len() {
+        let rest:Vec<Expr> = []
+        let col=ix.columns[j]
+        let fixed=false
+        let bounds:Vec<Expr> = []
+        let lower=""
+        let upper=""
+        let low=Value {}
+        let high=Value {}
+        let skip=false
+        for e in path.tests {
+            let b=qsBounds(t,e,ix,j)
+            if !b.eq && !b.low && !b.high {rest.push(e.clone());continue}
+            if e.args.is_empty() || e.args[0].op!="COL" || (e.args.len()>1 && e.args[1].op!="") {rest.push(e.clone());continue}
+            if b.eq && (e.op=="=" || e.op=="==" || e.op=="IS" || e.op=="ISNULL") && !fixed {
+                let key=if e.args.len()<2 {Value {}} else {e.args[1].val.clone()}
+                if key.kind==0 {nullable=true}
+                path.prefix.push(key)
+                fixed=true
+            } else if b.low && b.high && e.op=="BETWEEN" && lower=="" && upper=="" && e.args[2].op=="" {
+                bounds.push(e.clone())
+                lower="GE";upper="GT"
+                low=e.args[1].val.clone();high=e.args[2].val.clone()
+            } else if b.low && lower=="" && (e.op==">" || e.op==">=" || e.op=="NOTNULL" || e.op=="IS NOT") {
+                bounds.push(e.clone())
+                lower=if e.op==">=" {"GE"} else {"GT"}
+                if e.args.len()>1 {low=e.args[1].val.clone()}
+            } else if b.high && upper=="" && (e.op=="<" || e.op=="<=") {
+                bounds.push(e.clone())
+                upper=if e.op=="<=" {"GT"} else {"GE"}
+                high=e.args[1].val.clone()
+            } else {rest.push(e.clone())}
+        }
+        path.tests=rest
+        if fixed {
+            for e in bounds {path.tests.push(e.clone())}
+            path.rank+=10
+            continue
+        }
+        if lower!="" || upper!="" {
+            if lower!="" {path.rank+=2}
+            if upper!="" {path.rank+=2}
+            if lower=="" && !t.cols[col].required {lower="GT";skip=true}
+            if ix.descending[j] {
+                if upper!="" {path.seek=if upper=="GT" {"GE"} else {"GT"}}
+                if lower!="" {path.stop=if lower=="GT" {"GE"} else {"GT"}}
+                path.low=high;path.high=low
+            } else {
+                path.seek=lower;path.stop=upper
+                path.low=low;path.high=high
+            }
+            path.skipNull=skip
+        }
+        break
+    }
+    path.point=ix.unique && path.prefix.len()==ix.columns.len() && !nullable
+    if path.point {path.rank+=100}
+    path
+}
+fn bcWritePath(t:Table,db:Database,indexes:Vec<u64>,filter:Expr) -> BCPath fails {Problem} {
+    let w=BCWhere {}
+    bcSplit(mut w,t,filter,false)?
+    let best=BCPath {point:w.seek=="SeekRowid"}
+    if w.seek!="" || w.stop!="" || !w.constants.is_empty() {return best}
+    for j in 0..indexes.len() {
+        let ix=db.objects[indexes[j]]
+        let path=if derivedIndex(ix) {bcDerivedPath(t,ix,w.tests,j.to_i64()+1)?} else {bcIndexPath(t,ix,w.tests,j.to_i64()+1)}
+        if path.rank>best.rank {best=path}
+    }
+    best
+}
+fn bcBoundAffinity(mut b:BCProgram,t:Table,ix:SchemaObject,j:u64,v:Value,reg:i64) {
+    if ix.columns[j]>=t.cols.len() {return}
+    let a=bcAffinity(t.cols[ix.columns[j]].decl)
+    if a==65 || (a==66 && v.kind==3) || (a>66 && numeric(v)) {return}
+    b.ops.push(BCOp {name:"Affinity",p1:reg,p2:1,p4:if a==66 {"B"} else {"C"}})
+}
+fn bcIndexOpen(mut b:BCProgram,t:Table,ix:SchemaObject,cursor:i64,write:bool,flags:i64) {
+    b.ops.push(BCOp {name:if write {"OpenWrite"} else {"OpenRead"},p1:cursor,p2:ix.root.to_i64(),p4:bcIndexLayout(t,ix),p5:flags})
+}
+fn bcIndexStart(mut b:BCProgram,t:Table,ix:SchemaObject,path:BCPath,cursor:i64,write:bool,result:bool,update:bool) -> BCScan fails {Problem} {
+    let start=b.ops.len()
+    let prefix=path.prefix.len()
+    let equality=!path.full && path.seek=="" && path.stop==""
+    let fullKey=equality && prefix==ix.columns.len() && ix.expressions.is_empty()
+    for key in path.prefix {if key.kind==0 {fullKey=false}}
+    b.width=std.num.max(b.width,path.width)
+    let cover=!write && path.tests.is_empty() && !path.uncovered
+    if !cover {
+        let flag:i64=if write && !result && path.tests.is_empty() && !path.uncovered {8} else {0}
+        b.ops.push(BCOp {name:if write {"OpenWrite"} else {"OpenRead"},p2:t.root.to_i64(),p4:"${t.cols.len()}",p5:flag})
+    }
+    bcIndexOpen(mut b,t,ix,cursor,write,if equality {2} else {0})
+    let width=prefix.to_i64()
+    let first=bcAlloc(mut b,if equality || path.full {width} else {width+1})
+    for j in 0..prefix {bcValue(mut b,path.prefix[j],first+j.to_i64())?}
+    let seekWidth=width
+    if path.seek!="" {
+        bcValue(mut b,path.low,first+width)?
+        seekWidth+=1
+    }
+    for j in 0..prefix {bcBoundAffinity(mut b,t,ix,j,path.prefix[j],first+j.to_i64())}
+    if path.seek!="" && !(path.skipNull && path.low.kind==0) {bcBoundAffinity(mut b,t,ix,prefix,path.low,first+width)}
+    let seek=if seekWidth==0 {"Rewind"} else if path.seek=="GT" {"SeekGT"} else {"SeekGE"}
+    b.ops.push(BCOp {name:seek,p1:cursor,p2:-1,p3:first,p4:"$seekWidth"})
+    let stopWidth=width
+    if path.stop!="" {
+        bcValue(mut b,path.high,first+width)?
+        if !(path.skipNull && path.high.kind==0) {bcBoundAffinity(mut b,t,ix,prefix,path.high,first+width)}
+        stopWidth+=1
+    }
+    let head=bcHere(b)
+    if stopWidth>0 {
+        b.ops.push(BCOp {name:if path.stop=="GE" {"IdxGE"} else {"IdxGT"},p1:cursor,p2:-1,p3:first,p4:"$stopWidth"})
+    }
+    if !cover {bcEmit(mut b,"DeferredSeek",cursor,0,0)}
+    for term in path.tests {bcFilter(mut b,term,t,-2)?}
+    if !cover && !update {bcEmit(mut b,"FinishSeek",0,0,0)}
+    BCScan {start,open:start,first:head,point:path.point,plain:path.full,cursor,equal:fullKey,cover}
+}

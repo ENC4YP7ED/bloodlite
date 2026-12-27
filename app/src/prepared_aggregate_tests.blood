@@ -1,0 +1,67 @@
+namespace bloodlite
+
+test "Prepared aggregates keep bindings but read current rows after reset" {
+    let db=Connection.new()
+    db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY,x INTEGER)")?
+    let count=db.prepare("SELECT count(*) FROM t")?
+    let sum=db.prepare("SELECT sUm /* units */ (x) FROM t")?
+    assert count.compiled.kind==4 && sum.compiled.kind==4
+    assert sum.column_count()==1 && sum.column_name(0)?=="sUm /* units */ (x)"
+    assert sum.column_decltype(0)?==""
+    assert count.step(mut db)? && count.column(0)?.num==0
+    assert !count.step(mut db)?
+    count.reset()
+    assert sum.step(mut db)? && sum.column(0)?.kind==0
+    sum.reset()
+    db.exec("BEGIN")?
+    db.exec("INSERT INTO t VALUES(1,8),(2,NULL),(3,-3)")?
+    assert count.step(mut db)? && count.column(0)?.num==3
+    count.reset()
+    assert sum.step(mut db)? && sum.column(0)?.num==5
+    sum.reset()
+    db.exec("ROLLBACK")?
+    assert sum.step(mut db)? && sum.column(0)?.kind==0
+    sum.reset()
+    db.exec("INSERT INTO t VALUES(1,0.5)")?
+    assert sum.step(mut db)? && sum.column(0)?.kind==2
+}
+
+test "Prepared aggregates fall back on changed schemas, columns and settings" {
+    let db=Connection.new()
+    db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY,x INTEGER)")?
+    db.exec("INSERT INTO t VALUES(1,-11)")?
+    let s=db.prepare("SELECT max(x) FROM t")?
+    assert s.compiled.kind==4
+    db.exec("DROP TABLE t")?
+    db.exec("CREATE TABLE t(x INTEGER,id INTEGER PRIMARY KEY)")?
+    db.exec("INSERT INTO t VALUES(8,1)")?
+    assert s.step(mut db)? && s.column(0)?.num==8
+    s.reset()
+    assert s.compiled.kind==0
+    let again=db.prepare("SELECT max(x) FROM t")?
+    db.exec("PRAGMA query_only=ON")?
+    assert again.step(mut db)? && again.column(0)?.num==8
+    again.reset()
+    let fresh=db.prepare("SELECT max(x) FROM t")?
+    assert fresh.compiled.kind==0
+    db.exec("PRAGMA query_only=OFF")?
+    db.exec("ALTER TABLE t RENAME COLUMN x TO y")?
+    let failed=try {let _=again.step(mut db)?;false} catch {_=>true}
+    assert failed
+}
+
+test "Aggregate plans exclude expressions, literals and changed scan order" {
+    let db=Connection.new()
+    db.exec("CREATE TABLE t (x INTEGER, [null] INTEGER, [current_time] INTEGER)")?
+    for sql in ["SELECT count(NULL) FROM t","SELECT count(CURRENT_TIME) FROM t",
+        "SELECT max('x') FROM t","SELECT sum(x+1) FROM t","SELECT count(DISTINCT x) FROM t",
+        "SELECT min(x) FROM t WHERE x IS NULL","SELECT min(x),max(x) FROM t"] {
+        let q=db.prepare(sql)?
+        assert q.compiled.kind==0
+    }
+    let missing=try {let _=db.prepare("SELECT sum(oops) FROM t")?;false} catch {_=>true}
+    assert missing
+    db.exec("PRAGMA reverse_unordered_selects=ON")?
+    let reversed=db.prepare("SELECT sum(x) FROM t")?
+    assert reversed.compiled.kind==0
+}

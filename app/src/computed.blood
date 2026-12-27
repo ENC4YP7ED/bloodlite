@@ -1,0 +1,156 @@
+namespace bloodlite
+fn checkSafeEval(c:Cursor,start:u64,stop:u64) fails {Problem} {
+    for k in start..stop {
+        if k+1<stop && c.ts[k+1].key=="(" {checkHostScalar(c.ts[k])?}
+        if !c.replaySchema && expireToken(c.ts[k]) && k+1<stop && c.ts[k+1].key=="(" {
+            fail Problem {message:"unsafe use of expire()"}
+        }
+        if statementRandomToken(c.ts[k]) && k+1<stop && c.ts[k+1].key=="(" {
+            fail Problem {message:"unsafe use of stmtrand()"}
+        }
+        if shellPrintToken(c.ts[k]) && k+1<stop && c.ts[k+1].key=="(" {
+            fail Problem {message:"unsafe use of shell_putsnl()"}
+        }
+        if promptToken(c.ts[k]) && k+1<stop && c.ts[k+1].key=="(" {
+            fail Problem {message:"unsafe use of shell_prompt_test()"}
+        }
+        if tryEvalName(c.ts[k]) && k+1<stop && c.ts[k+1].key=="(" {
+            fail Problem {message:"unsafe use of tryeval()"}
+        }
+    }
+}
+fn checkComputed(e:Expr,context:str,trusted:bool,replay:bool) fails { Problem } {
+    if e.op=="ROWID" {fail Problem {message:"no such column: rowid"}}
+    if aggregation(e.op) {fail Problem {message:"misuse of aggregate function ${e.op}()"}}
+    if e.op=="EXPIRE" && !trusted && !replay {fail Problem {message:"unsafe use of expire()"}}
+    if ((e.op=="USLEEP" || e.op=="REALPATH" || e.op=="SHELL_TEMP_FILENAME") && !trusted) || e.op=="WRITEFILE" || e.op=="READFILE" || e.op=="DISKUSED" {
+        let name=std.text.ascii_lower_str(e.op)
+        fail Problem {message:"unsafe use of $name()"}
+    }
+    if e.op=="STMTRAND" && !trusted {fail Problem {message:"unsafe use of stmtrand()"}}
+    if e.op=="SHELL_PUTSNL" && !trusted {fail Problem {message:"unsafe use of shell_putsnl()"}}
+    if e.op=="SHELL_PROMPT_TEST" && !trusted {fail Problem {message:"unsafe use of shell_prompt_test()"}}
+    if e.op=="TRYEVAL" && !trusted {fail Problem {message:"unsafe use of tryeval()"}}
+    for k in ["USLEEP","REALPATH","SHELL_TEMP_FILENAME","TRYEVAL","SHELL_PUTSNL","SHELL_PROMPT_TEST","STMTRAND","LAST_INSERT_ROWID","RANDOM","RANDOMBLOB","CHANGES","TOTAL_CHANGES","SQLITE_VERSION","CURRENT_TIME","CURRENT_DATE","CURRENT_TIMESTAMP"] {
+        if e.op==k {fail Problem {message:"non-deterministic functions prohibited in $context"}}
+    }
+    for a in e.args {checkComputed(a,context,trusted,replay)?}
+}
+fn gatherInputs(e:Expr,mut inputs:Vec<u64>) {
+    if e.op=="COL" {inputs.push(e.index)}
+    for term in e.args {gatherInputs(term,mut inputs)}
+}
+fn computeField(t:Table,mut row:Row,j:u64,mut flags:Vec<i64>,s:Session,depth:u64) fails { Problem } {
+    if flags[j]==2 || t.cols[j].generated.is_empty() {return}
+    if flags[j]==1 || depth>50 {fail Problem {message:"generated column loop on \"${t.cols[j].name}\""}}
+    flags[j]=1
+    let expr=cursorOf(t.cols[j].generated)
+    let term=parseExpr(mut expr,t,1,0)?
+    finish(expr)?
+    let inputs:Vec<u64> = []
+    gatherInputs(term,mut inputs)
+    for k in inputs {computeField(t,mut row,k,mut flags,s,depth+1)?}
+    row.cells[j]=affinity(evalExpr(term,row,s)?,t.cols[j].decl)
+    flags[j]=2
+}
+fn computeRow(t:Table,mut row:Row,s:Session) fails { Problem } {
+    let flags:Vec<i64> = []
+    let any=false
+    for col in t.cols {flags.push(0);if !col.generated.is_empty() {any=true}}
+    if !any {return}
+    for j in 0..t.cols.len() {computeField(t,mut row,j,mut flags,s,0)?}
+}
+fn restoreVirtual(mut t:Table) -> str {
+    let any=false
+    for col in t.cols {if col.virtual {any=true;break}}
+    if !any {return ""}
+    let spec=Table {name:t.name.clone(),sql:"",cols:t.cols.clone(),rows:[],without:t.without}
+    for r in mut t.rows {
+        let flags:Vec<i64> = []
+        for col in spec.cols {flags.push(0)}
+        for j in 0..spec.cols.len() {
+            let msg=try {computeField(spec,mut r,j,mut flags,Session {},0)?;""} catch {Problem {message,..} => message}
+            // A virtual definition can refer back to itself. It has no
+            // on-disk value. Report the cycle when the field is requested,
+            // while preserving independent fields and ordinary read errors.
+            if msg!="" && !(spec.cols[j].virtual && msg.starts_with("generated column loop on ")) {return msg}
+        }
+    }
+    ""
+}
+fn derivedIndex(o:SchemaObject) -> bool { !o.predicate.is_empty() || !o.expressions.is_empty() }
+fn indexEntry(o:SchemaObject,t:Table,r:Row,mut out:Row) -> bool fails { Problem } {
+    indexEntryDuring(o,t,r,mut out,Session {})?
+}
+fn indexEntryDuring(o:SchemaObject,t:Table,r:Row,mut out:Row,s:Session) -> bool fails { Problem } {
+    if !o.predicate.is_empty() {
+        let c=cursorOf(o.predicate)
+        let term=parseExpr(mut c,t,1,0)?
+        finish(c)?
+        if !truth(evalExpr(term,r,s)?) {return false}
+    }
+    out=r.clone()
+    for sql in o.expressions {
+        let c=cursorOf(sql)
+        let term=parseExpr(mut c,t,1,0)?
+        finish(c)?
+        out.cells.push(evalExpr(term,r,s)?)
+    }
+    true
+}
+fn indexTable(o:SchemaObject,t:Table) -> Table fails { Problem } {
+    indexTableDuring(o,t,Session {})?
+}
+fn indexTableDuring(o:SchemaObject,t:Table,s:Session) -> Table fails { Problem } {
+    let dst=Table {name:t.name.clone(),sql:"",cols:t.cols.clone(),rows:[],without:t.without,primary:t.primary.clone()}
+    for sql in o.expressions {dst.cols.push(Column {name:sql.clone(),decl:"",required:false,pk:false})}
+    for row in t.rows {
+        let out=emptyRow()
+        if indexEntryDuring(o,t,row,mut out,s)? {dst.rows.push(out)}
+    }
+    dst
+}
+fn sameComputedKey(obj:SchemaObject,t:Table,a:Row,b:Row) -> bool fails {Problem} {
+    if !derivedIndex(obj) {return sameIndexKey(obj,a,b)}
+    let ar=emptyRow()
+    let br=emptyRow()
+    indexEntry(obj,t,a,mut ar)? && indexEntry(obj,t,b,mut br)? && sameIndexKey(obj,ar,br)
+}
+fn keyError(obj:SchemaObject,t:Table) -> str {
+    if !obj.expressions.is_empty() {return "index '${obj.name}'"}
+    let names:Vec<str> = []
+    for key in obj.columns {names.push("${t.name}.${t.cols[key].name}")}
+    std.text.join(names,", ")
+}
+
+// Follow only referenced fields. A virtual cycle must not prevent a
+// read of unrelated ordinary columns or a schema repair by DROP COLUMN.
+fn hasVirtualFields(t:Table) -> bool {
+    for col in t.cols {if col.virtual {return true}}
+    false
+}
+fn checkVirtualField(t:Table,j:u64,mut seen:Vec<i64>,depth:u64) fails {Problem} {
+    if j>=t.cols.len() || t.cols[j].generated.is_empty() || seen[j]==2 {return}
+    if seen[j]==1 || depth>50 {fail Problem {message:"generated column loop on \"${t.cols[j].name}\""}}
+    seen[j]=1
+    let expr=cursorOf(t.cols[j].generated)
+    let e=try {parseExpr(mut expr,t,1,0)?} catch {_=>{return}}
+    let input:Vec<u64> = []
+    gatherInputs(e,mut input)
+    for k in input {checkVirtualField(t,k,mut seen,depth+1)?}
+    seen[j]=2
+}
+fn checkVirtualTable(t:Table) fails {Problem} {
+    if !hasVirtualFields(t) {return}
+    let seen:Vec<i64> = []
+    for col in t.cols {seen.push(0)}
+    for j in 0..t.cols.len() {checkVirtualField(t,j,mut seen,0)?}
+}
+fn checkVirtualInputs(t:Table,e:Expr) fails {Problem} {
+    if e.op=="COL" && e.index<t.cols.len() && t.cols[e.index].virtual {
+        let seen:Vec<i64> = []
+        for col in t.cols {seen.push(0)}
+        checkVirtualField(t,e.index,mut seen,0)?
+    }
+    for a in e.args {checkVirtualInputs(t,a)?}
+}

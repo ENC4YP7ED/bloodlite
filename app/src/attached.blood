@@ -1,0 +1,198 @@
+namespace bloodlite
+struct AttachedDb {name:str, path:str="",mount:u64=0,dirty:bool=false,image:std.bytes.Bytes=std.bytes.Bytes.new(),db:Database=Database {tables:[]}}
+fn attachmentIndex(items:Vec<AttachedDb>,name:str) -> u64 {
+    for k in 0..items.len() {if same(items[k].name,name) {return k}}
+    items.len()
+}
+fn attachCommand(mut c:Cursor,mut eng:Engine) fails {Problem} {
+    let attach=eat(mut c,"ATTACH")
+    if !attach {need(mut c,"DETACH")?}
+    let _=eat(mut c,"DATABASE")
+    let path=""
+    if attach {
+        path=ident(mut c)?
+        need(mut c,"AS")?
+    }
+    let name=ident(mut c)?
+    finish(c)?
+    let at=attachmentIndex(eng.aux,name)
+    if attach {
+        if at<eng.aux.len() || same(name,"main") || same(name,"temp") {fail Problem {runtime:true,message:"database $name is already in use"}}
+        if eng.aux.len()>=11 {fail Problem {runtime:true,message:"too many attached databases - max 10"}}
+        mountTable(mut eng,path,name)?
+    } else {
+        if same(name,"main") || same(name,"temp") {fail Problem {runtime:true,message:"cannot detach database $name"}}
+        if at==eng.aux.len() {fail Problem {runtime:true,message:"no such database: $name"}}
+        if eng.aux[at].dirty {fail Problem {message:"database $name is locked",runtime:true,code:1}}
+        if eng.aux[at].mount>0 {
+            syncMounted(mut eng,at)
+            eng.mounts[eng.aux[at].mount-1].active=false
+        }
+        let _=eng.aux.remove(at) ?? AttachedDb {name:""}
+    }
+}
+fn schemaTarget(mut c:Cursor,items:Vec<AttachedDb>,main:Database) -> u64 fails {Problem} {
+    if peek(c)=="CREATE" && c.at+1<c.ts.len() && (c.ts[c.at+1].key=="TEMP" || c.ts[c.at+1].key=="TEMPORARY") {
+        let _=c.ts.remove(c.at+1) ?? Token {}
+        return 0
+    }
+    let slot=items.len()
+    let found=false
+    let j=c.at
+    while j+1<c.ts.len() {
+        let key=c.ts[j].key
+        if key!="FROM" && key!="JOIN" && key!="INTO" && key!="TABLE" && key!="VIEW" && key!="TRIGGER" && key!="INDEX" && key!="UPDATE" && key!="PRAGMA" {
+            j+=1;continue
+        }
+        let start=j
+        j+=1
+        if key=="UPDATE" && c.ts[j].key=="OR" {j+=2}
+        if j<c.ts.len() && c.ts[j].key=="IF" {
+            j+=1
+            if j<c.ts.len() && c.ts[j].key=="NOT" {j+=1}
+            j+=1
+        }
+        if j+1>=c.ts.len() || c.ts[j].key=="(" {continue}
+        let n=c.ts[j].value.clone()
+        let current=items.len()
+        if c.ts[j+1].key=="." {
+            current=attachmentIndex(items,n)
+            if current==items.len() && !same(n,"main") {fail Problem {message:"unknown database $n"}}
+            let _=c.ts.remove(j) ?? Token {}
+            let _=c.ts.remove(j) ?? Token {}
+        } else if !(c.ts[0].key=="CREATE" && start<=2) && !items.is_empty() {
+            if tableIndex(items[0].db,n)<items[0].db.tables.len() || hasObject(items[0].db,"view",n) {current=0}
+            else if tableIndex(main,n)==main.tables.len() && !hasObject(main,"view",n) {
+                for k in 1..items.len() {
+                    if tableIndex(items[k].db,n)<items[k].db.tables.len() || hasObject(items[k].db,"view",n) {current=k;break}
+                }
+            }
+        }
+        if found && current!=slot {fail Problem {message:"cross-database references are unavailable for this statement"}}
+        slot=current;found=true
+    }
+    slot
+}
+fn attachedSources(mut c:Cursor,eng:Engine) -> Database fails {Problem} {
+    let catalogCopy=attachedReadScope(eng)
+    let next:Vec<Token> = []
+    let i:u64=0
+    while i<c.ts.len() {
+        let tag=c.ts[i]
+        let relation=tag.key=="FROM" || tag.key=="JOIN" || tag.key==","
+        if (tag.key=="FROM" || tag.key=="JOIN") && i+2<c.ts.len() && c.ts[i+2].key!="." {
+            let name=c.ts[i+1].value
+            if tempCatalog(name) || mainCatalog(name) {
+                let t=if tempCatalog(name) {catalog(eng.aux[0].db)} else {catalog(eng.db)}
+                let alias="__bl_catalog_$i"
+                while tableIndex(catalogCopy,alias)<catalogCopy.tables.len() {alias.push("_")}
+                expiryName(eng.state,alias,if tempCatalog(name) {1u64} else {0u64})
+                t.name=alias.clone()
+                catalogCopy.tables.push(t)
+                next.push(tag.clone())
+                next.push(Token {tag:3,key:"'",value:alias,start:c.ts[i+1].start,end:c.ts[i+1].end})
+                let q=c.clone()
+                q.at=i+2
+                if qAlias(mut q)?=="" {
+                    next.push(Token {tag:1,key:"AS",value:"AS",start:c.ts[i+1].start,end:c.ts[i+1].start})
+                    next.push(c.ts[i+1].clone())
+                }
+                i+=2
+                continue
+            }
+        }
+        if relation && i+3<c.ts.len() && c.ts[i+2].key=="." {
+            let namespaceName=c.ts[i+1].value
+            let a=attachmentIndex(eng.aux,namespaceName)
+            if a<eng.aux.len() || same(namespaceName,"main") {
+                let name=c.ts[i+3].value
+                let t=if a<eng.aux.len() {attachedRelation(eng.aux[a].db,name,namespaceName,eng.state)?} else {attachedRelation(eng.db,name,namespaceName,eng.state)?}
+                let alias="__bl_scope_$i"
+                while tableIndex(catalogCopy,alias)<catalogCopy.tables.len() {alias.push("_")}
+                expiryName(eng.state,alias,if a<eng.aux.len() {a+1} else {0u64})
+                t.name=alias.clone()
+                catalogCopy.tables.push(t)
+                next.push(tag.clone())
+                next.push(Token {tag:3,key:"'",value:alias,start:c.ts[i+1].start,end:c.ts[i+3].end})
+                let q=c.clone()
+                q.at=i+4
+                if qAlias(mut q)?=="" {
+                    next.push(Token {tag:1,key:"AS",value:"AS",start:c.ts[i+3].start,end:c.ts[i+3].start})
+                    next.push(c.ts[i+3].clone())
+                }
+                i+=4
+                continue
+            }
+        }
+        next.push(tag.clone())
+        i+=1
+    }
+    c.ts=next
+    catalogCopy
+}
+fn readAttached(mut c:Cursor,mut eng:Engine) fails {Problem} {
+    let catalogCopy=attachedSources(mut c,eng)?
+    let rs=runQuery(mut c,catalogCopy,eng.state,0)?
+    emitResult(mut eng,move rs)?
+}
+fn readNamed(db:Database,n:str,scope:str) -> Table fails {Problem} {
+    if same(n,"sqlite_schema") || same(n,"sqlite_master") {return catalog(db)}
+    let i=tableIndex(db,n)
+    if i==db.tables.len() {fail Problem {message:"no such table: $scope.$n"}}
+    db.tables[i].clone()
+}
+fn applyScoped(mut c:Cursor,mut eng:Engine) fails {Problem} {
+    if peek(c)=="ATTACH" || peek(c)=="DETACH" {attachCommand(mut c,mut eng)?;return}
+    if peek(c)=="." || eng.aux.is_empty() {applyCore(mut c,mut eng)?;return}
+    let temp=peek(c)=="CREATE" && c.at+1<c.ts.len() && (c.ts[c.at+1].key=="TEMP" || c.ts[c.at+1].key=="TEMPORARY")
+    let explicitTemp=temp || tempAccess(c)
+    if explicitTemp {eng.tempOpened=true}
+    if !explicitTemp && eng.aux.len()==1 && eng.aux[0].db.tables.is_empty() && eng.aux[0].db.objects.is_empty() {
+        applyCore(mut c,mut eng)?
+        return
+    }
+    if peek(c)=="SELECT" {
+        for k in c.at..c.ts.len() {
+            if c.ts[k].key=="FROM" || c.ts[k].key=="JOIN" {
+                readAttached(mut c,mut eng)?
+                return
+            }
+        }
+    }
+    let slot=insertSelectTarget(mut c,eng)?
+    if peek(c)=="PRAGMA" && slot==eng.aux.len() && c.ts.len()>=5 && c.ts[2].key=="(" {
+        let n=c.ts[3].value
+        if tableIndex(eng.aux[0].db,n)<eng.aux[0].db.tables.len() {slot=0}
+    }
+    if slot>=eng.aux.len() {applyCore(mut c,mut eng)?;return}
+    expiryTarget(eng.state,slot+1)
+    if slot==0 && createTemporaryAs(mut c,mut eng)? {return}
+    let opt=eng.opt
+    if eng.aux[slot].mount==0 {opt.readonly=0}
+    let scratch=Engine {capture:eng.capture,db:eng.aux[slot].db.clone(),state:eng.state,shell:eng.shell.clone(),opt,data:std.bytes.Bytes.new(),snapshot:std.bytes.Bytes.new(),tx:eng.tx}
+    scratch.dirty=eng.aux[slot].dirty
+    if eng.aux[slot].mount>0 {scratch.data.push_bytes(eng.aux[slot].image.view_of())}
+    try {applyCore(mut c,mut scratch)?}
+    catch {p=>{
+        if p.keep {
+            eng.aux[slot].db=scratch.db
+            if eng.aux[slot].mount>0 {
+                eng.aux[slot].image=scratch.data
+                eng.aux[slot].dirty=scratch.dirty
+                if !eng.tx {syncMounted(mut eng,slot)}
+            }
+        }
+        if p.rollback && eng.tx {finishTx(mut eng,true)?}
+        eng.state=scratch.state
+        fail p
+    }}
+    eng.aux[slot].db=scratch.db
+    if eng.aux[slot].mount>0 {
+        eng.aux[slot].image=scratch.data
+        eng.aux[slot].dirty=scratch.dirty
+        if !eng.tx {syncMounted(mut eng,slot)}
+    }
+    eng.out.push_bytes(scratch.out.view_of())
+    if eng.capture {eng.result=scratch.result}
+    eng.state=scratch.state
+}

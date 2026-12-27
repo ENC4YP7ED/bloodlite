@@ -1,0 +1,64 @@
+namespace bloodlite
+
+// shell_putsnl writes to the shell output channel as the expression runs.
+// Keep bytes separate from the SQL return value. The renderer can drain
+// segments before each row, or the whole stream for buffered formats.
+struct PrintStream {
+    data:std.bytes.Bytes=std.bytes.Bytes.new()
+    stops:Vec<u64> = []
+    sent:u64=0
+}
+fn shellPrintToken(t:Token) -> bool {
+    t.key=="SHELL_PUTSNL" || (t.tag==3 && same(t.value,"shell_putsnl"))
+}
+fn shellPrintValue(arg:Value,session:Session) -> Value fails {Problem} {
+    if session.describe {return arg.clone()}
+    let raw=if arg.kind==0 {std.bytes.of_str("(null)")} else {valueBytes(arg)}
+    let end=rawEnd(raw)
+    if session.statementSource!=0 {
+        let ok=std.hot.try_with_box_mut<StatementRandom,bool>(session.statementSource,|mut stream|{
+            if stream.prints.data.len()+end+1>67108864 {false}
+            else {
+                stream.prints.data.push_bytes(raw[0..end])
+                stream.prints.data.push_byte(10)
+                true
+            }
+        }) ?? false
+        if !ok {fail Problem {message:"output exceeds limit",runtime:true}}
+    }
+    if arg.kind==3 || arg.kind==4 {return textFromBytes(raw[0..end])}
+    arg.clone()
+}
+fn markShellPrint(id:u64) {
+    let _=std.hot.try_with_box_mut<StatementRandom,bool>(id,|mut stream|{
+        stream.prints.stops.push(stream.prints.data.len())
+        true
+    })
+}
+fn shellPrintDrain(id:u64,row:u64,mut out:std.bytes.Bytes) {
+    if id==0 {return}
+    let part=std.hot.try_with_box_mut<StatementRandom,std.bytes.Bytes>(id,|mut stream|{
+        let end=if row<stream.prints.stops.len() {stream.prints.stops[row]} else {stream.prints.data.len()}
+        let result=std.bytes.Bytes.new()
+        if end>stream.prints.sent {
+            result.push_bytes(stream.prints.data.view_range(stream.prints.sent,end))
+            stream.prints.sent=end
+        }
+        result
+    }) ?? {return}
+    if part.len()>0 {out.push_bytes(part.view_of())}
+}
+test "shell_putsnl returns numerics unchanged and terminates text at NUL" {
+    let id=openStatementRandom()
+    let s=Session {statementSource:id}
+    assert shellPrintValue(intv(47),s)?.kind==1
+    assert shellPrintValue(txt("a\u{0}b"),s)?.text=="a"
+    markShellPrint(id)
+    assert shellPrintValue(Value {},s)?.kind==0
+    let out=std.bytes.Bytes.new()
+    shellPrintDrain(id,0,mut out)
+    assert out.to_str()?=="47\na\n"
+    shellPrintDrain(id,std.u64.MAX,mut out)
+    assert out.to_str()?=="47\na\n(null)\n"
+    closeStatementRandom(id)
+}

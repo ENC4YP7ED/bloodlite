@@ -1,0 +1,397 @@
+namespace bloodlite
+
+// SQLite encoding IDs 1, 2 and 3 denote UTF-8, UTF-16LE and UTF-16BE.
+// TEXT payloads have explicit byte counts; no BOM or trailing NUL is added.
+fn appendTextUnit(mut out:std.bytes.Bytes,word:u32,encoding:u64) {
+    if encoding==2 {out.push_u16_le(word.to_u16())}
+    else {out.push_u16_be(word.to_u16())}
+}
+fn encodeText(v:str,encoding:u64) -> Vec<u8> {
+    if encoding==1 {return std.bytes.of_str(v)}
+    let out=std.bytes.Bytes.with_capacity(v.len())
+    loop (i:u64=0) {
+        if i>=v.len() {break}
+        let cp=std.text.scalar_at(v,i)
+        if cp<65536 {appendTextUnit(mut out,cp,encoding)}
+        else {
+            let code=cp-65536
+            appendTextUnit(mut out,55296+(code>>10),encoding)
+            appendTextUnit(mut out,56320+(code & 1023),encoding)
+        }
+        continue(i+std.text.scalar_len(v.byte(i)))
+    }
+    out.into_vec()
+}
+fn textUnit(data:[u8],i:u64,encoding:u64) -> u32 {
+    let a=data[i].to_u32()
+    let b=data[i+1].to_u32()
+    if encoding==2 {return a+(b<<8)}
+    (a<<8)+b
+}
+fn decodeText(data:[u8],encoding:u64) -> str fails {std.Malformed} {
+    if encoding==1 {return std.text.from_utf8_slice(data)?}
+    if encoding!=2 && encoding!=3 {fail std.Malformed {at:0}}
+    if data.len()%2!=0 {fail std.Malformed {at:data.len()-1}}
+    let out=""
+    loop (i:u64=0) {
+        if i>=data.len() {break}
+        let word=textUnit(data,i,encoding)
+        if word>=55296 && word<56320 {
+            if i+4>data.len() {fail std.Malformed {at:i}}
+            let tail=textUnit(data,i+2,encoding)
+            if tail<56320 || tail>=57344 {fail std.Malformed {at:i+2}}
+            let cp=65536+((word-55296)<<10)+(tail-56320)
+            std.text.push_scalar(mut out,cp)
+            continue(i+4)
+        }
+        if word>=56320 && word<57344 {fail std.Malformed {at:i}}
+        std.text.push_scalar(mut out,word)
+        continue(i+2)
+    }
+    out
+}
+
+// A text value can contain arbitrary bytes in the file format and after
+// CAST from a blob. Keep invalid UTF-8 out of Blood's Unicode strings.
+fn rawText(v:Value) -> bool {v.kind==3 && v.num== -1}
+fn textFromBytes(data:[u8]) -> Value {
+    try {
+        Value {kind:3,text:std.text.from_utf8_slice(data)?}
+    } catch {
+        _=>Value {kind:3,num: -1,text:std.enc.hex_str_in(data,.Upper)}
+    }
+}
+fn valueBytes(v:Value) -> Vec<u8> {
+    if rawText(v) || v.kind==4 {return std.text.from_hex(v.text) ?? []}
+    std.bytes.of_str(plain(v))
+}
+fn encodeStoredText(v:Value,encoding:u64) -> Vec<u8> {
+    if rawText(v) {
+        let bytes=valueBytes(v)
+        if encoding==1 {return bytes}
+        return encodeText(std.text.from_utf8_lossy(bytes),encoding)
+    }
+    encodeText(v.text,encoding)
+}
+fn decodeStoredText(data:[u8],encoding:u64) -> Value fails {std.Malformed} {
+    if encoding==1 {return textFromBytes(data)}
+    txt(decodeText(data,encoding)?)
+}
+fn rawEnd(data:[u8]) -> u64 {
+    for i in 0..data.len() {if data[i]==0 {return i}}
+    data.len()
+}
+fn rawStep(data:[u8],offset:u64) -> u64 {
+    if data[offset]<128 {return offset+1}
+    loop (i:u64=offset+1) {
+        if i>=data.len() || (data[i] & 192)!=128 {return i}
+        continue(i+1)
+    }
+}
+fn rawCount(data:[u8]) -> i64 {
+    loop (i:u64=0,n:i64=0) {
+        if i>=data.len() || data[i]==0 {return n}
+        continue(rawStep(data,i),n+1)
+    }
+}
+fn rawOffset(data:[u8],index:i64) -> u64 {
+    loop (i:u64=0,n:i64=0) {
+        if n>=index || i>=data.len() || data[i]==0 {return i}
+        continue(rawStep(data,i),n+1)
+    }
+}
+// Match the shell's permissive UTF-8 walks. Length and positive substr
+// take continuation runs as one unit. Decoding instead treats each stray
+// continuation as a standalone code, even when it follows another one.
+fn decodedStep(data:[u8],offset:u64) -> u64 {
+    if data[offset]<192 {return offset+1}
+    rawStep(data,offset)
+}
+fn decodedOffset(data:[u8],index:i64) -> u64 {
+    loop (i:u64=0,n:i64=0) {
+        if i>=data.len() || data[i]==0 || n>=index {return i}
+        continue(decodedStep(data,i),n+1)
+    }
+}
+fn decodedCount(data:[u8]) -> i64 {
+    loop (i:u64=0,n:i64=0) {
+        if i>=data.len() || data[i]==0 {return n}
+        continue(decodedStep(data,i),n+1)
+    }
+}
+fn rawCode(data:[u8],at:u64,end:u64) -> u32 {
+    let first=data[at].to_u32()
+    if first<192 {return first}
+    let code:u32=if first<224 {first & 31} else if first<240 {first & 15}
+        else if first<248 {first & 7} else if first<252 {first & 3} else if first<254 {first & 1} else {0}
+    for i in at+1..end {code=(code<<6)+(data[i].to_u32() & 63)}
+    if code<128 || (code>=55296 && code<57344) {return 65533}
+    code
+}
+fn rawUnicode(data:[u8]) -> Value {
+    if data.len()==0 || data[0]==0 {return Value {}}
+    intv(rawCode(data,0,decodedStep(data,0)).to_i32().to_i64())
+}
+fn matchScalars(v:Value) -> Vec<u32> {
+    if !rawText(v) && v.kind!=4 {return asScalars(plain(v))}
+    let data=valueBytes(v)
+    let out:Vec<u32> = []
+    loop (i:u64=0) {
+        if i>=data.len() || data[i]==0 {break}
+        let end=decodedStep(data,i)
+        out.push(rawCode(data,i,end))
+        continue(end)
+    }
+    out
+}
+fn rawCase(data:[u8],uppercase:bool) -> Value {
+    let out=std.bytes.Bytes.with_capacity(data.len())
+    for i in 0..data.len() {
+        let b=data[i]
+        out.push_byte(if uppercase {std.text.ascii_upper(b)} else {std.text.ascii_lower(b)})
+    }
+    textFromBytes(out)
+}
+fn appendRawQuote(mut out:std.bytes.Bytes,bs:[u8],unistr:bool) {
+    let n=rawEnd(bs)
+    let escaped=false
+    if unistr {
+        for i in 0..n {if bs[i]<32 {escaped=true;break}}
+    }
+    if escaped {out.push_str("unistr(")}
+    out.push_byte(39)
+    for i in 0..n {
+        let b=bs[i]
+        if escaped && b<32 {
+            out.push_str("\\u")
+            out.push_str(std.text.fmt_hex_u64(b.to_u64(),4))
+        } else {
+            if b==39 || (escaped && b==92) {out.push_byte(b)}
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(39)
+    if escaped {out.push_byte(41)}
+}
+fn rawTextQuoted(v:Value) -> Value {
+    let out=std.bytes.Bytes.new()
+    appendRawQuote(mut out,valueBytes(v),false)
+    textFromBytes(out)
+}
+fn rawOutputBytes(v:Value,mode:i64) -> Vec<u8> {
+    let bs=valueBytes(v)
+    let n=rawEnd(bs)
+    let out=std.bytes.Bytes.new()
+    if mode==3 {appendRawQuote(mut out,bs,true);return out.into_vec()}
+    if mode==2 {
+        out.push_byte(34)
+        for i in 0..n {
+            let b=bs[i]
+            if b==8 {out.push_str("\\b")}
+            else if b==9 {out.push_str("\\t")}
+            else if b==10 {out.push_str("\\n")}
+            else if b==12 {out.push_str("\\f")}
+            else if b==13 {out.push_str("\\r")}
+            else if b<32 {out.push_str("\\u");out.push_str(std.text.fmt_hex_u64(b.to_u64(),4))}
+            else {if b==34 || b==92 {out.push_byte(92)};out.push_byte(b)}
+        }
+        out.push_byte(34)
+        return out.into_vec()
+    }
+    if mode==1 || mode==4 {
+        let protect=n==0
+        for i in 0..n {
+            let b=bs[i]
+            if b<=32 || b==34 || b==39 || (mode==1 && b==44) || b>=127 {protect=true;break}
+        }
+        if protect {out.push_byte(34)}
+        for i in 0..n {if bs[i]==34 {out.push_byte(34)};out.push_byte(bs[i])}
+        if protect {out.push_byte(34)}
+        return out.into_vec()
+    }
+    for i in 0..n {
+        let b=bs[i]
+        let crlf=b==13 && i+1<n && bs[i+1]==10
+        if b<32 && b!=9 && b!=10 && !crlf {out.push_byte(94);out.push_byte(64+b)}
+        else {out.push_byte(b)}
+    }
+    out.into_vec()
+}
+
+test "UTF-8 and UTF-16 preserve embedded zero, BOM and surrogate pairs" {
+    let s="A"
+    std.text.push_scalar(mut s,0)
+    s.push("é漢🐸")
+    std.text.push_scalar(mut s,65279)
+    assert std.enc.hex_str_in(encodeText(s,1),.Upper)=="4100C3A9E6BCA2F09F90B8EFBBBF"
+    assert std.enc.hex_str_in(encodeText(s,2),.Upper)=="41000000E900226F3DD838DCFFFE"
+    assert std.enc.hex_str_in(encodeText(s,3),.Upper)=="0041000000E96F22D83DDC38FEFF"
+    for enc in 1..4 {
+        let data=encodeText(s,enc)
+        assert decodeText(data,enc)?==s
+    }
+}
+test "malformed code units are rejected while byte text stays lossless" {
+    let odd:Vec<u8> = [0]
+    let high:Vec<u8> = [216,0,0,65]
+    let low:Vec<u8> = [0,220]
+    assert (decodeText(odd,2) ?? "!")=="!"
+    assert (decodeText(high,3) ?? "!")=="!"
+    assert (decodeText(low,2) ?? "!")=="!"
+    let raw:Vec<u8> = [255,128]
+    assert (decodeText(raw,1) ?? "!")=="!"
+    let value=decodeStoredText(raw,1)?
+    assert rawText(value)
+    assert std.enc.hex_str_in(encodeStoredText(value,1),.Upper)=="FF80"
+    assert rawCount(raw)==1
+    assert rawUnicode(raw).num==65533
+}
+
+fn concatSqlValues(vals:Vec<Value>,start:u64,separator:Value) -> Value {
+    let out=std.bytes.Bytes.new()
+    let sep=valueBytes(separator)
+    let first=true
+    for i in start..vals.len() {
+        let v=vals[i]
+        if v.kind==0 {continue}
+        if !first {out.push_bytes(sep)}
+        out.push_bytes(valueBytes(v))
+        first=false
+    }
+    textFromBytes(out)
+}
+fn compareTextBytes(a:Value,b:Value,seq:str) -> i64 {
+    let x=valueBytes(a)
+    let y=valueBytes(b)
+    let n=x.len()
+    let m=y.len()
+    if same(seq,"RTRIM") {
+        n=loop (i:u64=n) {if i==0 || x[i-1]!=32 {break i};continue(i-1)}
+        m=loop (i:u64=m) {if i==0 || y[i-1]!=32 {break i};continue(i-1)}
+    }
+    let folded=same(seq,"NOCASE")
+    for i in 0..std.num.min(n,m) {
+        let l=if folded {std.text.ascii_lower(x[i])} else {x[i]}
+        let r=if folded {std.text.ascii_lower(y[i])} else {y[i]}
+        if l<r {return -1}
+        if l>r {return 1}
+        if folded && l==0 {break}
+    }
+    if n<m {return -1}
+    if n>m {return 1}
+    0
+}
+fn byteMatch(bs:[u8],pos:u64,needle:[u8]) -> bool {
+    if pos+needle.len()>bs.len() {return false}
+    for i in 0..needle.len() {if bs[pos+i]!=needle[i] {return false}}
+    true
+}
+fn textInstr(a:Value,b:Value) -> Value {
+    let bs=valueBytes(a)
+    let needle=valueBytes(b)
+    let blob=a.kind==4 && b.kind==4
+    if needle.len()==0 {return intv(1)}
+    loop (pos:u64=0,index:i64=1) {
+        if pos+needle.len()>bs.len() {return intv(0)}
+        if byteMatch(bs,pos,needle) {return intv(index)}
+        let next=if blob {pos+1} else {
+            loop (j:u64=pos+1) {
+                if j>=bs.len() || (bs[j] & 192)!=128 {break j}
+                continue(j+1)
+            }
+        }
+        continue(next,index+1)
+    }
+}
+fn byteReplace(a:Value,b:Value,c:Value) -> Value {
+    let bs=valueBytes(a)
+    let needle=valueBytes(b)
+    if needle.len()==0 || needle[0]==0 {return textFromBytes(bs)}
+    let repl=valueBytes(c)
+    let out=std.bytes.Bytes.new()
+    loop (i:u64=0) {
+        if i>=bs.len() {break}
+        if byteMatch(bs,i,needle) {out.push_bytes(repl);continue(i+needle.len())}
+        out.push_byte(bs[i])
+        continue(i+1)
+    }
+    textFromBytes(out)
+}
+// TRIM splits the character set into byte sequences up to its first NUL.
+// A malformed set can even remove part of a valid input code point.
+fn trimPiece(bytes:[u8],chars:[u8],begin:u64,end:u64,left:bool) -> u64 {
+    loop (j:u64=0) {
+        if j>=chars.len() {break 0u64}
+        let hi=rawStep(chars,j)
+        let size=hi-j
+        if size<=end-begin {
+            let at=if left {begin} else {end-size}
+            if byteMatch(bytes,at,chars[j..hi]) {break size}
+        }
+        continue(hi)
+    }
+}
+fn rawTrim(bytes:[u8],chars:[u8],left:bool,right:bool) -> Value {
+    let begin:u64=0
+    let end=bytes.len()
+    let set=chars[0..rawEnd(chars)]
+    while left && begin<end {
+        let n=trimPiece(bytes,set,begin,end,true)
+        if n==0 {break}
+        begin+=n
+    }
+    while right && begin<end {
+        let n=trimPiece(bytes,set,begin,end,false)
+        if n==0 {break}
+        end-=n
+    }
+    textFromBytes(bytes[begin..end])
+}
+
+// SQL conversion uses the database's native byte order, independently of
+// the UTF-8 interchange strings used by the command-line interface.
+fn castEncoded(v:Value,decl:str,encoding:u64) -> Value {
+    if encoding==1 || v.kind==0 {return castValue(v,decl)}
+    let target=affinityKind(decl)
+    if target==4 || target==0 {
+        if v.kind==4 {return v.clone()}
+        let bytes=encodeText(plain(v),encoding)
+        return Value {kind:4,text:std.enc.hex_str_in(bytes,.Upper)}
+    }
+    if v.kind==4 {
+        let bytes=valueBytes(v)
+        let size=bytes.len()-(bytes.len()%2)
+        let converted=decodeText(bytes[0..size],encoding) ?? std.text.from_scalar(65533)
+        return castValue(txt(converted),decl)
+    }
+    castValue(v,decl)
+}
+fn scalarEncoded(e:Expr,vals:Vec<Value>,encoding:u64) -> Value fails {Problem} {
+    let op=e.op
+    let a=vals[0]
+    if op=="OCTET_LENGTH" && a.kind!=0 && a.kind!=4 {
+        return intv(encodeText(plain(a),encoding).len().to_i64())
+    }
+    if op=="HEX" && a.kind==3 {
+        return txt(std.enc.hex_str_in(encodeStoredText(a,encoding),.Upper))
+    }
+    if op=="UPPER" || op=="LOWER" || op=="UNICODE" || op=="CONCAT" ||
+       op=="CONCAT_WS" || op=="REPLACE" || op=="TRIM" || op=="LTRIM" || op=="RTRIM" ||
+       op=="GLOB" || op=="LIKE" || (op=="INSTR" && (a.kind!=4 || vals[1].kind!=4)) {
+        let converted:Vec<Value> = []
+        for v in vals {
+            if v.kind==4 {converted.push(castEncoded(v,"TEXT",encoding))}
+            else {converted.push(v.clone())}
+        }
+        return scalarCall(e,converted)?
+    }
+    scalarCall(e,vals)?
+}
+test "scalar byte conversion follows the requested database encoding" {
+    let v=castEncoded(txt("A🐸"),"BLOB",3)
+    assert v.kind==4 && v.text=="0041D83DDC38"
+    assert castEncoded(v,"TEXT",3).text=="A🐸"
+    assert castEncoded(Value {kind:4,text:"31003200"},"INT",2).num==12
+    assert scalarEncoded(Expr {op:"OCTET_LENGTH"},[txt("🐸é漢")],2)?.num==8
+    assert scalarEncoded(Expr {op:"HEX"},[txt("ab")],2)?.text=="61006200"
+}

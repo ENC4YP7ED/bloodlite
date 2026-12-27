@@ -1,0 +1,39 @@
+namespace bloodlite
+
+test "REPLACE overflow frames transfer page ownership to the next conflict" {
+    let c=Connection.new()
+    c.exec("PRAGMA page_size=512")?
+    c.exec("CREATE TABLE t(k INTEGER PRIMARY KEY, a)")?
+    c.exec("INSERT INTO t VALUES(1,zeroblob(1016))")?
+    c.exec("DELETE FROM t")?
+    let old=c.snapshot()
+    assert be(old,36,4)==2
+    c.exec("BEGIN")?
+    c.exec("REPLACE INTO t VALUES(1,zeroblob(6000)),(1,'x'),(1,'y')")?
+    assert c.changes()==3
+    assert std.bytes.eq(c.snapshot(),old)
+    c.exec("COMMIT")?
+    let after=c.snapshot()
+    assert after.len()==13*512 && be(after,36,4)==11
+    let db=Connection.open(after)?
+    let s=db.prepare("SELECT k,a FROM t")?
+    assert s.step(mut db)? && s.column(1)?.text=="y" && !s.step(mut db)?
+    db.exec("CREATE TABLE z(x)")?
+    assert be(db.snapshot(),36,4)==10
+}
+
+test "REPLACE using multiple free trunks releases a temporary overflow cell" {
+    let c=Connection.new()
+    c.exec("PRAGMA page_size=512")?
+    c.exec("CREATE TABLE t(k INTEGER PRIMARY KEY, a)")?
+    c.exec("INSERT INTO t VALUES(1,zeroblob(63500))")?
+    c.exec("DELETE FROM t")?
+    let old=c.snapshot()
+    assert be(old,36,4)==125
+    c.exec("REPLACE INTO t VALUES(1,zeroblob(6000)),(1,'x')")?
+    let after=c.snapshot()
+    assert after.len()==old.len() && be(after,36,4)==125
+    let saved=Connection.open(after)?
+    saved.exec("CREATE TABLE r(a)")?
+    assert be(saved.snapshot(),36,4)==124
+}

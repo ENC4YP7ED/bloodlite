@@ -1,0 +1,66 @@
+namespace bloodlite
+
+// Replacing an overflow cell in place does not force redistribution just
+// because the replacement is smaller. Preserve the divider and every
+// unrelated chain when the new local record fits the original child.
+fn shrinkBranch(old:Database,db:Database,prior:[u8],mut image:std.bytes.Bytes,mut free:Vec<u64>) -> bool fails {std.Malformed,std.NotFound} {
+    if db.tables.len()!=1 || old.tables.len()!=1 || !db.objects.is_empty() || !old.objects.is_empty() ||
+       old.pageSize!=db.pageSize || old.encoding!=db.encoding || old.cookie!=db.cookie || old.wal!=db.wal ||
+       old.freepages!=db.freepages || old.userver!=db.userver || old.appid!=db.appid {return false}
+    let t=db.tables[0]
+    let before=old.tables[0]
+    if t.without || t.sql!=before.sql || t.root!=before.root || t.root<2 ||
+       t.rows.len()!=before.rows.len() || t.replacementRows.is_empty() {return false}
+    let width=db.pageSize
+    let base=(t.root-1)*width
+    if prior[base]!=5 {return false}
+    let positions=Map.new<i64,u64>()
+    for j in 0..t.rows.len() {positions.insert(t.rows[j].id,j)}
+    let changed=t.rows.len()
+    for prev in before.rows {
+        let j=positions.get(prev.id) ?? t.rows.len()
+        if j==t.rows.len() || t.rows[j].cells.len()!=prev.cells.len() {return false}
+        for k in 0..prev.cells.len() {
+            let a=prev.cells[k]
+            let b=t.rows[j].cells[k]
+            if a.kind!=b.kind || a.num!=b.num || a.text!=b.text || a.real.to_bits()!=b.real.to_bits() {
+                if changed!=t.rows.len() {return false}
+                changed=j
+                break
+            }
+        }
+    }
+    if changed==t.rows.len() {return false}
+    let row=t.rows[changed]
+    let dividers:Vec<PageCell> = []
+    let blocks:Vec<FreeBlock> = []
+    if inspect_leaf(prior[base..base+width],0,mut dividers,mut blocks)?!="" {return false}
+    let ptr=base+8
+    for cell in dividers {if row.id<=cell.key {ptr=base+cell.pos;break}}
+    let start=(be(prior,ptr,4)-1)*width
+    let src=prior[start..start+width]
+    if src[0]!=13 {return false}
+    let state=PageEdit {wipe:db.clearMode!=0,entries:[],free:[],top:contentTop(src,0),fragments:src[7].to_u64(),h:0}
+    if inspect_leaf(src,0,mut state.entries,mut state.free)?!="" {return false}
+    let at=locate_cell(state.entries,row.id)
+    if at>=state.entries.len() || !state.entries[at].spilled {return false}
+    let priorCell=state.entries[at]
+    let serial=std.bytes.Bytes.new()
+    let overflow=std.bytes.Bytes.new()
+    let empty=std.bytes.Bytes.new()
+    if pack_record(db.encoding,width,row,t.cols,mut serial,mut overflow,empty)!="" || overflow.len()!=0 {return false}
+    let page=std.bytes.Bytes.new()
+    page.push_bytes(src)
+    if !free_cell(mut page,mut state,at)? {return false}
+    let fresh=PageCell {pos:0,size:serial.len(),key:row.id,spilled:false}
+    if !add_cell(mut page,mut state,serial,fresh)? {return false}
+    if releaseOverflow(prior,width,be(src,priorCell.pos+priorCell.size-4,4),mut free)!="" {return false}
+    image.push_bytes(prior)
+    image.copy_from_slice(start,page,0,width)
+    if !db.memoryJournal {
+        image.put_u32_be(24,db.changes.to_u32())
+        image.put_u32_be(92,db.changes.to_u32())
+        image.put_u32_be(96,FORMAT_VERSION)
+    }
+    true
+}

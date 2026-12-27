@@ -1,0 +1,44 @@
+namespace bloodlite
+
+test "deep table replacement obtains a new overflow frame before releasing the old one" {
+    let c=Connection.new()
+    c.exec("PRAGMA page_size=512")?
+    c.exec("CREATE TABLE t(k INTEGER PRIMARY KEY,a)")?
+    let sql="INSERT INTO t VALUES "
+    for i in 1..146 {
+        if i>1 {sql.push(",")}
+        sql.push("($i,zeroblob(860))")
+    }
+    c.exec(sql)?
+    let before=c.snapshot()
+    assert deeperTree(before,512,2) && before.len()==295*512
+    let db=Connection.open(before)?
+    db.exec("UPDATE t SET a=zeroblob(857) WHERE k=48")?
+    let after=db.snapshot()
+    assert after.len()==296*512 && be(after,32,4)==97 && be(after,36,4)==1
+    let again=Connection.open(after)?
+    let q=again.prepare("SELECT length(a) FROM t WHERE k=48")?
+    assert q.step(mut again)? && q.column(0)?.num==857
+}
+
+test "a sorted index crosses its parent capacity and retains four-level ownership" {
+    let db=Database {tables:[],changes:2,cookie:1,pageSize:512}
+    let _=schema("CREATE TABLE t(k INTEGER PRIMARY KEY,a UNIQUE)",mut db)
+    for k in 1..231 {
+        let v=std.text.repeat("x",76)
+        let id=k+100000
+        db.tables[0].rows.push(Row {id:k.to_i64(),cells:[intv(k.to_i64()),txt("$id$v")]})
+    }
+    let bytes=std.bytes.Bytes.new()
+    assert encode(db,mut bytes)==""
+    assert deeperTree(bytes,512,3)
+    let right=be(bytes,1032,4)
+    assert deeperTree(bytes,512,right)
+    let copy=Database {tables:[]}
+    assert decode(bytes,mut copy)=="" && copy.tables[0].rows.len()==230
+    let _=copy.tables[0].rows.remove(75)?
+    copy.changes+=1
+    let edited=std.bytes.Bytes.new()
+    assert encode_again(copy,bytes,mut edited)==""
+    assert decode(edited,mut copy)=="" && copy.tables[0].rows.len()==229
+}

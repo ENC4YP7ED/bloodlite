@@ -1,0 +1,37 @@
+namespace bloodlite
+
+test "explain stages returning rows without changing the table" {
+    let c=Connection.new()
+    c.exec("CREATE TABLE t(a INTEGER PRIMARY KEY,b TEXT UNIQUE)")?
+    let stmt=c.prepare("EXPLAIN INSERT OR IGNORE INTO t VALUES(1,'one'),(2,'two') RETURNING *")?
+    let temp:i64=0
+    let checks:i64=0
+    let yields:i64=0
+    while stmt.step(mut c)? {
+        let op=stmt.column(1)?.text
+        if op=="OpenEphemeral" {temp+=1}
+        if op=="NoConflict" {checks+=1}
+        if op=="Yield" {yields+=1}
+    }
+    assert temp==2 && checks==1 && yields==3
+    let count=c.prepare("SELECT count(*) FROM t")?
+    assert count.step(mut c)? && count.column(0)?.num==0
+    assert c.total_changes()==0
+}
+
+test "explain replace emits sequence maintenance and type checks" {
+    let c=Connection.new()
+    c.exec("CREATE TABLE t(a INTEGER PRIMARY KEY AUTOINCREMENT,b TEXT) STRICT")?
+    let stmt=c.prepare("EXPLAIN REPLACE INTO t (b) SELECT ?1 UNION ALL SELECT ?2")?
+    let vars:i64=0
+    let checked=false
+    let high=false
+    while stmt.step(mut c)? {
+        let op=stmt.column(1)?.text
+        if op=="Variable" {vars+=1}
+        if op=="TypeCheck" {checked=true}
+        if op=="MemMax" {high=true}
+    }
+    assert vars==2 && checked && high
+    assert c.total_changes()==0
+}

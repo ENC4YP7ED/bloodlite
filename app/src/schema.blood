@@ -1,0 +1,402 @@
+namespace bloodlite
+
+fn tableIndex(db: Database, name: str) -> u64 {
+    for i in 0..db.tables.len() { if same(db.tables[i].name,name) { return i } }
+    db.tables.len()
+}
+fn findTable(db: Database, name: str) -> u64 fails { Problem } {
+    let i=tableIndex(db,name)
+    if i==db.tables.len() { fail Problem {message:"no such table: $name"} }
+    i
+}
+fn colIndex(t: Table, name: str) -> u64 {
+    for i in 0..t.cols.len() { if same(t.cols[i].name,name) { return i } }
+    t.cols.len()
+}
+
+fn cursorOf(s:str) -> Cursor {
+    let off:u64=0
+    let ln:u64=1
+    scan(s,mut off,mut ln)
+}
+fn sliceSql(c:Cursor,first:u64,stop:u64) -> str {
+    if stop<=first { return "" }
+    c.sql[c.ts[first].start..c.ts[stop-1].end].clone()
+}
+fn sqlTail(c:Cursor) -> str { sliceSql(c,c.at,c.ts.len()-1) }
+fn subSql(mut c:Cursor) -> str fails { Problem } {
+    need(mut c,"(")?
+    let start=c.at
+    loop (level:u64=1) {
+        if done(c) { fail syntax(c) }
+        if eat(mut c,")") {
+            if level==1 { break }
+            continue(level-1)
+        }
+        if eat(mut c,"(") { continue(level+1) }
+        c.at=c.at+1
+        continue(level)
+    }
+    sliceSql(c,start,c.at-1)
+}
+fn dbName(mut c:Cursor) -> str fails { Problem } {
+    let n=ident(mut c)?
+    if eat(mut c,".") {
+        if !same(n,"main") { fail Problem {message:"unknown database $n"} }
+        n=ident(mut c)?
+    }
+    n
+}
+fn hasObject(db:Database,k:str,name:str) -> bool {
+    for o in db.objects { if o.kind==k && same(o.name,name) { return true } }
+    false
+}
+fn readPolicy(mut c:Cursor) -> str fails { Problem } {
+    for k in ["ROLLBACK","ABORT","FAIL","IGNORE","REPLACE"] {
+        if eat(mut c,k) { return k.clone() }
+    }
+    fail syntax(c)
+}
+fn conflictPolicy(mut c:Cursor) -> str fails { Problem } {
+    if !eat(mut c,"ON") { return "" }
+    need(mut c,"CONFLICT")?
+    readPolicy(mut c)?
+}
+fn namesIn(mut c:Cursor) -> Vec<str> fails { Problem } {
+    let names:Vec<str> = []
+    need(mut c,"(")?
+    loop (j:u64=0) {
+        names.push(ident(mut c)?)
+        if !eat(mut c,",") { break }
+        continue(j+1)
+    }
+    need(mut c,")")?
+    names
+}
+fn foreignClause(mut c:Cursor,cols:Vec<u64>) -> Reference fails { Problem } {
+    let rel=Reference {columns:cols.clone(),parent:ident(mut c)?}
+    if peek(c)=="(" { rel.names=namesIn(mut c)? }
+    if rel.names.len()>0 && rel.names.len()!=cols.len() { fail Problem {message:"number of columns in foreign key does not match the number of columns in the referenced table"} }
+    loop (j:u64=0) {
+        if eat(mut c,"MATCH") { let _=ident(mut c)?; continue(j+1) }
+        if !eat(mut c,"ON") { break }
+        let del=eat(mut c,"DELETE")
+        if !del { need(mut c,"UPDATE")? }
+        let action=if eat(mut c,"CASCADE") { "CASCADE" }
+            else if eat(mut c,"RESTRICT") { "RESTRICT" }
+            else if eat(mut c,"SET") {
+                if eat(mut c,"NULL") { "SET NULL" } else { need(mut c,"DEFAULT")?; "SET DEFAULT" }
+            } else { need(mut c,"NO")?;need(mut c,"ACTION")?; "NO ACTION" }
+        if del { rel.ondelete=action } else { rel.onupdate=action }
+        continue(j+1)
+    }
+    let no=peek(c)=="NOT" && c.at+1<c.ts.len() && c.ts[c.at+1].key=="DEFERRABLE"
+    if no { c.at=c.at+1 }
+    if eat(mut c,"DEFERRABLE") && eat(mut c,"INITIALLY") {
+        if eat(mut c,"DEFERRED") { rel.deferred= !no } else { need(mut c,"IMMEDIATE")? }
+    }
+    rel
+}
+// An explicit COLLATE belongs to the individual key term. An omitted
+// sequence inherits the column declaration once all columns are known.
+fn keyCollations(t:Table,keys:Vec<u64>,terms:Vec<str>) -> Vec<str> {
+    let result:Vec<str> = []
+    for k in 0..keys.len() {
+        let name=if k<terms.len() && terms[k]!="" {terms[k].clone()} else {t.cols[keys[k]].collate.clone()}
+        result.push(if name=="" {"BINARY"} else {name})
+    }
+    result
+}
+fn makeKey(mut t:Table,mut indexes:Vec<SchemaObject>,keys:Vec<u64>,desc:Vec<bool>,terms:Vec<str>,pk:bool,inline:bool,auto:bool,policy:str) fails { Problem } {
+    if pk {
+        for col in t.cols { if col.ordinal>0 { fail Problem {message:"table \"${t.name}\" has more than one primary key"} } }
+        for j in 0..keys.len() { t.cols[keys[j]].ordinal=j+1 }
+        if keys.len()==1 && same(t.cols[keys[0]].decl,"INTEGER") && !(inline && desc[0]) {
+            t.cols[keys[0]].pk=true
+            t.cols[keys[0]].policy=policy.clone()
+            t.auto=auto
+            return
+        }
+        if auto { fail Problem {message:"AUTOINCREMENT is only allowed on an INTEGER PRIMARY KEY"} }
+    }
+    for i in 0..indexes.len() {
+        if indexes[i].columns==keys {
+            let old=keyCollations(t,keys,indexes[i].collations)
+            let current=keyCollations(t,keys,terms)
+            let equal=true
+            for j in 0..keys.len() {if !same(old[j],current[j]) {equal=false;break}}
+            if !equal {continue}
+            if pk { indexes[i].origin="pk" }
+            return
+        }
+    }
+    let n=indexes.len()+1
+    let obj=SchemaObject {kind:"index",name:"sqlite_autoindex_${t.name}_$n",tbl:t.name.clone(),sql:"",unique:true,
+        columns:keys.clone(), descending:desc.clone(), collations:terms.clone(), policy:policy.clone(), origin:if pk {"pk"} else {"u"}}
+    indexes.push(obj)
+}
+fn constraintWord(s:str) -> bool {
+    s=="PRIMARY" || s=="NOT" || s=="NULL" || s=="UNIQUE" || s=="CHECK" || s=="COLLATE" ||
+    s=="DEFAULT" || s=="CONSTRAINT" || s=="REFERENCES" || s=="GENERATED" || s=="AS" || s=="FOREIGN"
+}
+fn forbidParameters(c:Cursor,first:u64,context:str) fails {Problem} {
+    for k in first..c.at {
+        if c.ts[k].tag==6 {
+            fail Problem {message:"parameters prohibited in $context",pos:c.ts[k].start.to_i64()}
+        }
+    }
+}
+fn addCheck(mut c:Cursor,mut t:Table,n:str) fails { Problem } {
+    let first=c.at
+    let sql=subSql(mut c)?
+    forbidParameters(c,first,"CHECK constraints")?
+    rejectStoredReads(c,first,c.at)?
+    if !c.trustedSchema {checkSafeEval(c,first,c.at)?}
+    if sql.is_empty() { fail syntax(c) }
+    t.checks.push(CheckRule {name:if n=="" {sql.clone()} else {n.clone()},sql})
+}
+fn tableKey(mut c:Cursor,mut t:Table,mut indexes:Vec<SchemaObject>) fails { Problem } {
+    let fk=eat(mut c,"FOREIGN")
+    let pk= !fk && eat(mut c,"PRIMARY")
+    if fk || pk { need(mut c,"KEY")? } else { need(mut c,"UNIQUE")? }
+    let cols:Vec<u64> = []
+    let desc:Vec<bool> = []
+    let terms:Vec<str> = []
+    need(mut c,"(")?
+    loop (j:u64=0) {
+        let n=ident(mut c)?
+        let col=colIndex(t,n)
+        if col==t.cols.len() { fail Problem {message:"no such column: $n"} }
+        cols.push(col)
+        let seq=""
+        if !fk && eat(mut c,"COLLATE") {
+            seq=ident(mut c)?
+            let _=resolvedCollation(seq)?
+        }
+        terms.push(seq)
+        let down=eat(mut c,"DESC")
+        if !down { let _=eat(mut c,"ASC") }
+        desc.push(down)
+        if !eat(mut c,",") { break }
+        continue(j+1)
+    }
+    let auto=eat(mut c,"AUTOINCREMENT")
+    need(mut c,")")?
+    if fk {
+        need(mut c,"REFERENCES")?
+        t.refs.push(foreignClause(mut c,cols)?)
+    } else { makeKey(mut t,mut indexes,cols,desc,terms,pk,false,auto,conflictPolicy(mut c)?)? }
+}
+fn columnDef(mut c:Cursor,mut t:Table,mut indexes:Vec<SchemaObject>) fails { Problem } {
+    let name=ident(mut c)?
+    if colIndex(t,name)<t.cols.len() { fail Problem {message:"duplicate column name: $name"} }
+    let start=c.at
+    loop (i:u64=0) {
+        if c.ts[c.at].tag==0 || constraintWord(peek(c)) { break }
+        if c.ts[c.at].tag!=1 && c.ts[c.at].tag!=3 { fail syntax(c) }
+        c.at=c.at+1
+        continue(i+1)
+    }
+    if c.at!=start && peek(c)=="(" { let _=subSql(mut c)? }
+    let decl=sliceSql(c,start,c.at)
+    let j=t.cols.len()
+    t.cols.push(Column {name,decl,pk:false,required:false})
+    let label=""
+    loop (i:u64=0) {
+        if done(c) || peek(c)=="," || peek(c)==")" { break }
+        if eat(mut c,"CONSTRAINT") { label=ident(mut c)?;continue(i+1) }
+        if eat(mut c,"NOT") {
+            need(mut c,"NULL")?
+            t.cols[j].required=true
+            t.cols[j].policy=conflictPolicy(mut c)?
+        } else if eat(mut c,"NULL") {
+            let _=conflictPolicy(mut c)?
+        } else if eat(mut c,"CHECK") { addCheck(mut c,mut t,label)? }
+        else if eat(mut c,"COLLATE") {
+            let coll=ident(mut c)?
+            t.cols[j].collate=resolvedCollation(coll)?
+        } else if eat(mut c,"DEFAULT") {
+            if peek(c)=="(" {
+                let first=c.at
+                t.cols[j].dflt=subSql(mut c)?
+                for k in first..c.at {
+                    if c.ts[k].tag==6 {fail Problem {message:"default value of column [${t.cols[j].name}] is not constant"}}
+                }
+            }
+            else {
+                let b=c.at
+                let _=eat(mut c,"+") || eat(mut c,"-")
+                if done(c) || peek(c)==")" || peek(c)=="," || c.ts[c.at].tag==6 { fail syntax(c) }
+                if peek(c)=="X" && c.ts[c.at+1].tag==2 { c.at=c.at+1 }
+                c.at=c.at+1
+                t.cols[j].dflt=sliceSql(c,b,c.at)
+            }
+        } else if peek(c)=="GENERATED" || peek(c)=="AS" {
+            if eat(mut c,"GENERATED") {need(mut c,"ALWAYS")?}
+            need(mut c,"AS")?
+            let first=c.at
+            t.cols[j].generated=subSql(mut c)?
+            forbidParameters(c,first,"generated columns")?
+            if t.cols[j].generated=="" {fail syntax(c)}
+            t.cols[j].virtual= !eat(mut c,"STORED")
+            if t.cols[j].virtual {let _=eat(mut c,"VIRTUAL")}
+        } else if eat(mut c,"REFERENCES") {
+            t.refs.push(foreignClause(mut c,[j])?)
+        } else if peek(c)=="PRIMARY" || peek(c)=="UNIQUE" {
+            let pk=eat(mut c,"PRIMARY")
+            if pk { need(mut c,"KEY")? } else { need(mut c,"UNIQUE")? }
+            let desc=pk && eat(mut c,"DESC")
+            if pk && !desc { let _=eat(mut c,"ASC") }
+            let policy=conflictPolicy(mut c)?
+            let auto=pk && eat(mut c,"AUTOINCREMENT")
+            makeKey(mut t,mut indexes,[j],[desc],[],pk,true,auto,policy)?
+        } else { fail syntax(c) }
+        label=""
+        continue(i+1)
+    }
+}
+fn createTable(mut c:Cursor,mut db:Database,loading:bool) -> bool fails { Problem } {
+    createTableInner(mut c,mut db,loading,false)?
+}
+fn createTableInner(mut c:Cursor,mut db:Database,loading:bool,systemParameter:bool) -> bool fails { Problem } {
+    need(mut c,"TABLE")?
+    let quiet=eat(mut c,"IF")
+    if quiet { need(mut c,"NOT")?; need(mut c,"EXISTS")? }
+    let name=dbName(mut c)?
+    // sqlite_schema belongs to the selected database. Its SQL starts
+    // with the actual identifier, without the connection's schema alias.
+    let off=c.ts[c.at-1].start
+    if upper(name).starts_with("SQLITE_") && !(systemParameter && name=="sqlite_parameters") && !(loading && (name=="sqlite_sequence" || name=="sqlite_stat1")) { fail Problem {message:"object name reserved for internal use: $name"} }
+    let exists=tableIndex(db,name)<db.tables.len() || hasObject(db,"view",name)
+    if exists && !quiet { fail Problem {message:"table $name already exists",pos:off.to_i64()} }
+    need(mut c,"(")?
+    let t=Table { name:name.clone(),sql:"",cols:[],rows:[] }
+    let indexes:Vec<SchemaObject> = []
+    let constraints=false
+    loop (i:u64=0) {
+        if i>=2000 { fail Problem {message:"too many columns on $name"} }
+        let label=if eat(mut c,"CONSTRAINT") { ident(mut c)? } else { "" }
+        if eat(mut c,"CHECK") { addCheck(mut c,mut t,label)?; constraints=true }
+        else if peek(c)=="PRIMARY" || peek(c)=="UNIQUE" || peek(c)=="FOREIGN" { tableKey(mut c,mut t,mut indexes)?;constraints=true }
+        else if constraints { fail syntax(c) }
+        else { columnDef(mut c,mut t,mut indexes)? }
+        if !eat(mut c,",") { break }
+        continue(i+1)
+    }
+    need(mut c,")")?
+    if t.cols.is_empty() { fail syntax(c) }
+    let ordinary:u64=0
+    for col in t.cols {
+        if col.generated.is_empty() {ordinary+=1;continue}
+        if col.ordinal>0 {fail Problem {message:"generated columns cannot be part of the PRIMARY KEY"}}
+        if !col.dflt.is_empty() {fail Problem {message:"cannot use DEFAULT on a generated column"}}
+        let expr=cursorOf(col.generated)
+        let term=parseExpr(mut expr,t,1,0)?
+        finish(expr)?
+        checkComputed(term,"generated columns",c.trustedSchema,c.replaySchema)?
+    }
+    if c.replaySchema && db.pendingExpiry.is_empty() {
+        for rule in t.checks {if expiryCall(rule.sql) {db.pendingExpiry=name.clone()}}
+        for col in t.cols {if expiryCall(col.generated) {db.pendingExpiry=name.clone()}}
+    }
+    if ordinary==0 {fail Problem {message:"must have at least one non-generated column"}}
+    while !done(c) {
+        if eat(mut c,"STRICT") {t.strict=true}
+        else if eat(mut c,"WITHOUT") {need(mut c,"ROWID")?;t.without=true}
+        else {fail syntax(c)}
+        if !eat(mut c,",") {break}
+    }
+    if t.without {
+        if t.auto {fail Problem {message:"AUTOINCREMENT not allowed on WITHOUT ROWID tables"}}
+        let found=false
+        for j in 0..t.cols.len() {
+            if t.cols[j].ordinal>0 {found=true;t.cols[j].required=true}
+            if t.cols[j].pk {
+                t.cols[j].pk=false
+                let pol=t.cols[j].policy.clone()
+                makeKey(mut t,mut indexes,[j],[false],[],false,true,false,pol)?
+                for obj in mut indexes {if obj.columns==[j] {obj.origin="pk"}}
+            }
+        }
+        if !found {fail Problem {message:"PRIMARY KEY missing on table $name"}}
+    }
+    if t.strict {
+        for j in 0..t.cols.len() {
+            let ty=upper(t.cols[j].decl)
+            if ty=="" {fail Problem {message:"missing datatype for $name.${t.cols[j].name}"}}
+            if ty!="INT" && ty!="INTEGER" && ty!="REAL" && ty!="TEXT" && ty!="BLOB" && ty!="ANY" {
+                fail Problem {message:"unknown datatype for $name.${t.cols[j].name}: \"${t.cols[j].decl}\""}
+            }
+            if t.cols[j].ordinal>0 && !t.cols[j].pk { t.cols[j].required=true }
+        }
+    }
+    finish(c)?
+    if exists { return false }
+    let end=c.ts[c.at-1].end
+    t.sql="CREATE TABLE "
+    t.sql.push(c.sql[off..end])
+    t.seq=nextSeq(db)
+    t.root=takeRoot(mut db)
+    for idx in mut indexes {
+        idx.collations=keyCollations(t,idx.columns,idx.collations)
+    }
+    if t.without {
+        for j in 0..indexes.len() {
+            if indexes[j].origin=="pk" {
+                t.primary=indexes.remove(j) ?? SchemaObject {kind:"index",name:"",tbl:"",sql:""}
+                t.primary.root=t.root
+                // The primary key has no catalog row. Retain its position
+                // among the implicit keys for physical insert ordering.
+                t.primary.seq=j+1
+                break
+            }
+        }
+    }
+    let auto=t.auto
+    db.tables.push(t)
+    for idx in move indexes {
+        idx.seq=nextSeq(db)
+        idx.root=takeRoot(mut db)
+        db.objects.push(idx)
+    }
+    if auto && !loading && tableIndex(db,"sqlite_sequence")==db.tables.len() {
+        let q=cursorOf("CREATE TABLE sqlite_sequence(name,seq)")
+        need(mut q,"CREATE")?
+        let _=createTable(mut q,mut db,true)?
+    }
+    true
+}
+pub fn schema(sql: str, mut db: Database) -> str {
+    let c=cursorOf(sql)
+    c.replaySchema=true
+    try {
+        need(mut c,"CREATE")?
+        let _=createTable(mut c,mut db,true)?
+        if c.sql.len()!=sql.len() { fail Problem {message:"unexpected schema suffix"} }
+        ""
+    } catch { Problem {message,..} => message }
+}
+fn catalog(db:Database) -> Table {
+    let t=Table {name:"sqlite_schema",sql:"",cols:[],rows:[]}
+    for n in ["type","name","tbl_name","rootpage","sql"] {
+        t.cols.push(Column {name:n.clone(),decl:"",required:false,pk:false})
+    }
+    for i in 0..db.tables.len() {
+        let q=db.tables[i]
+        let id=if q.seq==0 { i+1 } else { q.seq }
+        let root=if q.root==0 { i+2 } else { q.root }
+        t.rows.push(Row {id:id.to_i64(),cells:[txt("table"),txt(q.name),txt(q.name),intv(root.to_i64()),txt(q.sql)]})
+    }
+    for o in db.objects {
+        let def=if o.sql=="" {Value {}} else {txt(o.sql)}
+        t.rows.push(Row {id:o.seq.to_i64(),legacy:o.legacy,cells:[txt(o.kind),txt(o.name),txt(o.tbl),intv(o.root.to_i64()),def]})
+    }
+    t.rows.sort_by { a,b => a.id.cmp(b.id) }
+    t
+}
+test "schema keeps original declaration and normalizes CREATE" {
+    let db=Database {tables:[]}
+    assert schema("create table IF NOT EXISTS People (id integer primary key, name text not null);",mut db)==""
+    assert db.tables[0].sql=="CREATE TABLE People (id integer primary key, name text not null)"
+    assert db.tables[0].cols[0].pk && db.tables[0].cols[1].required
+}

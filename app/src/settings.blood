@@ -1,0 +1,135 @@
+namespace bloodlite
+
+// Per-connection settings for the pinned reference profile. Database header
+// settings are handled separately by prag, together with the on-disk codec.
+@derive(Copy)
+pub struct Settings {
+    ignoreChecks:bool=false, deferFk:bool=false, recursive:bool=false
+    emptyCallbacks:bool=false, countRows:bool=false, sensitive:bool=false, reverseScan:bool=false
+    automatic:bool=true, shortNames:bool=true, fullNames:bool=false
+    legacy:bool=false, readUncommitted:bool=false, trusted:bool=false
+    fullsync:bool=false, checkpointSync:bool=false, checkCells:bool=false
+    cache:i64= -2000,spill:i64=1,sync:i64=2,temp:i64=0,timeout:i64=0
+    exclusive:bool=false, walSteps:i64=1000, analysis:i64=0,threads:i64=0
+    pendingVacuum:i64= -1
+    journalLimit:i64= -1,maxPages:i64=4294967294,secure:i64=0
+}
+fn switchOn(v:str) -> bool {
+    same(v,"ON") || same(v,"YES") || same(v,"TRUE") || integerValue(txt(v))!=0
+}
+fn setBit(name:str,v:str,has:bool,mut b:bool) -> ResultSet {
+    if !has {return single(std.text.ascii_lower_str(name),flag(b))}
+    b=switchOn(v)
+    ResultSet {}
+}
+fn profileNames(col:str,values:Vec<str>) -> ResultSet {
+    let rs=ResultSet {names:[col.clone()]}
+    for v in values {rs.rows.push(Row {id:rs.rows.len().to_i64()+1,cells:[txt(v)]})}
+    rs
+}
+fn pragmaNames() -> Vec<str> {
+    [
+            "analysis_limit","application_id","auto_vacuum","automatic_index","busy_timeout","cache_size",
+            "cache_spill","case_sensitive_like","cell_size_check","checkpoint_fullfsync","collation_list",
+            "compile_options","count_changes","data_version","database_list","default_cache_size",
+            "defer_foreign_keys","empty_result_callbacks","encoding","foreign_key_check","foreign_key_list",
+            "foreign_keys","freelist_count","full_column_names","fullfsync","function_list","hard_heap_limit",
+            "ignore_check_constraints","incremental_vacuum","index_info","index_list","index_xinfo",
+            "integrity_check","journal_mode","journal_size_limit","legacy_alter_table","locking_mode",
+            "max_page_count","mmap_size","module_list","optimize","page_count","page_size","pragma_list",
+            "query_only","quick_check","read_uncommitted","recursive_triggers","reverse_unordered_selects",
+            "schema_version","secure_delete","short_column_names","shrink_memory","soft_heap_limit",
+            "synchronous","table_info","table_list","table_xinfo","temp_store","temp_store_directory",
+            "threads","trusted_schema","user_version","wal_autocheckpoint","wal_checkpoint","writable_schema"]
+}
+fn connectionPragma(k:str,n:str,arg:bool,tx:bool,db:Database,mut o:Settings) -> ResultSet fails {Problem} {
+    if k=="PRAGMA_LIST" {
+        return profileNames("name",pragmaNames())
+    }
+    if k=="MODULE_LIST" {return moduleNames(db.modules)}
+    if k=="EMPTY_RESULT_CALLBACKS" {return setBit(k,n,arg,mut o.emptyCallbacks)}
+    if k=="WRITABLE_SCHEMA" && !arg {return single("writable_schema",intv(0))}
+    if (k=="SOFT_HEAP_LIMIT" || k=="HARD_HEAP_LIMIT") && !arg {
+        // This allocator does not install a SQLite heap threshold.
+        return single(std.text.ascii_lower_str(k),intv(0))
+    }
+    if k=="DEFER_FOREIGN_KEYS" {return setBit(k,n,arg,mut o.deferFk)}
+    if k=="IGNORE_CHECK_CONSTRAINTS" {return setBit(k,n,arg,mut o.ignoreChecks)}
+    if k=="RECURSIVE_TRIGGERS" {return setBit(k,n,arg,mut o.recursive)}
+    if k=="COUNT_CHANGES" {return setBit(k,n,arg,mut o.countRows)}
+    if k=="REVERSE_UNORDERED_SELECTS" {return setBit(k,n,arg,mut o.reverseScan)}
+    if k=="AUTOMATIC_INDEX" {return setBit(k,n,arg,mut o.automatic)}
+    if k=="SHORT_COLUMN_NAMES" {return setBit(k,n,arg,mut o.shortNames)}
+    if k=="FULL_COLUMN_NAMES" {return setBit(k,n,arg,mut o.fullNames)}
+    if k=="LEGACY_ALTER_TABLE" {return setBit(k,n,arg,mut o.legacy)}
+    if k=="TRUSTED_SCHEMA" {return setBit(k,n,arg,mut o.trusted)}
+    if k=="READ_UNCOMMITTED" {return setBit(k,n,arg,mut o.readUncommitted)}
+    if k=="FULLFSYNC" {return setBit(k,n,arg,mut o.fullsync)}
+    if k=="CHECKPOINT_FULLFSYNC" {return setBit(k,n,arg,mut o.checkpointSync)}
+    if k=="CELL_SIZE_CHECK" {return setBit(k,n,arg,mut o.checkCells)}
+    if k=="CASE_SENSITIVE_LIKE" {
+        if arg {o.sensitive=switchOn(n)}
+        return ResultSet {}
+    }
+    let val=integerValue(txt(n))
+    if k=="DATA_VERSION" {return single("data_version",intv(1))}
+    if k=="CACHE_SIZE" || k=="DEFAULT_CACHE_SIZE" {
+        if !arg {return single("cache_size",intv(if k=="CACHE_SIZE" {o.cache} else {-2000}))}
+        if k=="CACHE_SIZE" {o.cache=boundedInt(txt(n))}
+        return ResultSet {}
+    }
+    if k=="CACHE_SPILL" {
+        if arg {
+            o.spill=if !switchOn(n) {0} else if val>0 {val} else {1}
+            return ResultSet {}
+        }
+        let count=if o.cache<0 {(-o.cache*1024)/(db.pageSize.to_i64()+136)} else {o.cache}
+        return single("cache_spill",intv(if o.spill==0 {0} else if count>o.spill {count} else {o.spill}))
+    }
+    if k=="SYNCHRONOUS" {
+        if !arg {return single("synchronous",intv(o.sync))}
+        if tx {fail Problem {message:"Safety level may not be changed inside a transaction"}}
+        o.sync=if same(n,"FULL") {2} else if same(n,"EXTRA") {3} else if same(n,"NORMAL") {1} else if val>0 {val} else if switchOn(n) {1} else {0}
+        return ResultSet {}
+    }
+    if k=="TEMP_STORE" {
+        if !arg {return single("temp_store",intv(o.temp))}
+        o.temp=if same(n,"FILE") || val==1 {1} else if same(n,"MEMORY") || val==2 {2} else {0}
+        return ResultSet {}
+    }
+    if k=="LOCKING_MODE" {
+        let was=o.exclusive
+        if same(n,"EXCLUSIVE") {o.exclusive=true}
+        if same(n,"NORMAL") {o.exclusive=false}
+        return single("locking_mode",txt(if o.exclusive || was {"exclusive"} else {"normal"}))
+    }
+    if k=="BUSY_TIMEOUT" {
+        if arg {o.timeout=if val>0 {val} else {0}}
+        return single("timeout",intv(o.timeout))
+    }
+    if k=="JOURNAL_SIZE_LIMIT" {
+        if arg {o.journalLimit=if val< -1 {-1} else {val}}
+        return single("journal_size_limit",intv(o.journalLimit))
+    }
+    if k=="WAL_AUTOCHECKPOINT" {
+        if arg {o.walSteps=if val>0 {val} else {0}}
+        return single("wal_autocheckpoint",intv(o.walSteps))
+    }
+    if k=="THREADS" {
+        if arg && val>=0 {o.threads=if val>8 {8} else {val}}
+        return single("threads",intv(o.threads))
+    }
+    if k=="ANALYSIS_LIMIT" {
+        if arg && val>=0 {o.analysis=val & 2147483647}
+        return single("analysis_limit",intv(o.analysis))
+    }
+    if k=="SECURE_DELETE" {
+        if arg {o.secure=if same(n,"FAST") {2} else if switchOn(n) {1} else {0}}
+        return single("secure_delete",intv(o.secure))
+    }
+    if k=="MAX_PAGE_COUNT" {
+        if arg && val>0 {o.maxPages=if val<db.pages.to_i64() {db.pages.to_i64()} else if val>4294967294 {4294967294} else {val}}
+        return single("max_page_count",intv(o.maxPages))
+    }
+    ResultSet {}
+}

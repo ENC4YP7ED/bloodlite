@@ -1,0 +1,152 @@
+namespace bloodlite
+// Command-line dot arguments form a single command, even across a newline.
+// stdin instead treats newline as a command boundary.
+fn dotWords(script:str) -> Vec<u64> {
+    let offsets:Vec<u64> = []
+    let i:u64=0
+    while i<script.len() {
+        let b=script.byte(i)
+        if b<=32 {i+=1;continue}
+        offsets.push(i)
+        let quoted=b==39 || b==34
+        if quoted {i+=1}
+        while i<script.len() {
+            let v=script.byte(i)
+            if quoted && b==v {i+=1;break}
+            if !quoted && v<=32 {break}
+            if v==92 && b!=39 && i+1<script.len() {i+=1}
+            i+=1
+        }
+    }
+    offsets
+}
+fn validateDot(script:str,mut eng:Engine) -> bool {
+    if eng.opt.source==0 || !script.starts_with(".") {return true}
+    let args=dotWords(script)
+    if args.is_empty() {return true}
+    let name=if args.len()>1 {upper(script[0..args[1]].trim())} else {upper(script.trim())}
+    if name==".NULLVALUE" && args.len()!=2 {eng.errors.push("Usage: .nullvalue STRING\n");return false}
+    if name==".SEPARATOR" && (args.len()<2 || args.len()>3) {eng.errors.push("Usage: .separator COL ?ROW?\n");return false}
+    if name==".MODE" && args.len()>1 {
+        let at=args[1]
+        let end=if args.len()>2 {args[2]} else {script.len()}
+        let word=upper(script[at..end].trim())
+        let valid=false
+        for mode in ["LIST","CSV","JSON","QUOTE","TABS","COLUMN","BOX","MARKDOWN","TABLE","LINE","HTML","INSERT","ASCII","QBOX","TCL","OFF"] {
+            if mode==word {valid=true;break}
+        }
+        if script.byte(args[1])==45 {return true}
+        if !valid || (args.len()>3 && script.byte(args[2])!=45) {
+            let pos=if valid {args[3]} else {args[1]}
+            let text=if valid {"bad argument"} else {"unknown mode"}
+            let prefix=if eng.startup {"line 0: "} else {"argv[${eng.opt.source}]: "}
+            eng.errors.push("$prefix$script\n$prefix")
+            let reverse=pos>text.len()+5
+            let count=if reverse {pos-text.len()-4} else {pos}
+            for i in 0..count {eng.errors.push(" ")}
+            eng.errors.push(if reverse {"$text ---^"} else {"^--- $text"})
+            eng.errors.push("\n${prefix}Use \".help .mode\" for more info\n")
+            return false
+        }
+    }
+    true
+}
+
+fn shellDotArgs(sql:str) -> Vec<str> {
+    let offsets=dotWords(sql)
+    let values:Vec<str> = []
+    for i in 1..offsets.len() {
+        let start=offsets[i]
+        let end=if i+1<offsets.len() {offsets[i+1]} else {sql.len()}
+        let s=sql[start..end].clone().trim_end()
+        let q=ch(s,0)
+        if q==39 || q==34 {
+            let last=if s.len()>1 && ch(s,s.len()-1)==q {s.len()-1} else {s.len()}
+            s=s[1..last].clone()
+        }
+        if q!=39 {s=s.replace("\\t","\t").replace("\\n","\n").replace("\\r","\r").replace("\\\"","\"").replace("\\\\","\\")}
+        values.push(s)
+    }
+    values
+}
+fn shellWidths(s:str,mut cfg:ShellConfig) {
+    cfg.widths=[]
+    let i:u64=0
+    while i<s.len() {
+        if ch(s,i)<=32 || ch(s,i)==44 {i+=1;continue}
+        let begin=i
+        while i<s.len() && ch(s,i)>32 && ch(s,i)!=44 {i+=1}
+        let n=std.num.parse_i64(s[begin..i]) ?? 0
+        cfg.widths.push(if n>10000 {10000} else if n< -10000 {-10000} else {n})
+    }
+}
+fn shellTitles(s:str,mut eng:Engine) {
+    let arg=upper(s)
+    if arg=="ALWAYS" {eng.opt.headers=2}
+    else if arg=="ON" || arg=="YES" {eng.opt.headers=1}
+    else if arg=="OFF" || arg=="NO" {eng.opt.headers=0}
+    else {
+        let n=std.num.parse_i64(s) ?? std.i64.MIN
+        if n==std.i64.MIN {eng.errors.push("ERROR: Not a boolean value: \"$s\". Assuming \"no\".\n")}
+        eng.opt.headers=if n!=0 && n!=std.i64.MIN {1} else {0}
+    }
+    eng.shell.customHeader=true
+}
+fn shellDotError(s:str,mut eng:Engine) {
+    eng.errors.push(s)
+    if !eng.startup || eng.opt.bail!=0 {eng.shellStatus=1}
+    if eng.opt.bail!=0 {eng.halt=true}
+}
+fn shellMode(c:Cursor,args:Vec<str>,mut eng:Engine) {
+    if args.is_empty() {
+        if eng.opt.mode==14 {eng.out.push_str(".mode tcl --blob-quote tcl\n")}
+        else if eng.opt.mode==15 {eng.out.push_str(".mode off\n")}
+        else {modeInfo(mut eng)}
+        return
+    }
+    let names=["LIST","CSV","JSON","QUOTE","TABS","COLUMN","BOX","MARKDOWN","TABLE","LINE","HTML","INSERT","ASCII","QBOX","TCL","OFF"]
+    let i:u64=0
+    if !args[0].starts_with("-") {
+        let mode=upper(args[0])
+        let matched=false
+        for j in 0..names.len() {
+            if names[j]!=mode {continue}
+            shellSwitchMode(j.to_i64(),mut eng)
+            matched=true
+            break
+        }
+        if !matched {
+            let prefix="line ${c.line}: "
+            let line=c.sql.trim_end()
+            let pos=dotWords(line)[1]
+            let pad=std.text.repeat(" ",pos)
+            shellDotError("$prefix$line\n$prefix$pad^--- unknown mode\n${prefix}Use \".help .mode\" for more info\n",mut eng)
+            return
+        }
+        i=1
+        if mode=="INSERT" && i<args.len() && !args[i].starts_with("-") {
+            eng.shell.insertTable=args[i].clone()
+            i+=1
+        }
+    }
+    while i<args.len() {
+        let option=upper(args[i])
+        i+=1
+        if option=="--WW" {eng.shell.wordWrap=true;continue}
+        if option=="--RESET" {eng.shell=ShellConfig {};eng.opt.headers=0;eng.opt.mode=0;continue}
+        if i>=args.len() {break}
+        let v=args[i].clone()
+        i+=1
+        if option=="--WIDTHS" {shellWidths(v,mut eng.shell)}
+        else if option=="--ALIGN" {eng.shell.align=upper(v)}
+        else if option=="--TITLE" {shellTitles(v,mut eng)}
+        else if option=="--NULL" {eng.shell.nullValue=v;eng.shell.customNull=true}
+        else if option=="--COLSEP" {eng.shell.separator=v;eng.shell.customSep=true}
+        else if option=="--ROWSEP" {eng.shell.lineEnd=v;eng.shell.customEnd=true}
+        else if option=="--TABLENAME" {eng.shell.insertTable=v}
+        else if option=="--BORDER" {eng.shell.border=switchOn(v)}
+        else if option=="--WORDWRAP" {eng.shell.wordWrap=switchOn(v)}
+        else if option=="--ROWCOUNT" {eng.shell.rowCount=switchOn(v)}
+        else if option=="--WRAP" {eng.shell.wrap=std.num.parse_u64(v) ?? 0}
+    }
+}

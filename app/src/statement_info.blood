@@ -1,0 +1,101 @@
+namespace bloodlite
+
+/// SQLite numeric result codes for the corresponding native failures.
+pub fn Problem.extended_code(p:Problem) -> i64 {
+    if p.code!=0 {return p.code}
+    let m=p.message
+    if m.starts_with("NOT NULL constraint failed") {return 1299}
+    if m.starts_with("UNIQUE constraint failed") {return 2067}
+    if m.starts_with("FOREIGN KEY constraint failed") {return 787}
+    if m.starts_with("CHECK constraint failed") {return 275}
+    if m.starts_with("cannot store ") {return 3091}
+    if m=="datatype mismatch" {return 20}
+    if m=="attempt to write a readonly database" {return 8}
+    if m=="file is not a database" {return 26}
+    if m=="database disk image is malformed" {return 11}
+    if m=="string or blob too big" {return 18}
+    1
+}
+pub fn Problem.primary_code(p:Problem) -> i64 {p.extended_code()%256}
+pub fn Statement.sql(st:Statement) -> str {st.original.clone()}
+pub fn Statement.busy(st:Statement) -> bool {
+    st.started && !st.failed && st.position>0 && st.position<=st.result.rows.len()
+}
+pub fn Statement.data_count(st:Statement) -> u64 {if st.busy() {st.column_count()} else {0}}
+pub fn Statement.column_decltype(st:Statement,i:u64) -> str fails {Problem} {
+    if i>=st.column_count() {fail Problem {message:"column index out of range",code:25}}
+    if i<st.meta.declarations.len() {st.meta.declarations[i].clone()} else {""}
+}
+pub fn Statement.is_readonly(st:Statement) -> bool {
+    if peek(st.source)=="INSERT" {return false}
+    if peek(st.source)=="SELECT" {return true}
+    let c=st.source.clone()
+    if eat(mut c,"EXPLAIN") {
+        if eat(mut c,"QUERY") {let _=eat(mut c,"PLAN")}
+    }
+    if eat(mut c,"WITH") {
+        let level:i64=0
+        while !done(c) {
+            let k=peek(c).clone()
+            if k=="(" {level+=1}
+            else if k==")" {level-=1}
+            else if level==0 && (k=="SELECT" || k=="VALUES" || k=="UPDATE" || k=="DELETE" || k=="INSERT" || k=="REPLACE") {break}
+            c.at+=1
+        }
+    }
+    if eat(mut c,"BEGIN") {return peek(c)!="IMMEDIATE" && peek(c)!="EXCLUSIVE"}
+    if eat(mut c,"PRAGMA") {
+        let k=peek(c).clone()
+        if k=="JOURNAL_MODE" || k=="WAL_CHECKPOINT" || k=="INCREMENTAL_VACUUM" || k=="OPTIMIZE" {return false}
+        if c.at+2<c.ts.len() && (k=="USER_VERSION" || k=="SCHEMA_VERSION" || k=="APPLICATION_ID" || k=="AUTO_VACUUM") {return false}
+        return true
+    }
+    let op=peek(c)
+    op=="SELECT" || op=="VALUES" || op=="ATTACH" || op=="DETACH" || op=="ROLLBACK" || op=="COMMIT" || op=="END" || op=="RELEASE" || op=="SAVEPOINT"
+}
+/// SQLite uses 5 for NULL. The engine's internal tag for NULL stays zero.
+pub fn Value.storage_class(v:Value) -> i64 {if v.kind==0 {5} else {v.kind}}
+pub fn Value.as_int64(v:Value) -> i64 {integerValue(v)}
+pub fn Value.as_double(v:Value) -> f64 {number(sqlNumeric(v))}
+fn expandedBytes(v:Value,mut out:std.bytes.Bytes) {
+    if v.kind==3 {
+        out.push_byte(39)
+        for b in valueBytes(v) {
+            if b==0 {break}
+            out.push_byte(b)
+            if b==39 {out.push_byte(39)}
+        }
+        out.push_byte(39)
+    } else if v.kind==2 && !v.real.is_infinite() && v.real!=0.0 {
+        let d=roundedSignificant(floatDigits(v.real.abs()),15)
+        if v.real<0.0 {out.push_byte(45)}
+        out.push_str(decimalText(d,d.exp< -4 || d.exp>=15,true,true,false))
+    } else {out.push_str(quote(v))}
+}
+/// For tracing only. Substitution uses token byte spans and never feeds SQL
+/// back into execution. No placeholders in comments or literals are changed.
+pub fn Statement.expanded_sql_bytes(st:Statement) -> Vec<u8> {
+    let out=std.bytes.Bytes.new()
+    let last:u64=0
+    let j:u64=0
+    for tok in st.source.ts {
+        if tok.tag!=6 {continue}
+        out.push_str(st.original[last..st.prefix+tok.start])
+        let slot=st.slots[j]
+        if slot<st.zeroes.len() && st.zeroes[slot]>=0 {out.push_str("zeroblob(${st.zeroes[slot]})")}
+        else {expandedBytes(st.values[slot],mut out)}
+        last=st.prefix+tok.end
+        j+=1
+    }
+    out.push_str(st.original[last..st.original.len()])
+    out.into_vec()
+}
+pub fn Statement.expanded_sql(st:Statement) -> str {std.text.from_utf8_lossy(st.expanded_sql_bytes())}
+/// Execute a batch in the same session, stopping at its first error.
+pub fn Connection.exec_batch(mut db:Connection,sql:str) fails {Problem} {
+    let off:u64=0
+    while off<sql.len() {
+        let st=db.prepare_next(sql,mut off)? ?? {break}
+        let _=st.step(mut db)?
+    }
+}

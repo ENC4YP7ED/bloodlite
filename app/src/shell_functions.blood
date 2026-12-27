@@ -1,0 +1,95 @@
+namespace bloodlite
+
+// Pure text helpers in the CLI SQL profile. Neither function runs its argument.
+// The completion state tracks CREATE [TEMP] TRIGGER separately because its
+// body contains semicolons. Comments and quoted strings do not affect depth.
+fn completionWord(state:u64,word:str) -> u64 {
+    if state>=4 {
+        if state==5 && word=="END" {return 6}
+        return 4
+    }
+    if state==0 && word=="EXPLAIN" {return 1}
+    if state==1 && (word=="QUERY" || word=="PLAN") {return 1}
+    if state<=1 && word=="CREATE" {return 2}
+    if state==2 && (word=="TEMP" || word=="TEMPORARY") {return 2}
+    if state==2 && word=="TRIGGER" {return 4}
+    3
+}
+fn shellCompleteSql(a:Value,flags:i64) -> Value {
+    if a.kind==0 {return Value {}}
+    let source=valueBytes(a)
+    let end=rawEnd(source)
+    let suffix=std.bytes.Bytes.new()
+    let state:u64=0
+    let level:i64=0
+    let i:u64=0
+    while i<end {
+        let c=source[i]
+        i+=1
+        if radixWhitespace(c) {continue}
+        if c==45 && i<end && source[i]==45 {
+            i+=1
+            while i<end && source[i]!=10 {i+=1}
+            if i>=end && (flags & 4)==0 {suffix.push_byte(10)}
+            continue
+        }
+        if c==47 && i<end && source[i]==42 {
+            i+=1
+            while i+1<end && (source[i]!=42 || source[i+1]!=47) {i+=1}
+            if i+1>=end {suffix.push_str("*/");i=end} else {i+=2}
+            continue
+        }
+        if c==59 {
+            if state==4 || state==5 {state=5}
+            else {
+                if (flags & 9)==8 {i-=1;break}
+                state=0
+                if (flags & 8)!=0 {break}
+            }
+            continue
+        }
+        if c==39 || c==34 || c==96 || c==91 {
+            let close=if c==91 {93u8} else {c}
+            while i<end && source[i]!=close {i+=1}
+            if i>=end {suffix.push_byte(close);break}
+            i+=1
+            state=completionWord(state,"")
+            continue
+        }
+        if c==40 {level+=1}
+        if c==41 {level-=1}
+        let word=""
+        if letter(c) || digit(c) {
+            let start=i-1
+            while i<end && (letter(source[i]) || digit(source[i]) || source[i]==36) {i+=1}
+            if i-start<=9 {word=upper(std.text.from_utf8_lossy(source[start..i]))}
+        }
+        state=completionWord(state,word)
+    }
+    if state!=0 && level>0 {suffix.push_str(std.text.repeat(")",level.to_u64()))}
+    if state==4 {suffix.push_str(";END")}
+    if state==5 {suffix.push_str("END")}
+    if state!=0 && (flags & 1)!=0 {suffix.push_byte(59)}
+    let out=std.bytes.Bytes.new()
+    if (flags & 2)==0 {for j in 0..i {out.push_byte(source[j])}}
+    for b in suffix.view_of() {out.push_byte(b)}
+    textFromBytes(out)
+}
+fn shellAddSchema(a:Value,schema:Value) -> Value {
+    if a.kind==0 || numeric(a) {return a.clone()}
+    let input=plain(a)
+    let heads=["CREATE TABLE ","CREATE VIRTUAL TABLE ","CREATE VIEW ","CREATE INDEX ","CREATE UNIQUE INDEX ","CREATE TRIGGER "]
+    for head in heads {
+        if !input.starts_with(head) {continue}
+        let out=head.clone()
+        if schema.kind!=0 {
+            let name=beforeZero(plain(schema))
+            if same(name,"temp") {out.push(name)} else {out.push(shellIdent(name))}
+            out.push(".")
+        }
+        out.push(input[head.len()..input.len()])
+        return shellCompleteSql(txt(out),9)
+    }
+    let bytes=valueBytes(a)
+    textFromBytes(bytes[0..rawEnd(bytes)])
+}

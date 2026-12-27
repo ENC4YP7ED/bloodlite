@@ -1,0 +1,36 @@
+namespace bloodlite
+
+test "after trigger preserves the same leaf edits as separate statements" {
+    let c=Connection.new()
+    let direct=Connection.new()
+    let schema="CREATE TABLE t(k INTEGER PRIMARY KEY,x TEXT,y)"
+    c.exec(schema)?
+    direct.exec(schema)?
+    c.exec("CREATE TRIGGER tr AFTER INSERT ON t BEGIN UPDATE t SET y=new.k WHERE k=new.k; END;")?
+    for k in 1..9 {
+        let sql="INSERT INTO t VALUES($k,'row-$k',x'0301')"
+        c.exec(sql)?
+        direct.exec(sql)?
+        direct.exec("UPDATE t SET y=$k WHERE k=$k")?
+        let staged=c.snapshot()
+        let plain=direct.snapshot()
+        assert staged.len()==8192 && plain.len()==8192
+        assert std.bytes.eq(staged[4096..8192],plain[4096..8192])
+    }
+    assert c.changes()==1 && c.total_changes()==16
+}
+test "after trigger preserves skipped inserts and survives rollback" {
+    let c=Connection.new()
+    c.exec("CREATE TABLE t(k INTEGER PRIMARY KEY,y)")?
+    c.exec("CREATE TRIGGER tr AFTER INSERT ON t WHEN new.k%2=0 BEGIN UPDATE t SET y=new.k WHERE k=new.k; END;")?
+    c.exec("INSERT INTO t VALUES(1,'first'),(2,'second'),(3,'third')")?
+    assert c.total_changes()==4 && c.changes()==3
+    let before=c.snapshot()
+    c.exec("BEGIN")?
+    c.exec("INSERT INTO t VALUES(4,'fourth')")?
+    c.exec("ROLLBACK")?
+    assert std.bytes.eq(before,c.snapshot())
+    let reader=Connection.open(before)?
+    let stmt=reader.prepare("SELECT count(*),sum(length(y)) FROM t")?
+    assert stmt.step(mut reader)? && stmt.column(0)?.num==3 && stmt.column(1)?.num==11
+}

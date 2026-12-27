@@ -1,0 +1,147 @@
+namespace bloodlite
+
+// DML evaluates its row expressions with a private candidate table. A
+// cross-table nested mutation belongs to the SAME statement: never commit
+// it as an independent transaction. Merge only on success, before the
+// outer write passes through the usual index, constraint and pager checks.
+fn beginEvalStage(db:Database,state:Session,owner:u64) -> u64 {
+    let cx=Connection.new()
+    cx.engine.evalTarget=owner
+    cx.engine.db=db.clone()
+    cx.engine.state=state
+    cx.engine.state.schemaSource=0
+    cx.engine.state.evalHost=0
+    cx.engine.state.evalSnapshot=true
+    cx.engine.state.inTrigger=false
+    std.hot.box_new_shared(move cx)
+}
+fn finishEvalStage(handle:u64,mut db:Database,mut state:Session,keepLast:bool)->bool fails {Problem} {
+    let cx=std.hot.try_with_box_mut<Connection,Connection>(handle,|mut store|{
+        std.mem.replace(mut store,Connection.new())
+    }) ?? {fail Problem {message:"nested database unavailable",runtime:true}}
+    if !cx.engine.evalMutation {return false}
+    db=cx.engine.db
+    db.identicalUpdate=false
+    state.total=cx.engine.state.total
+    if !keepLast {state.last=cx.engine.state.last}
+    true
+}
+fn stagedEvalTarget(mut q:Cursor,db:Database) -> u64 fails {Problem} {
+    let replace=eat(mut q,"REPLACE")
+    let insert=replace || eat(mut q,"INSERT")
+    let deleting=!insert && eat(mut q,"DELETE")
+    if !insert && !deleting {need(mut q,"UPDATE")?}
+    if !replace && !deleting && eat(mut q,"OR") {
+        let policy=readPolicy(mut q)?
+        if policy=="FAIL" || policy=="ROLLBACK" {return std.u64.MAX}
+    }
+    if insert {need(mut q,"INTO")?} else if deleting {need(mut q,"FROM")?}
+    let name=dbName(mut q)?
+    tableIndex(db,name)
+}
+fn evalStageSql(sql:str,mut cx:Connection) -> Value fails {Problem} {
+    let pos:u64=0
+    let line:u64=1
+    let q=scan(sql,mut pos,mut line)
+    while done(q) && pos<sql.len() {q=scan(sql,mut pos,mut line)}
+    let op=peek(q)
+    if op!="INSERT" && op!="UPDATE" && op!="DELETE" && op!="REPLACE" {
+        return stepTryEval(sql,mut cx,false)?
+    }
+    // Recursive triggers, cascading FKs and same-table edits can displace
+    // the outer candidate. Reject unsupported cases before evaluating them.
+    let look=q.clone()
+    let target=stagedEvalTarget(mut look,cx.engine.db) ?? {return Value {}}
+    if target==std.u64.MAX || target==cx.engine.evalTarget || cx.engine.state.queryOnly {
+        fail Problem {message:"tryeval() requires a read-only query",runtime:true}
+    }
+    if target>=cx.engine.db.tables.len() {return Value {}}
+    let dest=cx.engine.db.tables[target]
+    if dest.auto || dest.sql=="" || upper(dest.name).starts_with("SQLITE_") ||
+       (cx.engine.state.fk && (!dest.refs.is_empty() || hasDependents(cx.engine.db,dest.name))) {
+        fail Problem {message:"tryeval() requires a read-only query",runtime:true}
+    }
+    for o in cx.engine.db.objects {
+        if o.kind=="trigger" && same(o.tbl,dest.name) {
+            fail Problem {message:"tryeval() requires a read-only query",runtime:true}
+        }
+    }
+    let candidate=cx.engine.db.clone()
+    let state=cx.engine.state
+    let rs=ResultSet {}
+    let changed=try {
+        let wrote=executeWrite(mut q,mut candidate,mut state,mut rs,0)?
+        if wrote {checkIndexes(candidate)?}
+        wrote
+    } catch {p=>{
+        if p.message=="tryeval() requires a read-only query" || p.message=="tryeval() limit exceeded" {fail p}
+        cx.engine.state.changes=0
+        return Value {}
+    }}
+    if changed {cx.engine.db=candidate;cx.engine.evalMutation=true}
+    cx.engine.state=state
+    if rs.rows.is_empty() || rs.rows[0].cells.is_empty() {return Value {}}
+    rs.rows[0].cells[0].clone()
+}
+fn evalTriggerSelect(mut q:Cursor,mut db:Database,mut frame:TriggerFrame) fails {Problem} {
+    let handle=beginEvalStage(db,frame.scratch,frame.ti)
+    defer closeEvalStage(handle)
+    let local=frame.scratch
+    local.evalHost=handle
+    let _=runQuery(mut q,db,local,0)?
+    let _=finishEvalStage(handle,mut db,mut frame.scratch,false)?
+}
+fn closeEvalStage(handle:u64) {
+    if handle!=0 {let _=std.hot.try_box_drop<Connection>(handle)}
+}
+
+// The outer scan owns its rowid sequence. A nested statement may change
+// values at those rowids or delete rows before the cursor reaches them.
+// Only refresh genuine, unjoined base-table rows. Derived rows and column
+// remappings belong to the outer plan and cannot be re-read this way.
+fn evalScanRow(s:Session,source:str,root:u64,prior:Row)->Option<Row> {
+    let hit=std.hot.try_with_box_mut<Connection,Option<Row>>(s.evalHost,|mut cx|{
+        let i=tableIndex(cx.engine.db,source)
+        if i>=cx.engine.db.tables.len() {return .None}
+        let live=cx.engine.db.tables[i]
+        if live.root!=root || live.cols.len()!=prior.cells.len() {return .Some(prior.clone())}
+        let j=qSeekIndex(live,prior.id)
+        if j>=live.rows.len() {return .None}
+        .Some(live.rows[j].clone())
+    }) ?? .None
+    hit
+}
+
+// Flatten single-statement literal tail calls without another VM, stack
+// frame or database snapshot. Dynamic SQL still uses the normal depth
+// limit. Never fold expressions with arguments, clauses or side terms.
+fn evalLiteralTail(move sql:str) -> str fails {Problem} {
+    for level in 0..16 {
+        if sql.len()<16 {break}
+        let c=cursorOf(sql)
+        if c.ts.len()!=6 || peek(c)!="SELECT" || !tryEvalName(c.ts[1]) || c.ts[2].key!="(" ||
+           c.ts[3].tag!=2 || c.ts[4].key!=")" {break}
+        if level==15 {fail Problem {message:"tryeval() limit exceeded",runtime:true}}
+        sql=beforeZero(c.ts[3].value)
+    }
+    sql
+}
+
+// Rowid equality is a single seek. Evaluate its independent key once,
+// even on an empty table. The usual comparison still handles affinity.
+fn evalIndependent(e:Expr) -> bool {
+    if e.op=="COL" || e.op=="ROWID" || aggregation(e.op) {return false}
+    for arg in e.args {if !evalIndependent(arg) {return false}}
+    true
+}
+fn evalSeekKey(t:Table,mut guard:Expr,s:Session) fails {Problem} {
+    if guard.args.len()!=2 || (guard.op!="=" && guard.op!="==" && guard.op!="IS") {return}
+    for i in 0..2 {
+        if !qePrimary(t,guard.args[1-i]) || !evalIndependent(guard.args[i]) {continue}
+        let v=evalExpr(guard.args[i],emptyRow(),s)?
+        guard.args[i].op=""
+        guard.args[i].val=v
+        guard.args[i].args=[]
+        return
+    }
+}

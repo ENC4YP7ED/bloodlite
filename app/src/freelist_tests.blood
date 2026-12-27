@@ -1,0 +1,70 @@
+namespace bloodlite
+
+fn longFreeImage() -> std.bytes.Bytes fails {Problem} {
+    let c=Connection.new()
+    c.exec("PRAGMA page_size=512")?
+    c.exec("CREATE TABLE t(v)")?
+    c.exec("INSERT INTO t VALUES(zeroblob(124460))")?
+    c.exec("DELETE FROM t")?
+    let b=std.bytes.Bytes.new()
+    b.push_bytes(c.snapshot())
+    b
+}
+test "three free trunks are allocated newest first and survive rollback" {
+    let b=longFreeImage()?
+    assert b.len()==247*512 && be(b,36,4)==245 && be(b,32,4)==245
+    assert be(b,244*512,4)==124 && be(b,244*512+4,4)==2
+    assert be(b,123*512,4)==3 && be(b,123*512+4,4)==120
+    assert be(b,2*512,4)==0 && be(b,2*512+4,4)==120
+    let db=Connection.open(b)?
+    db.exec("BEGIN")?
+    db.exec("CREATE TABLE one(x)")?
+    db.exec("CREATE TABLE two(x)")?
+    db.exec("CREATE TABLE three(x)")?
+    let q=db.prepare("SELECT rootpage FROM sqlite_schema ORDER BY rowid")?
+    for n in [2i64,246,247,245] {
+        assert q.step(mut db)? && q.column(0)?.num==n
+    }
+    assert !q.step(mut db)?
+    db.exec("ROLLBACK")?
+    assert std.bytes.eq(b,db.snapshot())
+    db.exec("INSERT INTO t VALUES(zeroblob(124460))")?
+    let after=db.snapshot()
+    assert after.len()==b.len() && be(after,32,4)==0 && be(after,36,4)==0
+    let copy=Connection.open(after)?
+    let check=copy.prepare("SELECT length(v) FROM t")?
+    assert check.step(mut copy)? && check.column(0)?.num==124460
+}
+
+test "accept older full and partly used trunks without regrouping on write" {
+    let b=longFreeImage()?
+    // Transfer six leaf references to the older page, filling all available
+    // slots. This yields a legitimate non-canonical legacy segment.
+    let first=2*512
+    let second=123*512
+    b.put_u32_be(first+4,126)
+    b.put_u32_be(second+4,114)
+    b.copy_within(first+8+4*120,second+8+4*114,24)
+    let db=Connection.open(b)?
+    db.exec("PRAGMA user_version=1")?
+    let changed=db.snapshot()
+    assert std.bytes.eq(b.view_range(512,b.len()),changed[512..changed.len()])
+    let reopened=Connection.open(changed)?
+    reopened.exec("VACUUM")?
+    let compact=reopened.snapshot()
+    assert compact.len()==1024 && be(compact,36,4)==0
+}
+
+test "reject cyclic truncated duplicate and oversized free-list links" {
+    let b=longFreeImage()?
+    let base:u64=244*512
+    let mutations:Vec<(u64,u64)> = [(base,245u64),(base,0u64),(base+4,127u64),(base+8,124u64),(base+8,247u64),(36u64,244u64),(32u64,248u64)]
+    for change in mutations {
+        let copy=std.bytes.Bytes.new()
+        copy.push_bytes(b)
+        copy.put_u32_be(change.0,change.1.to_u32())
+        let out=Database {tables:[]}
+        assert decode(copy,mut out)!=""
+        assert out.tables.is_empty() && out.freepages.is_empty()
+    }
+}

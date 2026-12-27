@@ -1,0 +1,39 @@
+namespace bloodlite
+
+test "indexed update stages rowids only when the scan key changes" {
+    let c=Connection.new()
+    c.exec("CREATE TABLE t(k INTEGER PRIMARY KEY,a TEXT,b INT)")?
+    c.exec("CREATE INDEX ia ON t(a)")?
+    c.exec("INSERT INTO t VALUES(2,'blue',2),(5,'red',8),(8,NULL,6)")?
+    for field in ["a=upper(a)","b=b+1"] {
+        let st=c.prepare("EXPLAIN UPDATE t SET $field WHERE a='red'")?
+        let staged=false
+        let remove=false
+        let seek=false
+        while st.step(mut c)? {
+            let op=st.column(1)?.text
+            if op=="SeekGE" {seek=true}
+            if op=="OpenEphemeral" {staged=true}
+            if op=="IdxDelete" {remove=true}
+        }
+        assert seek && staged==(field=="a=upper(a)") && staged==remove
+    }
+    assert c.total_changes()==3
+}
+test "indexed delete returning buffers output without running the mutation" {
+    let c=Connection.new()
+    c.exec("CREATE TABLE t(k INTEGER PRIMARY KEY,a TEXT,b INT)")?
+    c.exec("CREATE INDEX ib ON t(b)")?
+    c.exec("INSERT INTO t VALUES(1,'blue',4)")?
+    let st=c.prepare("EXPLAIN DELETE FROM t WHERE b BETWEEN 2 AND 5 RETURNING k,a")?
+    let read=false
+    let row=false
+    while st.step(mut c)? {
+        let op=st.column(1)?.text
+        if op=="RowSetRead" {read=true}
+        if op=="ResultRow" {row=true}
+    }
+    assert read && row
+    let check=c.prepare("SELECT count(*) FROM t")?
+    assert check.step(mut c)? && check.column(0)?.num==1
+}

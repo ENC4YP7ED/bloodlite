@@ -1,0 +1,180 @@
+namespace bloodlite
+
+// Deterministic codecs provided by the reference command-line build.
+fn radix85Digit(b:u8) -> u64 {
+    if b>=35 && b<=38 {return (b-35).to_u64()}
+    if b>=42 && b<=122 {return (b-38).to_u64()}
+    85
+}
+fn radix64Digit(b:u8) -> u64 {
+    let c=b
+    if c>=65 && c<=90 {return (c-65).to_u64()}
+    if c>=97 && c<=122 {return (c-71).to_u64()}
+    if c>=48 && c<=57 {return (c+4).to_u64()}
+    if c==43 {return 62}
+    if c==47 {return 63}
+    64
+}
+fn radixWhitespace(c:u8) -> bool {c==32 || (c>=9 && c<=13)}
+fn encodeRadix(data:[u8],wide:bool) -> Value {
+    let alphabet="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let out=std.bytes.Bytes.new()
+    let chunk:u64=if wide {4} else {3}
+    let wrap:u64=if wide {64} else {54}
+    loop (pos:u64=0) {
+        if pos>=data.len() {break}
+        let n=std.num.min(chunk,data.len()-pos)
+        let x:u64=0
+        for i in pos..pos+n {x=x*256+data[i].to_u64()}
+        if wide {
+            let divisor:u64=1
+            for i in 0..n {divisor=divisor*85}
+            for i in 0..n+1 {
+                let v=((x/divisor)%85).to_u8()
+                out.push_byte(if v<4 {v+35} else {v+38})
+                divisor=divisor/85
+            }
+        } else {
+            x=x<<((3-n)*8)
+            for i in 0..4 {
+                if i<=n {out.push_byte(alphabet.byte((x>>((3-i)*6)) & 63))}
+                else {out.push_byte(61)}
+            }
+        }
+        if (pos+n)%wrap==0 || pos+n==data.len() {out.push_byte(10)}
+        continue(pos+n)
+    }
+    txt(out.to_str() ?? "")
+}
+fn decode85(data:[u8]) -> Value {
+    let out=std.bytes.Bytes.new()
+    let n:u64=0
+    let x:u64=0
+    for i in 0..data.len()+1 {
+        let v=if i<data.len() {radix85Digit(data[i])} else {85u64}
+        if v<85 {x=x*85+v;n+=1}
+        if v==85 || n==5 {
+            if n>1 {
+                for j in 0..n-1 {out.push_byte(((x>>((n-2-j)*8)) & 255).to_u8())}
+            }
+            n=0;x=0
+        }
+    }
+    Value {kind:4,text:std.enc.hex_str_in(out,.Upper)}
+}
+fn decode64(data:[u8]) -> Value {
+    let out=std.bytes.Bytes.new()
+    let n:u64=0
+    let used:u64=0
+    let x:u64=0
+    for i in 0..data.len()+1 {
+        let c=if i<data.len() {data[i]} else {0u8}
+        let v=radix64Digit(c)
+        if radixWhitespace(c) {continue}
+        if n==0 && v>=64 {
+            if c==61 || c==0 {break}
+            continue
+        }
+        let done=v>=64 && c!=61 && c<128
+        if !done {
+            x=x<<6
+            if v<64 {x+=v;used+=1}
+            n+=1
+        }
+        if done || n==4 {
+            x=x<<((4-n)*6)
+            if used>1 {
+                for j in 0..used-1 {out.push_byte(((x>>((2-j)*8)) & 255).to_u8())}
+            }
+            if done {break}
+            n=0;used=0;x=0
+        }
+    }
+    Value {kind:4,text:std.enc.hex_str_in(out,.Upper)}
+}
+fn radixCall(op:str,arg:Value) -> Value fails {Problem} {
+    if op=="IS_BASE85" {
+        if arg.kind==0 {return Value {}}
+        if arg.kind!=3 {fail Problem {message:"is_base85 accepts only text or NULL",runtime:true}}
+        for c in valueBytes(arg) {
+            if c==0 {break}
+            if !radixWhitespace(c) && radix85Digit(c)==85 {return intv(0)}
+        }
+        return intv(1)
+    }
+    let wide=op=="BASE85"
+    if arg.kind==4 {return encodeRadix(valueBytes(arg),wide)}
+    if arg.kind!=3 {
+        let msg=if wide {"base85 accepts only blob or text."} else {"base64 accepts only blob or text"}
+        fail Problem {message:msg,runtime:true}
+    }
+    if wide {return decode85(valueBytes(arg))}
+    decode64(valueBytes(arg))
+}
+
+@derive(Copy)
+struct FloatParts {negative:bool=false,mantissa:u64=0,exponent:i64=0}
+fn floatParts(bits:u64) -> FloatParts {
+    let encoded=((bits>>52) & 2047).to_i64()
+    let m=bits & ((1u64<<52)-1)
+    let e=encoded-1075
+    if encoded!=0 {m=m | (1u64<<52)}
+    else if m!=0 {e= -1074}
+    while m!=0 && (m & 1)==0 && e<0 {m=m>>1;e+=1}
+    FloatParts {negative:bits>>63!=0,mantissa:m,exponent:e}
+}
+fn floatBlobBits(v:Value) -> u64 {
+    std.num.parse_u64_radix(v.text,16) ?? 0
+}
+fn floatRebuild(m:i64,e:i64) -> Value {
+    if m==0 {return realv(0.0)}
+    let bits=m.to_f64().to_bits()
+    let sign=bits & (1u64<<63)
+    let frac=bits & ((1u64<<52)-1)
+    let old=((bits>>52) & 2047).to_i64()
+    let extra=if e>2048 {2048i64} else if e< -2048 {-2048i64} else {e}
+    let encoded=old+extra
+    // Rebuild the exponent field directly. The subnormal path discards
+    // shifted-off bits. Overflow keeps the original NaN payload bits.
+    if encoded<=0 {
+        if encoded< -51 {return realv(std.f64.from_bits(sign))}
+        let shifted=((1u64<<52) | frac)>>(1-encoded).to_u64()
+        return realv(std.f64.from_bits(sign | shifted))
+    }
+    let field=if encoded>=2047 {2047u64} else {encoded.to_u64()}
+    realv(std.f64.from_bits(sign | (field<<52) | frac))
+}
+fn floatExtension(op:str,vals:Vec<Value>) -> Value {
+    let a=vals[0]
+    if op=="IEEE754_FROM_INT" {
+        if a.kind!=1 {return Value {}}
+        return realv(std.f64.from_bits(a.num.to_u64()))
+    }
+    if op=="IEEE754_TO_INT" {
+        if a.kind!=2 {return Value {}}
+        return intv(a.real.to_bits().to_i64())
+    }
+    if op=="IEEE754_FROM_BLOB" {
+        if a.kind!=4 || a.text.len()!=16 {return Value {}}
+        return realv(std.f64.from_bits(floatBlobBits(a)))
+    }
+    if op=="IEEE754_TO_BLOB" {
+        if !numeric(a) {return Value {}}
+        return Value {kind:4,text:std.text.fmt_hex_u64_upper(number(a).to_bits(),16)}
+    }
+    if op=="IEEE754_INC" {
+        let x=number(sqlNumeric(a))
+        let delta=integerValue(vals[1]).to_u64()
+        let bits=x.to_bits()
+        return realv(std.f64.from_bits(bits.wrapping_add(delta)))
+    }
+    if vals.len()==2 {return floatRebuild(integerValue(a),integerValue(vals[1]))}
+    let bits=if a.kind==4 && a.text.len()==16 {floatBlobBits(a)} else {number(sqlNumeric(a)).to_bits()}
+    let parts=floatParts(bits)
+    let m=if parts.negative {-parts.mantissa.to_i64()} else {parts.mantissa.to_i64()}
+    let e=parts.exponent
+    if bits==0x8000000000000000 {m= -1;e= -3071}
+    if op=="IEEE754_MANTISSA" {return intv(m)}
+    if op=="IEEE754_EXPONENT" {return intv(e)}
+    txt("ieee754($m,$e)")
+}

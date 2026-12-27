@@ -1,0 +1,14 @@
+namespace bloodlite
+
+test "calendar modifiers preserve pending month overflow and explicit weekday direction" {
+    checkExpressionSql("SELECT datetime('2024-01-31 03:04:05.321','+1 month','subsec','floor'), date('2024-01-31','weekday -1'), date('2024-01-31','weekday -0'), date('2024-01-31','weekday +1');",
+        "2024-02-29 03:04:05.321|2024-01-29|2024-01-28|2024-02-05\n")?
+    checkExpressionSql("SELECT datetime('2023-02-29 12:00-03:00','+1 month'), date('2023-02-29','+1 month'), date('-4713-11-24','start of month','+1 month','-1 day');",
+        "2023-04-01 15:00:00|2023-03-29|-4713-11-30\n")?
+}
+test "timestamp rounding, ISO week years and timediff boundaries" {
+    checkExpressionSql("SELECT time('00:00:00.5005','subsec'), time('00:00:01.5005','subsec'), time('24:00:00.0001'), time('23:59:59.9999','subsec');",
+        "00:00:00.500|00:00:01.501||23:59:59.999\n")?
+    checkExpressionSql("SELECT strftime('%G %g %V','0000-01-01'), timediff('2023-04-01','2023-02-29'), datetime(253402300799.999,'auto');",
+        "-0001 01 52|+0000-01-00 00:00:00.000|\n")?
+}

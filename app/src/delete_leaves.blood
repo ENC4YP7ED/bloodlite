@@ -1,0 +1,126 @@
+namespace bloodlite
+
+// A DELETE can walk either the table or its sole secondary index. Store
+// one pair of old leaf keys per selected row. A negative secondary key
+// means that row did not belong to the partial index.
+fn deleteViaIndex(t:Table,obj:SchemaObject,filter:Expr) -> bool fails {Problem} {
+    if !obj.predicate.is_empty() && !scanCovers(filter,bcIndexTerm(t,obj.predicate)?) {return false}
+    let ix=qsBounds(t,filter,obj,0)
+    let pk=if t.without {qsBounds(t,filter,t.primary,0)} else {qeBounds(t,filter,std.u64.MAX)}
+    if pk.eq {return false}
+    if ix.eq {return true}
+    if pk.low || pk.high {
+        if !t.without || (pk.low && pk.high) {return false}
+        if ix.low && ix.high {return true}
+        // With identical complete records, a secondary range can tie
+        // the clustered key and is considered first.
+        return (ix.low || ix.high) && storageKey(obj,t).columns.len()==t.cols.len()
+    }
+    if ix.low || ix.high || !obj.predicate.is_empty() {return true}
+    // An unbounded WITHOUT ROWID scan may use a narrower covering
+    // secondary key, which includes the missing primary columns.
+    if !t.without {return false}
+    let key=storageKey(obj,t)
+    key.columns.len()<=t.cols.len() && bcCovered(t,key,filter)
+}
+fn planDeleteLeaves(mut t:Table,db:Database,events:Vec<Mutation>,filter:Expr,obj:SchemaObject,source:u64,returningRows:bool,sensitive:bool) {
+    if obj.columns.is_empty() || !obj.expressions.is_empty() || obj.rebuild || t.primary.rebuild ||
+        (t.without && t.primary.columns.is_empty()) || t.root==obj.root || obj.root<2 {return}
+    let old=db.tables[source]
+    if t.rows.len()+events.len()!=old.rows.len() || 8+6*old.rows.len()>db.pageSize {return}
+    let byIndex=try {deleteViaIndex(t,obj,filter)?} catch {_=>{return}}
+    let indexed=try {indexTable(obj,old)?} catch {_=>{return}}
+    let order=storageSorted(db.encoding,storageKey(obj,indexed),indexed)
+    let slots=Map.new<i64,i64>()
+    for i in 0..order.len() {slots.insert(indexed.rows[order[i]].id,i.to_i64())}
+    let ranks=Map.new<i64,i64>()
+    if t.without {
+        let keys=storageSorted(db.encoding,t.primary,old)
+        for i in 0..keys.len() {ranks.insert(old.rows[keys[i]].id,i.to_i64())}
+    }
+    // Equalities on a single leading key become one membership walk.
+    // The literal order of those alternatives does not drive the edits.
+    if !returningRows && (filter.op=="OR" || filter.op=="AND") && !qsBounds(t,filter,obj,0).eq {
+        let planned=try {orDeleteKeys(db,old,filter,events,sensitive)?} catch {_=>{return}}
+        if planned.len()==events.len() {
+            let secondary=try {secondaryDeleteOrderForKeys(old,planned,obj,db.encoding)?} catch {_=>{return}}
+            if secondary.len()==planned.len() {t.keyEdits=secondary;return}
+        }
+    }
+    let pairs:Vec<(i64,i64)> = []
+    for event in events {
+        let id=event.prior.id
+        let key=if t.without {ranks.get(id) ?? -1} else {id}
+        let slot=slots.get(id) ?? -1
+        if (t.without && key<0) || (byIndex && slot<0) {return}
+        pairs.push((key,slot))
+    }
+    if byIndex && !returningRows {pairs.sort_by {a,b=>a.1.cmp(b.1)}}
+    else if t.without {pairs.sort_by {a,b=>a.0.cmp(b.0)}}
+    t.keyEdits=pairs
+}
+
+// Stage each affected leaf separately. Publish only after all surviving
+// entries agree with independently encoded pages. The ordinary allocator
+// handles overflow, child pages and unsupported statements.
+fn orderedDeletePair(old:Database,db:Database,prior:[u8],mut image:std.bytes.Bytes,t:Table) -> bool fails {std.Malformed,std.NotFound} {
+    let width=db.pageSize
+    if db.autoVac!=0 || t.root<2 || t.root>prior.len()/width || t.primary.rebuild {return false}
+    let ti=tableIndex(old,t.name)
+    if ti>=old.tables.len() || t.root!=old.tables[ti].root || t.sql!=old.tables[ti].sql ||
+       t.rows.len()+t.keyEdits.len()!=old.tables[ti].rows.len() {return false}
+    let base=(t.root-1)*width
+    if prior[base]!=10 && prior[base]!=13 {return false}
+    let pages:Vec<std.bytes.Bytes> = []
+    let locations:Vec<u64> = []
+    let indexes:Vec<u64> = []
+    for i in 0..db.objects.len() {
+        let obj=db.objects[i]
+        if obj.kind!="index" || !same(obj.tbl,t.name) {continue}
+        if obj.root!=old.objects[i].root || obj.sql!=old.objects[i].sql ||
+           obj.root<2 || obj.root>prior.len()/width || obj.rebuild {return false}
+        let at=(obj.root-1)*width
+        if prior[at]!=10 || at==base {return false}
+        indexes.push(i)
+        locations.push(at)
+    }
+    if indexes.is_empty() || (indexes.len()==1 && !t.without && !db.objects[indexes[0]].predicate.is_empty()) {return false}
+    let first=std.bytes.Bytes.zeroed(width)
+    let unused:Vec<IndexAllocation> = []
+    let wipe=db.clearMode!=0
+    if t.without {
+        let primary=storageKey(t.primary,t)
+        primary.root=1
+        if emitStoredIndex(db.encoding,width,mut first,primary,t,[],mut unused,wipe)!="" {return false}
+    } else if emit_page(db.encoding,width,mut first,0,0,t.rows,t.cols,[])!="" {return false}
+    if first.len()!=width {return false}
+    let a=std.bytes.Bytes.new()
+    if !replayEditSlots(prior[base..base+width],first,mut a,t,false,wipe)? {return false}
+    for j in 0..indexes.len() {
+        let obj=db.objects[indexes[j]]
+        let other=locations[j]
+        let next=std.bytes.Bytes.zeroed(width)
+        let rows=try {indexTable(obj,t)?} catch {_=>{return false}}
+        let key=storageKey(obj,rows)
+        key.root=1
+        if emitStoredIndex(db.encoding,width,mut next,key,rows,[],mut unused,wipe)!="" || next.len()!=width {return false}
+        let b=std.bytes.Bytes.new()
+        if indexes.len()==1 {
+            if !replayEditSlots(prior[other..other+width],next,mut b,t,true,wipe)? {return false}
+        } else {
+            let order=try {secondaryDeleteOrder(old.tables[ti],t,obj,db.encoding)?} catch {_=>{return false}}
+            if order.len()!=t.keyEdits.len() || !replayIndexSlots(prior[other..other+width],next,mut b,order,true,true,true,wipe)? {return false}
+        }
+        pages.push(b)
+    }
+    image.push_bytes(prior)
+    image.copy_from_slice(base,a,0,width)
+    for j in 0..pages.len() {image.copy_from_slice(locations[j],pages[j],0,width)}
+    if !db.memoryJournal {
+        image.put_u32_be(24,db.changes.to_u32())
+        image.put_u32_be(92,db.changes.to_u32())
+        image.put_u32_be(96,FORMAT_VERSION)
+    }
+    true
+}
+

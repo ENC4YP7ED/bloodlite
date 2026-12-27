@@ -1,0 +1,42 @@
+namespace bloodlite
+
+test "right edge inserts preserve negative keys, snapshots and split fallback" {
+    let c=Connection.new()
+    c.exec("PRAGMA page_size=512")?
+    c.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, s TEXT)")?
+    c.exec("INSERT INTO t VALUES(-5,'a'),(NULL,'b')")?
+    assert c.last_insert_rowid()== -4
+    let before=c.snapshot()
+    c.exec("BEGIN")?
+    let st=c.prepare("INSERT INTO t(s) VALUES(?1)")?
+    for i in 0..180 {
+        st.bind(1,Value.from_text("key-$i"))?
+        assert !st.step(mut c)?
+        st.reset()
+    }
+    assert c.last_insert_rowid()==176
+    assert std.bytes.eq(before,c.snapshot())
+    c.exec("ROLLBACK")?
+    assert std.bytes.eq(before,c.snapshot())
+    c.exec("INSERT INTO t(s) VALUES('resume')")?
+    assert c.last_insert_rowid()== -3
+    let next=Connection.open(c.snapshot())?
+    let q=next.prepare("SELECT count(*),min(id),max(id),sum(id) FROM t")?
+    assert q.step(mut next)? && q.column(0)?.num==3 && q.column(1)?.num== -5
+    assert q.column(2)?.num== -3 && q.column(3)?.num== -12
+}
+
+test "bound integer aggregation follows writes and NULL semantics" {
+    let db=Connection.new()
+    db.exec("CREATE TABLE sample(k INTEGER, v INTEGER)")?
+    db.exec("INSERT INTO sample VALUES(3,10),(3,7),(4,NULL),(5,0)")?
+    let st=db.prepare("SELECT sum(v),count(v),count(*) FROM sample WHERE k=?1")?
+    st.bind(1,Value.from_int(3))?
+    assert st.step(mut db)? && st.column(0)?.num==17 && st.column(1)?.num==2
+    st.reset()
+    db.exec("INSERT INTO sample VALUES(3,-2)")?
+    assert st.step(mut db)? && st.column(0)?.num==15
+    st.reset()
+    st.bind(1,Value.from_int(4))?
+    assert st.step(mut db)? && st.column(0)?.kind==0 && st.column(1)?.num==0 && st.column(2)?.num==1
+}

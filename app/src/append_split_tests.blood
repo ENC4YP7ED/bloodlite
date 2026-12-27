@@ -1,0 +1,55 @@
+namespace bloodlite
+
+test "bound appends promote and split every benchmark leaf without fallback" {
+    let c=Connection.new()
+    c.engine.memoryOnly=true
+    c.exec("CREATE TABLE t(k INTEGER PRIMARY KEY, bucket INTEGER, points INTEGER, label TEXT)")?
+    let st=c.prepare("INSERT INTO t VALUES(?1,?2,?3,?4)")?
+    let before=c.snapshot()
+    c.exec("BEGIN")?
+    let splits:u64=0
+    for i in 1..1894 {
+        st.bind(1,intv(i.to_i64()))?
+        st.bind(2,intv((i%20).to_i64()))?
+        st.bind(3,intv((i*37%1009).to_i64()))?
+        st.bind(4,txt("item-000001"))?
+        let n=c.engine.db.pages
+        // Calling the compiled plan directly makes a fallback observable.
+        assert stepBound(mut st,mut c.engine)?
+        if n!=c.engine.db.pages {
+            if splits==0 {assert i==178 && c.engine.db.pages==4}
+            else {assert c.engine.db.pages==n+1}
+            splits+=1
+            assert be(c.engine.data,28,4)==c.engine.db.pages
+            assert be(c.engine.data,4096+8,4)==c.engine.db.pages
+            assert be(c.engine.data,(c.engine.db.pages-1)*4096+3,2)==1
+        } else {assert i!=178 && i!=350 && i!=1892}
+        st.reset()
+    }
+    assert std.bytes.eq(c.snapshot(),before)
+    c.exec("COMMIT")?
+    assert splits==11 && c.last_insert_rowid()==1893
+    let image=c.snapshot()
+    assert be(image,24,4)==0 && be(image,92,4)==0 && be(image,96,4)==0
+    let db=Connection.open(image)?
+    let q=db.prepare("SELECT count(*),max(k) FROM t")?
+    assert q.step(mut db)? && q.column(0)?.num==1893 && q.column(1)?.num==1893
+}
+
+test "a rejected split leaves the original tree and counters untouched" {
+    let c=Connection.new()
+    c.exec("PRAGMA page_size=512")?
+    c.exec("CREATE TABLE t(k INTEGER PRIMARY KEY,s BLOB)")?
+    c.exec("INSERT INTO t VALUES(1,zeroblob(270))")?
+    c.exec("PRAGMA max_page_count=3")?
+    let before=c.snapshot()
+    let st=c.prepare("INSERT INTO t VALUES(?1,?2)")?
+    st.bind(1,intv(2))?
+    st.bind(2,Value.from_blob(std.bytes.Bytes.zeroed(270)))?
+    assert !stepBound(mut st,mut c.engine)?
+    assert std.bytes.eq(before,c.snapshot())
+    assert c.total_changes()==1 && c.last_insert_rowid()==1 && c.engine.db.pages==2
+    c.exec("PRAGMA max_page_count=4")?
+    assert stepBound(mut st,mut c.engine)?
+    assert c.engine.db.pages==4 && c.total_changes()==2 && c.last_insert_rowid()==2
+}

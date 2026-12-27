@@ -1,0 +1,241 @@
+namespace bloodlite
+
+// Root allocation and catalog allocation are independent. In an
+// auto-vacuum file the leaves of sqlite_schema are often scattered
+// among pages displaced by subsequent CREATE statements.
+fn catalogLeafPage(image:[u8],width:u64,key:i64) -> u64 fails {std.Malformed} {
+    let n:u64=1
+    for _depth in 0..64 {
+        if n<1 || n>image.len()/width {return 0}
+        let at=(n-1)*width
+        let h=if n==1 {100u64} else {0u64}
+        let page=image[at..at+width]
+        if page[h]==13 {return n}
+        if page[h]!=5 {return 0}
+        let dividers:Vec<PageCell> = []
+        let free:Vec<FreeBlock> = []
+        if inspect_leaf(page,h,mut dividers,mut free)?!="" {return 0}
+        n=be(page,h+8,4)
+        for c in dividers {
+            if key<=c.key {n=be(page,c.pos,4);break}
+        }
+    }
+    0
+}
+
+fn editCatalogRow(mut image:std.bytes.Bytes,mut db:Database,row:Row,remove:bool) -> bool fails {std.Malformed,std.NotFound} {
+    let width=db.pageSize
+    let n=catalogLeafPage(image,width,row.id)?
+    if n==0 {return false}
+    let at=(n-1)*width
+    let h=if n==1 {100u64} else {0u64}
+    let page=std.bytes.Bytes.new()
+    page.push_bytes(image.view_range(at,at+width))
+    let state=PageEdit {entries:[],free:[],top:contentTop(page,h),fragments:page.byte(h+7).to_u64(),h,wipe:db.clearMode!=0}
+    if inspect_leaf(page,h,mut state.entries,mut state.free)?!="" {return false}
+    let index=locate_cell(state.entries,row.id)
+    if index>=state.entries.len() {return false}
+    let cell=state.entries[index]
+    if cell.spilled && !remove {
+        // A root number can change serial width, replacing the whole
+        // overflow chain even when the visible SQL is unchanged.
+        let changed=false
+        return patchCatalogPayload(mut image,mut db,row,mut changed)?
+    }
+    if remove {
+        if !free_cell(mut page,mut state,index)? {return false}
+    } else {
+        let raw=std.bytes.Bytes.new()
+        let spill=std.bytes.Bytes.new()
+        let empty=std.bytes.Bytes.new()
+        if pack_record(db.encoding,width,row,[],mut raw,mut spill,empty)!="" || spill.len()!=0 {return false}
+        if raw.len()==cell.size {
+            page.copy_from_slice(cell.pos,raw,0,raw.len())
+        } else {
+            if !free_cell(mut page,mut state,index)? {return false}
+            let slot=PageCell {pos:0,size:raw.len(),key:row.id,spilled:false}
+            if !add_cell(mut page,mut state,raw,slot)? {return false}
+        }
+    }
+    image.copy_from_slice(at,page,0,width)
+    true
+}
+
+// Only retire catalog records when surviving user data is unchanged.
+// Foreign-key cascades and sqlite_sequence edits need the full writer.
+fn preserveCatalogDrop(mut db:Database,old:Database,prior:[u8],mut image:std.bytes.Bytes) -> bool fails {std.Malformed,std.NotFound} {
+    if old.autoVac!=db.autoVac || db.pageSize!=old.pageSize || db.cookie==old.cookie {return false}
+    let before=catalog(old).rows
+    let after=catalog(db).rows
+    if after.len()>=before.len() {return false}
+    for t in db.tables {
+        let k=tableIndex(old,t.name)
+        if k>=old.tables.len() || t.sql!=old.tables[k].sql || t.rows.len()!=old.tables[k].rows.len() {return false}
+        for j in 0..t.rows.len() {if !sameStoredRow(t.rows[j],old.tables[k].rows[j]) {return false}}
+    }
+    let live=Map.new<i64,u64>()
+    for j in 0..after.len() {live.insert(after[j].id,j)}
+    let count:u64=0
+    let retired:Vec<u64> = []
+    image.push_bytes(prior)
+    for r in before {
+        let j=live.get(r.id) ?? after.len()
+        if j<after.len() {
+            if !sameStoredRow(r,after[j]) {return false}
+            count+=1
+        } else {
+            if !schemaChain(image,db.pageSize,r.id,mut retired)? {return false}
+            if !editCatalogRow(mut image,mut db,r,true)? {return false}
+            if !balanceCatalogDrop(mut image,db,r.id,mut retired)? {return false}
+        }
+    }
+    if count!=after.len() {return false}
+    if !retired.is_empty() {
+        let released=db.freepages.clone()
+        db.freepages=old.freepages.clone()
+        db.trunkOffsets=old.trunkOffsets.clone()
+        for n in retired {db.freepages.push(n)}
+        for j in old.freepages.len()..released.len() {db.freepages.push(released[j])}
+        splitFreeList(mut db,old.freepages.len())
+        // A non-trunk free page is not written back at commit.
+        for j in old.freepages.len()..db.freepages.len() {
+            let trunk=j==0
+            for k in db.trunkOffsets {if j==k {trunk=true;break}}
+            if !trunk {
+                let base=(db.freepages[j]-1)*db.pageSize
+                image.copy_from_slice(base,prior,base,db.pageSize)
+            }
+        }
+    }
+    image.put_u32_be(40,db.cookie.to_u32())
+    if !db.memoryJournal {
+        image.put_u32_be(24,db.changes.to_u32())
+        image.put_u32_be(92,db.changes.to_u32())
+        image.put_u32_be(96,FORMAT_VERSION)
+    }
+    if db.clearMode==1 {
+        let empty=std.bytes.Bytes.zeroed(db.pageSize)
+        for i in old.freepages.len()..db.freepages.len() {
+            image.copy_from_slice((db.freepages[i]-1)*db.pageSize,empty,0,db.pageSize)
+        }
+    }
+    true
+}
+
+fn catalogNode(image:[u8],width:u64,n:u64,wipe:bool) -> SchemaLeaf fails {std.Malformed} {
+    if n==0 || n>image.len()/width {fail std.Malformed {at:0}}
+    let h=if n==1 {100u64} else {0u64}
+    let base=(n-1)*width
+    let page=image[base..base+width]
+    let branch=page[h]==5
+    if !branch && page[h]!=13 && page[h]!=10 {fail std.Malformed {at:0}}
+    let node=blankSchemaLeaf(width,base,h)
+    node.page.copy_from_slice(0,page,0,width)
+    node.state.top=contentTop(page,h)
+    node.state.fragments=page[h+7].to_u64()
+    node.state.wipe=wipe
+    if branch {node.state.extra=4}
+    if inspect_leaf(page,h,mut node.state.entries,mut node.state.free)?!="" {fail std.Malformed {at:0}}
+    node
+}
+fn catalogChildren(image:[u8],width:u64,root:SchemaLeaf,wipe:bool) -> Vec<SchemaLeaf> fails {std.Malformed} {
+    let children:Vec<SchemaLeaf> = []
+    for c in root.state.entries {children.push(catalogNode(image,width,be(root.page,c.pos,4),wipe)?)}
+    children.push(catalogNode(image,width,be(root.page,root.state.h+8,4),wipe)?)
+    for leaf in children {if leaf.page.byte(0)!=13 {fail std.Malformed {at:0}}}
+    children
+}
+
+// A split or merge replaces only the separator cells for the sibling
+// window. The other dividers can retain non-dense physical offsets.
+fn storeCatalogWindow(mut image:std.bytes.Bytes,mut root:SchemaLeaf,mut leaves:Vec<SchemaLeaf>,first:u64,removed:u64,width:u64) -> bool fails {std.NotFound} {
+    let size=leaves.len()
+    if size==0 {return false}
+    let final=first+removed-1
+    let pos=if final==root.state.entries.len() {root.state.h+8} else {root.state.entries[final].pos}
+    let destinations:Vec<u64> = []
+    for leaf in leaves {destinations.push(leaf.base)}
+    destinations.sort_by {a,b=>a.cmp(b)}
+    for j in 1..removed {
+        if !free_cell(mut root.page,mut root.state,first+removed-j-1)? {return false}
+    }
+    for j in 0..size {
+        let base=destinations[j]
+        let n=base/width+1
+        let child=leaves[j]
+        image.copy_from_slice(base,child.page,0,width)
+        if j+1==size {root.page.put_u32_be(pos,n.to_u32());break}
+        if child.state.entries.is_empty() {return false}
+        let key=child.state.entries[child.state.entries.len()-1].key
+        let raw=std.bytes.Bytes.new()
+        raw.push_u32_be(n.to_u32())
+        put_var(mut raw,key.to_u64())
+        let slot=PageCell {pos:0,size:raw.len(),key,spilled:false}
+        if !add_cell(mut root.page,mut root.state,raw,slot)? {return false}
+    }
+    image.copy_from_slice(root.base+root.state.h,root.page,root.state.h,width-root.state.h)
+    true
+}
+
+fn balanceCatalogDrop(mut image:std.bytes.Bytes,db:Database,key:i64,mut retired:Vec<u64>) -> bool fails {std.Malformed,std.NotFound} {
+    let width=db.pageSize
+    let n=catalogLeafPage(image,width,key)?
+    if n==0 {return false}
+    if n==1 {return true}
+    let wipe=db.clearMode!=0
+    let current=catalogNode(image,width,n,wipe)?
+    let used:u64=8
+    for c in current.state.entries {used+=c.size+2}
+    if width-used<=width*2/3 {return true}
+    let root=catalogNode(image,width,1,wipe)?
+    // Only the immediate parent owns this leaf's separator keys. An
+    // interior catalog level may stand between it and the file header.
+    for _depth in 0..64 {
+        let next=be(root.page,root.state.h+8,4)
+        for cell in root.state.entries {
+            if key<=cell.key {next=be(root.page,cell.pos,4);break}
+        }
+        if next==n {break}
+        if next<2 || next>image.len()/width || image.byte((next-1)*width)!=5 {return false}
+        root=catalogNode(image,width,next,wipe)?
+    }
+    let nodes=catalogChildren(image,width,root,wipe)?
+    let first:u64=0
+    while first<nodes.len() && nodes[first].base!=current.base {first+=1}
+    if first==nodes.len() {return false}
+    let count=std.num.min(nodes.len(),3u64)
+    if first>0 {first-=1}
+    if first+count>nodes.len() {first=nodes.len()-count}
+    if root.base!=0 && nodes.len()<=count {return false}
+    if nodes.len()==count {
+        let need:u64=108
+        for node in nodes {for cell in node.state.entries {need+=cell.size+2}}
+        if need<=width {
+            // The final leaf can fit beside the database header. Copy
+            // packed cells while preserving the previous unallocated gap.
+            image.put_u32_be(108,(nodes[0].base/width+1).to_u32())
+            page_start(width,mut image,100,13)
+            let top=width
+            let count:u64=0
+            for node in nodes {
+                for cell in node.state.entries {
+                    top-=cell.size
+                    image.copy_from_slice(top,node.page,cell.pos,cell.size)
+                    image.put_u16_be(108+2*count,top.to_u16())
+                    count+=1
+                }
+                retired.push(node.base/width+1)
+            }
+            image.put_u16_be(103,count.to_u16())
+            image.put_u16_be(105,top.to_u16())
+            return true
+        }
+    }
+    let siblings:Vec<SchemaLeaf> = []
+    for k in first..first+count {siblings.push(nodes[k].clone())}
+    let empty=std.bytes.Bytes.new()
+    let temp=std.bytes.Bytes.new()
+    if balanceCatalog(width,mut temp,empty,mut siblings,count-1,key,empty)?!="" {return false}
+    for j in siblings.len()..count {retired.push(nodes[first+j].base/width+1)}
+    storeCatalogWindow(mut image,mut root,mut siblings,first,count,width)?
+}

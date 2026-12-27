@@ -1,0 +1,528 @@
+namespace bloodlite
+
+// An EXPLAIN-only instruction builder. Negative P2 labels are relocated after
+// the scan, including any filter exits, LIMIT checks and initialization code.
+struct BCOp { name:str, indent:bool=false, nested:bool=false, p1:i64=0, p2:i64=0, p3:i64=0, p4:str="", p5:i64=0 }
+struct BCInit {expr:Expr,reg:i64}
+struct BCProgram {
+    ops:Vec<BCOp> = [], init:Vec<BCInit> = [], free:Vec<i64> = []
+    top:i64=0, width:i64=0, first:i64=0, next:i64=0, halt:i64=0
+    returningBase:i64=0
+}
+struct BCArg {reg:i64, temporary:bool=false}
+fn bcUnsupported() -> Problem {Problem {message:"EXPLAIN is not implemented for this query shape"}}
+fn bcHere(b:BCProgram) -> i64 {b.ops.len().to_i64()}
+fn bcEmit(mut b:BCProgram,name:str,a:i64,d:i64,c:i64) {
+    b.ops.push(BCOp {name:name.clone(),p1:a,p2:d,p3:c})
+}
+fn bcAlloc(mut b:BCProgram,n:i64) -> i64 {
+    let first=b.top+1
+    b.top+=n
+    first
+}
+fn bcTemp(mut b:BCProgram) -> i64 {
+    if !b.free.is_empty() {return b.free.pop() ?? 0}
+    bcAlloc(mut b,1)
+}
+fn bcRelease(mut b:BCProgram,arg:BCArg) {if arg.temporary {b.free.push(arg.reg)}}
+fn bcI32(n:u64) -> i64 {
+    let v=(n%4294967296).to_i64()
+    if v>=2147483648 {return v-4294967296}
+    v
+}
+fn bcValue(mut b:BCProgram,v:Value,dest:i64) fails {Problem} {
+    if v.kind==0 {bcEmit(mut b,"Null",0,dest,0)}
+    else if v.kind==1 && v.num>= -2147483647 && v.num<=2147483647 {bcEmit(mut b,"Integer",v.num,dest,0)}
+    else if numeric(v) {
+        let bits=if v.kind==1 {v.num.to_u64()} else {v.real.to_bits()}
+        let name=if v.kind==1 {"Int64"} else {"Real"}
+        bcEmit(mut b,name,bcI32(bits),dest,bcI32(bits/4294967296))
+    } else if v.kind==3 {
+        b.ops.push(BCOp {name:"String8",p2:dest,p4:v.text.clone()})
+    } else {
+        let bytes=std.text.from_hex(v.text) ?? []
+        let text=std.text.from_utf8(bytes) ?? {fail bcUnsupported()}
+        let end=loop (j:u64=0) {if j==text.len() || text.byte(j)==0 {break j};continue(j+1)}
+        b.ops.push(BCOp {name:"Blob",p1:bytes.len().to_i64(),p2:dest,p4:text[0..end].clone()})
+    }
+}
+fn bcMath(op:str) -> str {
+    if op=="+" {return "Add"};if op=="-" {return "Subtract"}
+    if op=="*" {return "Multiply"};if op=="/" {return "Divide"}
+    if op=="%" {return "Remainder"};if op=="||" {return "Concat"}
+    if op=="&" {return "BitAnd"};if op=="|" {return "BitOr"}
+    if op=="<<" {return "ShiftLeft"};if op==">>" {return "ShiftRight"}
+    ""
+}
+fn bcCompare(op:str,inverse:bool) -> str {
+    if op=="=" || op=="==" || op=="IS" {return if inverse {"Ne"} else {"Eq"}}
+    if op=="<>" || op=="!=" || op=="IS NOT" {return if inverse {"Eq"} else {"Ne"}}
+    if op=="<" {return if inverse {"Ge"} else {"Lt"}}
+    if op==">" {return if inverse {"Le"} else {"Gt"}}
+    if op=="<=" {return if inverse {"Gt"} else {"Le"}}
+    if op==">=" {return if inverse {"Lt"} else {"Ge"}}
+    ""
+}
+fn bcAffinity(decl:str) -> i64 {
+    let ty=upper(decl)
+    if ty.contains("INT") {return 68}
+    if ty.contains("TEXT") || ty.contains("CHAR") || ty.contains("CLOB") {return 66}
+    if ty=="" || ty.contains("BLOB") {return 65}
+    if ty.contains("REAL") || ty.contains("FLOA") || ty.contains("DOUB") {return 69}
+    67
+}
+fn bcConstant(e:Expr) -> bool {
+    if e.op=="COL" || e.op=="ROWID" || e.op=="CHANGES" || e.op=="LAST_INSERT_ROWID" || e.op=="TOTAL_CHANGES" {return false}
+    for arg in e.args {if !bcConstant(arg) {return false}}
+    true
+}
+fn bcFunction(e:Expr) -> bool {
+    let op=e.op
+    for name in ["ABS","LOWER","UPPER","LENGTH","OCTET_LENGTH","HEX","TYPEOF","ROUND","SUBSTR","SUBSTRING","TRIM","LTRIM","RTRIM","REPLACE","INSTR","CHAR","UNICODE","PRINTF","FORMAT","SQLITE_VERSION","SQLITE_SOURCE_ID","CHANGES","TOTAL_CHANGES","LAST_INSERT_ROWID","LIKE","GLOB","COALESCE","IFNULL","QUOTE","ZEROBLOB","SIGN"] {
+        if op==name {return true}
+    }
+    false
+}
+fn bcSameConstant(a:Expr,b:Expr) -> bool {
+    if a.op!=b.op || a.val.kind!=b.val.kind {return false}
+    if a.op!="" {return a.label!="" && a.label==b.label}
+    if a.val.kind==2 {
+        let x=if a.label=="" {plain(a.val)} else {a.label.clone()}
+        let y=if b.label=="" {plain(b.val)} else {b.label.clone()}
+        return x==y && a.val.real==b.val.real
+    }
+    a.val.num==b.val.num && a.val.text==b.val.text
+}
+// RETURNING reads the saved old or new row from contiguous registers.
+// Expressions may refer to a register directly, but function parameters
+// and projected values must be materialized in a particular slot.
+fn bcSavedValue(b:BCProgram,e:Expr,t:Table) -> i64 {
+    if b.returningBase==0 {return 0}
+    if qePrimary(t,e) {return b.returningBase}
+    if e.op=="COL" {return b.returningBase+1+e.index.to_i64()}
+    0
+}
+fn bcArg(mut b:BCProgram,e:Expr,t:Table,inline:bool) -> BCArg fails {Problem} {
+    if !inline && bcConstant(e) {
+        if bcFunction(e) {
+            let reg=bcOnce(mut b,e,t)?
+            return BCArg {reg}
+        }
+        for item in b.init {
+            if bcSameConstant(item.expr,e) {
+                return BCArg {reg:item.reg}
+            }
+        }
+        let reg=bcAlloc(mut b,1)
+        b.init.push(BCInit {expr:e.clone(),reg})
+        return BCArg {reg}
+    }
+    let reg=bcTemp(mut b)
+    let saved=bcSavedValue(b,e,t)
+    if saved!=0 && bcAffinity(e.decl)!=69 {
+        b.free.push(reg)
+        return BCArg {reg:saved}
+    }
+    bcExpr(mut b,e,t,reg,inline,0)?
+    BCArg {reg,temporary:true}
+}
+fn bcOnce(mut b:BCProgram,e:Expr,t:Table) -> i64 fails {Problem} {
+    let reg=bcAlloc(mut b,1)
+    let mark=b.ops.len()
+    bcEmit(mut b,"Once",0,0,0)
+    bcExpr(mut b,e,t,reg,true,0)?
+    let end=bcHere(b)
+    b.ops[mark].p2=end
+    reg
+}
+fn bcCall(mut b:BCProgram,e:Expr,t:Table,dest:i64,inline:bool) fails {Problem} {
+    if !inline && bcConstant(e) {
+        let reg=bcOnce(mut b,e,t)?
+        bcEmit(mut b,"Copy",reg,dest,0)
+        return
+    }
+    if e.op=="COALESCE" || e.op=="IFNULL" {
+        let marks:Vec<u64> = []
+        for j in 0..e.args.len() {
+            if j>0 {marks.push(b.ops.len());bcEmit(mut b,"NotNull",dest,0,0)}
+            let arg=e.args[j]
+            let saved=bcSavedValue(b,arg,t)
+            if j>0 && saved!=0 && bcAffinity(arg.decl)!=69 {
+                b.ops.push(BCOp {name:"Copy",p1:saved,p2:dest,p5:1})
+            } else {bcExpr(mut b,arg,t,dest,true,0)?}
+        }
+        let end=bcHere(b)
+        for k in marks {b.ops[k].p2=end}
+        return
+    }
+    let n=e.args.len().to_i64()
+    if n>30 {fail bcUnsupported()}
+    let mask:i64=0
+    let bit:i64=1
+    for arg in e.args {if bcConstant(arg) {mask+=bit};bit*=2}
+    let reuse=n==1 && mask==0
+    let start=if n==0 {0i64} else if reuse {bcTemp(mut b)} else {bcAlloc(mut b,n)}
+    for j in 0..e.args.len() {
+        let arg=e.args[j]
+        let slot=start+j.to_i64()
+        let saved=bcSavedValue(b,arg,t)
+        if saved!=0 && bcAffinity(arg.decl)!=69 {bcEmit(mut b,"SCopy",saved,slot,0)}
+        else if !inline && bcConstant(arg) {b.init.push(BCInit {expr:arg.clone(),reg:slot})}
+        else {
+            let flag:i64=if e.op=="TYPEOF" {128} else if e.op=="LENGTH" {64} else {0}
+            bcExpr(mut b,arg,t,slot,inline,flag)?
+        }
+    }
+    let argc=if e.op=="PRINTF" || e.op=="FORMAT" || e.op=="CHAR" {-1i64} else {n}
+    let name=std.text.ascii_lower_str(e.op)
+    b.ops.push(BCOp {name:"Function",p1:mask,p2:start,p3:dest,p4:"$name($argc)"})
+    if reuse {b.free.push(start)}
+}
+fn bcTest(mut b:BCProgram,e:Expr,t:Table,dest:i64,branch:bool,inline:bool) fails {Problem} {
+    let op=e.op
+    let x=e.args[0]
+    let isNull=op=="ISNULL" || op=="NOTNULL" || ((op=="IS" || op=="IS NOT") && e.args[1].op=="" && e.args[1].val.kind==0)
+    if isNull {
+        let neg=op=="IS NOT" || op=="NOTNULL"
+        if !branch && x.op=="" && x.val.kind!=0 {bcEmit(mut b,"Integer",if neg {1} else {0},dest,0);return}
+        if !branch {bcEmit(mut b,"Integer",1,dest,0)}
+        let lhs=bcArg(mut b,x,t,inline)?
+        if branch && x.op=="COL" && !b.ops.is_empty() {
+            let idx=b.ops.len()-1
+            if b.ops[idx].name=="Column" {b.ops[idx].p5=128}
+        }
+        let target=if branch {dest} else {bcHere(b)+2}
+        bcEmit(mut b,if neg!=branch {"NotNull"} else {"IsNull"},lhs.reg,target,0)
+        if !branch {bcEmit(mut b,"Integer",0,dest,0)}
+        bcRelease(mut b,lhs)
+        return
+    }
+    let y=e.args[1]
+    let lhs=bcArg(mut b,x,t,inline)?
+    let rhs=bcArg(mut b,y,t,inline)?
+    let name=bcCompare(op,branch)
+    if name=="" {fail bcUnsupported()}
+    let a=if x.op=="COL" || x.op=="ROWID" || x.op=="CAST" {bcAffinity(x.decl)} else {64i64}
+    let d=if y.op=="COL" || y.op=="ROWID" || y.op=="CAST" {bcAffinity(y.decl)} else {64i64}
+    let affinity=if a==64 {d} else if d==64 {a} else if a>=67 || d>=67 {67i64} else {65i64}
+    let seq=if x.collate!="" {x.collate.clone()} else if y.collate!="" {y.collate.clone()} else if x.op=="COL" || y.op=="COL" {"BINARY"} else {""}
+    if seq!="" {seq.push("-8")}
+    let safe=op=="IS" || op=="IS NOT"
+    let flags=affinity+if safe {128i64} else if branch {16i64} else {0i64}
+    if !branch {bcEmit(mut b,"Integer",1,dest,0)}
+    let target=if branch {dest} else {bcHere(b)+2}
+    b.ops.push(BCOp {name,p1:rhs.reg,p2:target,p3:lhs.reg,p4:seq,p5:flags})
+    if !branch {
+        if safe {bcEmit(mut b,"Integer",0,dest,0)}
+        else {bcEmit(mut b,"ZeroOrNull",lhs.reg,dest,rhs.reg)}
+    }
+    bcRelease(mut b,lhs);bcRelease(mut b,rhs)
+}
+fn bcExpr(mut b:BCProgram,e:Expr,t:Table,dest:i64,inline:bool,flags:i64) fails {Problem} {
+    let k=e.op
+    if k=="" {bcValue(mut b,e.val,dest)?;return}
+    let saved=bcSavedValue(b,e,t)
+    if saved!=0 {
+        bcEmit(mut b,"Copy",saved,dest,0)
+        if bcAffinity(e.decl)==69 {bcEmit(mut b,"RealAffinity",dest,0,0)}
+        return
+    }
+    if qePrimary(t,e) {bcEmit(mut b,"Rowid",0,dest,0);return}
+    if k=="COL" {
+        if e.index>=t.cols.len() || t.cols[e.index].generated!="" || t.cols[e.index].dflt!="" {fail bcUnsupported()}
+        let col=e.index.to_i64()
+        b.width=std.num.max(b.width,col+1)
+        b.ops.push(BCOp {name:"Column",p2:col,p3:dest,p5:flags})
+        if bcAffinity(e.decl)==69 {bcEmit(mut b,"RealAffinity",dest,0,0)}
+        return
+    }
+    if k=="CAST" || k=="UNARY+" {
+        bcExpr(mut b,e.args[0],t,dest,inline,0)?
+        if k=="CAST" {bcEmit(mut b,"Cast",dest,bcAffinity(e.decl),0)}
+        return
+    }
+    if k=="UNARY-" {
+        let zero=Expr {val:intv(0),label:"0"}
+        let x=bcArg(mut b,zero,t,inline)?
+        let y=bcArg(mut b,e.args[0],t,inline)?
+        bcEmit(mut b,"Subtract",y.reg,x.reg,dest)
+        bcRelease(mut b,x);bcRelease(mut b,y)
+        return
+    }
+    if k=="UNARYNOT" || k=="UNARY~" {
+        let x=bcArg(mut b,e.args[0],t,inline)?
+        bcEmit(mut b,if k=="UNARYNOT" {"Not"} else {"BitNot"},x.reg,dest,0)
+        bcRelease(mut b,x)
+        return
+    }
+    if (k=="AND" || k=="OR") && e.args[0].op=="" && e.args[1].op=="" && e.args[0].val.kind==1 && e.args[1].val.kind==1 {
+        let a=e.args[0].val
+        let d=e.args[1].val
+        if k=="AND" && (a.num==0 || d.num==0) {bcEmit(mut b,"Integer",0,dest,0);return}
+        let value=if k=="AND" || a.num==0 {d.clone()} else {a.clone()}
+        bcValue(mut b,value,dest)?
+        bcEmit(mut b,"And",dest,dest,dest)
+        return
+    }
+    let math=bcMath(k)
+    if math!="" {
+        let x=bcArg(mut b,e.args[0],t,inline)?
+        let y=bcArg(mut b,e.args[1],t,inline)?
+        bcEmit(mut b,math,y.reg,x.reg,dest)
+        bcRelease(mut b,x);bcRelease(mut b,y)
+        return
+    }
+    if bcCompare(k,false)!="" || k=="ISNULL" || k=="NOTNULL" {bcTest(mut b,e,t,dest,false,inline)?;return}
+    if bcFunction(e) {bcCall(mut b,e,t,dest,inline)?;return}
+    fail bcUnsupported()
+}
+fn bcFilter(mut b:BCProgram,e:Expr,t:Table,target:i64) fails {Problem} {
+    if e.op=="" && e.val.kind==1 {
+        if e.val.num==0 {bcEmit(mut b,"Goto",0,target,0)}
+        return
+    }
+    if bcCompare(e.op,false)!="" || e.op=="ISNULL" || e.op=="NOTNULL" {
+        bcTest(mut b,e,t,target,true,false)?
+        return
+    }
+    if e.op=="BETWEEN" {
+        let x=bcArg(mut b,e.args[0],t,false)?
+        let _=bcAlloc(mut b,1)
+        let lo=bcArg(mut b,e.args[1],t,false)?
+        let hi=bcArg(mut b,e.args[2],t,false)?
+        let flags=bcAffinity(e.args[0].decl)+16
+        b.ops.push(BCOp {name:"Lt",p1:lo.reg,p2:target,p3:x.reg,p4:"BINARY-8",p5:flags})
+        b.ops.push(BCOp {name:"Gt",p1:hi.reg,p2:target,p3:x.reg,p4:"BINARY-8",p5:flags})
+        bcRelease(mut b,x);bcRelease(mut b,lo);bcRelease(mut b,hi)
+        return
+    }
+    let arg=bcArg(mut b,e,t,false)?
+    bcEmit(mut b,"IfNot",arg.reg,target,1)
+    bcRelease(mut b,arg)
+}
+struct BCWhere {
+    constants:Vec<Expr> = [], tests:Vec<Expr> = []
+    seek:str="", start:Expr=Expr {}, stop:str="", end:Expr=Expr {}
+}
+fn bcSplit(mut w:BCWhere,t:Table,e:Expr,desc:bool) fails {Problem} {
+    if e.op=="AND" {bcSplit(mut w,t,e.args[0],desc)?;bcSplit(mut w,t,e.args[1],desc)?;return}
+    if bcConstant(e) {w.constants.push(e.clone());return}
+    if e.args.len()>=2 && e.args[0].op=="" && e.args[1].op=="COL" && bcCompare(e.op,false)!="" {
+        let twin=e.clone()
+        twin.args=[e.args[1].clone(),e.args[0].clone()]
+        twin.op=if e.op=="<" {">"} else if e.op==">" {"<"} else if e.op=="<=" {">="} else if e.op==">=" {"<="} else {e.op.clone()}
+        bcSplit(mut w,t,twin,desc)?
+        return
+    }
+    if e.args.len()>=2 && qePrimary(t,e.args[0]) && e.args[1].op=="" {
+        let k=e.op
+        if k=="=" || k=="==" {
+            w.seek="SeekRowid";w.start=e.args[1].clone();return
+        }
+        if k=="BETWEEN" && e.args[2].op=="" {
+            w.seek=if desc {"SeekLE"} else {"SeekGE"}
+            w.stop=if desc {"Lt"} else {"Gt"}
+            w.start=e.args[if desc {2u64} else {1u64}].clone()
+            w.end=e.args[if desc {1u64} else {2u64}].clone()
+            return
+        }
+        if k=="<" || k=="<=" || k==">" || k==">=" {
+            if (k=="<" || k=="<=")==desc {
+                w.seek=if k=="<" {"SeekLT"} else if k=="<=" {"SeekLE"} else if k==">" {"SeekGT"} else {"SeekGE"}
+                w.start=e.args[1].clone()
+            } else {
+                w.stop=bcCompare(k,true)
+                w.end=e.args[1].clone()
+            }
+            return
+        }
+    }
+    w.tests.push(e.clone())
+}
+fn bcLimit(mut b:BCProgram,c:Cursor) -> (i64,i64) fails {Problem} {
+    for k in c.at..c.ts.len() {
+        if c.ts[k].key!="LIMIT" {continue}
+        let input=qSlice(c,k+1,c.ts.len()-1)
+        let limit=literal(mut input)?
+        let offset=Value {}
+        if eat(mut input,"OFFSET") {offset=literal(mut input)?}
+        else if eat(mut input,",") {offset=limit;limit=literal(mut input)?}
+        if !done(input) || limit.kind!=1 || offset.kind>1 {fail bcUnsupported()}
+        let reg=bcAlloc(mut b,1)
+        bcValue(mut b,limit,reg)?
+        if limit.num==0 {bcEmit(mut b,"Goto",0,-1,0)}
+        if offset.kind==1 {
+            let skip=bcAlloc(mut b,2)
+            bcValue(mut b,offset,skip)?
+            bcEmit(mut b,"MustBeInt",skip,0,0)
+            bcEmit(mut b,"OffsetLimit",reg,skip+1,skip)
+            return (reg,skip)
+        }
+        return (reg,0)
+    }
+    (0,0)
+}
+// Aggregate registers follow the distinct input columns. A single scratch
+// register can feed several independent accumulators on the same scan.
+fn bcAggregates(mut b:BCProgram,t:Table,p:QPlan,w:BCWhere,root:i64) fails {Problem} {
+    let count=p.terms.len().to_i64()
+    let inputs=Set.new<u64>()
+    let names:Vec<str> = []
+    let used=Set.new<str>()
+    for e in p.terms {
+        if e.op!="COUNT" && e.op!="SUM" && e.op!="AVG" && e.op!="TOTAL" && e.op!="MIN" && e.op!="MAX" {fail bcUnsupported()}
+        if e.distinct || !e.filter.is_empty() || !e.order.is_empty() || e.args.len()>1 {fail bcUnsupported()}
+        let col=std.u64.MAX
+        if !e.args.is_empty() {
+            if e.args[0].op!="COL" || qePrimary(t,e.args[0]) {fail bcUnsupported()}
+            col=e.args[0].index
+            let _=inputs.insert(col)
+        }
+        if !used.insert("${e.op}:$col") {fail bcUnsupported()}
+        names.push("${std.text.ascii_lower_str(e.op)}(${e.args.len()})")
+    }
+    let base=inputs.len().to_i64()+1
+    let _=bcAlloc(mut b,base+count-1)
+    bcEmit(mut b,"Null",0,1,b.top)
+    for e in w.constants {bcFilter(mut b,e,t,-3)?}
+    let cursor=b.ops.len()
+    bcEmit(mut b,"OpenRead",0,root,0)
+    bcEmit(mut b,"Rewind",0,-3,0)
+    b.first=bcHere(b)
+    for e in w.tests {bcFilter(mut b,e,t,-2)?}
+    for j in 0..p.terms.len() {
+        let term=p.terms[j]
+        let n=term.args.len().to_i64()
+        let input=if n==0 {0i64} else {bcTemp(mut b)}
+        if n>0 {bcExpr(mut b,term.args[0],t,input,false,0)?}
+        if term.op=="MIN" || term.op=="MAX" {
+            let seq=if term.args[0].collate=="" {"BINARY"} else {term.args[0].collate.clone()}
+            b.ops.push(BCOp {name:"CollSeq",p4:"$seq-8"})
+        }
+        b.ops.push(BCOp {name:"AggStep",p2:input,p3:base+j.to_i64(),p4:names[j].clone(),p5:n})
+        if n>0 {b.free.push(input)}
+    }
+    b.next=bcHere(b)
+    b.ops[cursor].p4="${b.width}"
+    b.ops.push(BCOp {name:"Next",p2:b.first,p5:1})
+    for j in 0..p.terms.len() {
+        b.ops.push(BCOp {name:"AggFinal",p1:base+j.to_i64(),p2:p.terms[j].args.len().to_i64(),p4:names[j].clone()})
+    }
+    let dest=bcAlloc(mut b,count)
+    bcEmit(mut b,"Copy",base,dest,count-1)
+    bcEmit(mut b,"ResultRow",dest,count,0)
+}
+fn bcBuild(c:Cursor,t:Table,p:QPlan,cookie:u64) -> BCProgram fails {Problem} {
+    let b=BCProgram {}
+    let table=p.from!=0
+    let count=p.terms.len().to_i64()
+    let desc=!p.sorts.is_empty() && p.sorts[0].desc
+    bcEmit(mut b,"Init",0,0,0)
+    if !p.sorts.is_empty() {
+        if p.sorts.len()!=1 || (table && !qePrimary(t,p.sorts[0].expr)) {fail bcUnsupported()}
+        bcEmit(mut b,"Noop",if table {1} else {0},count+2,0)
+    }
+    let limit=bcLimit(mut b,c)?
+    let w=BCWhere {}
+    bcSplit(mut w,t,p.filters,desc)?
+    if !p.combine {for e in w.constants {bcFilter(mut b,e,t,-1)?}}
+    let point=w.seek=="SeekRowid"
+    let root=if t.root==0 {2i64} else {t.root.to_i64()}
+    let cursor=b.ops.len()
+    let fastCount=p.combine && table && count==1 && p.terms[0].op=="COUNT" && p.terms[0].args.is_empty() && p.terms[0].filter.is_empty() && p.filters.op=="" && p.filters.val.num==1 && limit.0==0
+    if p.combine && !fastCount {
+        if !table || limit.0!=0 || w.seek!="" || w.stop!="" || !p.sorts.is_empty() {fail bcUnsupported()}
+        bcAggregates(mut b,t,p,w,root)?
+    } else if fastCount {
+        let accumulator=bcAlloc(mut b,1)
+        b.ops.push(BCOp {name:"OpenRead",p1:1,p2:root,p4:"1"})
+        bcEmit(mut b,"Count",1,accumulator,0)
+        bcEmit(mut b,"Close",1,0,0)
+        let dest=bcAlloc(mut b,1)
+        bcEmit(mut b,"Copy",accumulator,dest,0)
+        bcEmit(mut b,"ResultRow",dest,count,0)
+    } else {
+        if table {
+            bcEmit(mut b,"OpenRead",0,root,0)
+            if point {
+                let key=bcAlloc(mut b,1)
+                bcValue(mut b,w.start.val,key)?
+                bcEmit(mut b,"SeekRowid",0,-1,key)
+            } else if w.seek!="" {
+                let arg=bcArg(mut b,w.start,t,false)?
+                bcEmit(mut b,w.seek,0,-1,arg.reg)
+            } else {bcEmit(mut b,if desc {"Last"} else {"Rewind"},0,-1,0)}
+            if w.stop!="" {
+                let bound=bcAlloc(mut b,2)
+                bcValue(mut b,w.end.val,bound)?
+                b.first=bcHere(b)
+                bcEmit(mut b,"Rowid",0,bound+1,0)
+                b.ops.push(BCOp {name:w.stop.clone(),p1:bound,p2:-1,p3:bound+1,p5:83})
+            } else if !point {b.first=bcHere(b)}
+        }
+        for e in w.tests {bcFilter(mut b,e,t,-2)?}
+        if limit.1>0 {bcEmit(mut b,"IfPos",limit.1,-2,1)}
+        let base=bcAlloc(mut b,count)
+        for k in 0..p.terms.len() {bcExpr(mut b,p.terms[k],t,base+k.to_i64(),false,0)?}
+        bcEmit(mut b,"ResultRow",base,count,0)
+        if limit.0>0 {bcEmit(mut b,"DecrJumpZero",limit.0,-1,0)}
+        b.next=bcHere(b)
+        if table {
+            b.ops[cursor].p4="${b.width}"
+            if !point {
+                let flag:i64=if w.seek=="" && w.stop=="" {1} else {0}
+                b.ops.push(BCOp {name:if desc {"Prev"} else {"Next"},p2:b.first,p5:flag})
+            }
+        }
+    }
+    b.halt=bcHere(b)
+    bcEmit(mut b,"Halt",0,0,0)
+    b.ops[0].p2=b.halt+1
+    if table {b.ops.push(BCOp {name:"Transaction",p3:cookie.to_i64(),p4:"0",p5:1})}
+    let init=b.init.clone()
+    for item in init {bcExpr(mut b,item.expr,t,item.reg,true,0)?}
+    bcEmit(mut b,"Goto",0,1,0)
+    b
+}
+fn bcField(mut out:str,value:str,width:u64) {
+    out.push(value)
+    let size=shellColumns(value)
+    if size<width {for k in size..width {out.push(" ")}} else {out.push(" ")}
+}
+fn bcListing(b:BCProgram) -> str {
+    let out="addr  opcode         p1    p2    p3    p4             p5  comment      \n----  -------------  ----  ----  ----  -------------  --  -------------\n"
+    for j in 0..b.ops.len() {
+        let op=b.ops[j]
+        let jump=if op.name=="FkCounter" {op.p2} else if op.p2== -1 {b.halt} else if op.p2== -2 {b.next} else if op.p2== -3 {b.next+1} else {op.p2}
+        bcField(mut out,"$j",6)
+        if op.indent || (b.first>0 && j.to_i64()>=b.first && j.to_i64()<b.next) {out.push("  ")}
+        if op.nested {out.push("  ")}
+        bcField(mut out,op.name,15)
+        bcField(mut out,"${op.p1}",6)
+        bcField(mut out,"$jump",6)
+        bcField(mut out,"${op.p3}",6)
+        bcField(mut out,op.p4,15)
+        bcField(mut out,"${op.p5}",4)
+        out.push("\n")
+    }
+    out
+}
+fn explainCode(mut c:Cursor,db:Database,s:Session) -> BCProgram fails {Problem} {
+    if peek(c)!="SELECT" {fail bcUnsupported()}
+    for j in c.at+1..c.ts.len() {
+        let key=c.ts[j].key
+        if key=="SELECT" || key=="JOIN" || key=="GROUP" || key=="HAVING" || key=="UNION" || key=="INTERSECT" || key=="EXCEPT" || key=="OVER" || key=="VALUES" || key=="WITH" {fail bcUnsupported()}
+        if key=="FROM" && (c.ts[j+1].key=="(" || qFunctionName(c.ts[j+1].value)) {fail bcUnsupported()}
+    }
+    let schema=Database {tables:[],objects:db.objects.clone()}
+    for src in db.tables {
+        schema.tables.push(Table {name:src.name.clone(),sql:src.sql.clone(),cols:src.cols.clone(),rows:[],root:src.root,without:src.without,primary:src.primary.clone()})
+    }
+    let input=qSlice(c,c.at,c.ts.len()-1)
+    let plan=QPlan {}
+    let table=qPrepare(mut input,schema,s,0,mut plan)?
+    if plan.distinct || plan.index<db.objects.len() || (plan.from!=0 && (table.name=="" || table.without || table.sql=="")) {fail bcUnsupported()}
+    let code=bcBuild(c,table,plan,db.cookie)?
+    c.at=c.ts.len()-1
+    code
+}

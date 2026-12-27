@@ -1,0 +1,274 @@
+namespace bloodlite
+
+// Estimated costs use tenths of a binary logarithm. Multiplying two costs
+// is an integer addition. For a sum, the correction is approximately
+// 10*log2(1+2^(-distance/10)) and disappears for widely separated costs.
+fn qCostPlus(a:u64,b:u64) -> u64 {
+    let high=std.num.max(a,b)
+    let d=high-std.num.min(a,b)
+    if d>=50 {return high}
+    if d>=32 {return high+1}
+    if d>=25 {return high+2}
+    if d>=19 {return high+3}
+    if d>=15 {return high+4}
+    if d>=12 {return high+5}
+    if d>=9 {return high+6}
+    if d>=6 {return high+7}
+    high+10-d/2
+}
+fn qProbeCost(n:u64) -> u64 {
+    if n<=1 {return 0}
+    let offset:u64=0
+    let x=n
+    while x>=16 {x=x/2; offset=offset+10}
+    if x==2 {return offset+10}
+    if x==3 {return offset+16}
+    if x==4 {return offset+20}
+    if x==5 {return offset+23}
+    if x==6 {return offset+26}
+    if x==7 {return offset+28}
+    if x==8 {return offset+30}
+    if x==9 {return offset+32}
+    if x==10 {return offset+33}
+    offset+24+x
+}
+struct QAccess {
+    needs:u64=0, seek:u64=0, rows:u64=0, build:u64=0, keys:u64=1, key:u64=std.u64.MAX
+}
+struct QPath {
+    used:u64=0, cost:u64=0, rows:u64=0, keys:u64=1, order:Vec<u64> = [], picks:Vec<QAccess> = []
+}
+fn qPathWorse(x:QPath,y:QPath) -> bool {
+    if x.cost!=y.cost {return x.cost>y.cost}
+    if x.rows!=y.rows {return x.rows>y.rows}
+    // Tied paths keep the shorter index in the innermost loop.
+    x.keys>y.keys
+}
+// Keep a bounded set of partial paths. Two paths over the same subset
+// compete for one slot, since both have identical remaining choices.
+fn qBestOrder(inputs:Vec<QWideInput>) -> QPath {
+    let paths:Vec<QPath> = [QPath {}]
+    for depth in 0..inputs.len() {
+        let next:Vec<QPath> = []
+        for prev in paths {
+            for i in 0..inputs.len() {
+                let bit=1u64<<i
+                if (prev.used & bit)!=0 {continue}
+                for scan in inputs[i].paths {
+                    if (scan.needs & prev.used)!=scan.needs || (scan.build!=0 && prev.rows<10) {continue}
+                    let price=scan.seek+prev.rows
+                    if scan.build!=0 {price=qCostPlus(price,scan.build)}
+                    // Discount the already-selected prefix by two logarithmic units.
+                    let prefix=if prev.cost<=2 {0u64} else {prev.cost-2}
+                    let path=QPath {used:prev.used | bit,cost:qCostPlus(prefix,price),rows:prev.rows+scan.rows,keys:scan.keys}
+                    let slot=next.len()
+                    let worst:u64=0
+                    for j in 0..next.len() {
+                        if next[j].used==path.used {slot=j;break}
+                        // Keep the initial path on ties, otherwise evict the earliest
+                        // remaining path at the maximum cost.
+                        if next[j].cost>next[worst].cost || (worst==0 && next[j].cost==next[worst].cost) {worst=j}
+                    }
+                    if slot>=12 {
+                        if next[worst].cost<=path.cost {continue}
+                        slot=worst
+                    }
+                    if slot<next.len() && !qPathWorse(next[slot],path) {continue}
+                    path.order=prev.order.clone()
+                    path.order.push(i)
+                    path.picks=prev.picks.clone()
+                    path.picks.push(scan.clone())
+                    if slot==next.len() {next.push(path)} else {next[slot]=path}
+                }
+            }
+        }
+        paths=next
+    }
+    if paths.is_empty() {return QPath {}}
+    paths[0].clone()
+}
+fn qProbeCount(e:Expr) -> u64 {
+    if e.op=="IN" && !e.args.is_empty() {return e.args.len()-1}
+    if e.op=="OR" {return qProbeCount(e.args[0])+qProbeCount(e.args[1])}
+    1
+}
+fn qCostWidth(col:Column) -> u64 {
+    let ty=upper(col.decl)
+    if !ty.contains("TEXT") && !ty.contains("CHAR") && !ty.contains("BLOB") && ty!="" {return 1}
+    let length:u64=0
+    let reading=false
+    for j in 0..ty.len() {
+        let b=ty.byte(j)
+        if b==40 {reading=true;continue}
+        if reading {
+            if !digit(b) {break}
+            length=std.num.min(1000u64,length*10+b.to_u64()-48)
+        }
+    }
+    if length==0 {return 5}
+    1+length/4
+}
+// Determine the number of equality probes for a column, including OR
+// alternatives and IN lists propagated across a column equality.
+fn qBoundCount(e:Expr,idx:u64) -> u64 {
+    if e.op=="OR" {
+        let a=qBoundCount(e.args[0],idx)
+        let b=qBoundCount(e.args[1],idx)
+        if a>0 && b>0 {return a+b}
+        return 0
+    }
+    if e.op=="IN" && e.args[0].op=="COL" && e.args[0].index==idx {return qProbeCount(e)}
+    if e.op!="=" && e.op!="==" && e.op!="IS" {return 0}
+    for side in 0..2 {
+        if e.args[side].op=="COL" && e.args[side].index==idx && e.args[1-side].op=="" {return 1}
+    }
+    0
+}
+fn qWideAccess(mut part:QWideInput,c:Cursor,db:Database,conds:Vec<QWideTest>,bit:u64,automatic:bool) {
+    let hasLocal=false
+    let simple=false
+    let binaryFlag=false
+    let foreign:u64=0
+    let key=std.u64.MAX
+    for term in conds {
+        if term.mask==bit {
+            hasLocal=true
+            if term.expr.op=="=" || term.expr.op=="==" || term.expr.op=="IS" {
+                simple=true
+                for arg in term.expr.args {
+                    if arg.op=="" && arg.val.kind==1 && arg.val.num>=-1 && arg.val.num<=1 {binaryFlag=true}
+                }
+            }
+        } else if (term.mask & bit)!=0 && (term.expr.op=="=" || term.expr.op=="==") {
+            foreign=term.mask-bit
+        }
+    }
+    for term in conds {
+        if term.mask!=(if simple {bit} else {bit | foreign}) {continue}
+        if term.expr.op!="=" && term.expr.op!="==" && term.expr.op!="IS" {continue}
+        for e in term.expr.args {
+            if e.op=="COL" && e.index>=part.start && e.index<part.start+part.tab.cols.len() {
+                key=e.index-part.start
+            }
+        }
+    }
+    let choice=db.objects.len()
+    let alternatives:Vec<QAccess> = []
+    let fullScan=QAccess {seek:216}
+    let local=false
+    for i in 0..db.objects.len() {
+        let obj=db.objects[i]
+        if obj.kind!="index" || !same(obj.tbl,part.tab.name) || derivedIndex(obj) || obj.columns.is_empty() || obj.columns[0]>=part.tab.cols.len() {continue}
+        let idx=obj.columns[0]+part.start
+        let probes:u64=0
+        let links:Vec<u64> = []
+        for cond in conds {
+            if cond.mask==bit {
+                let n=qBoundCount(cond.expr,idx)
+                if n>0 {probes=n}
+            } else if (cond.mask & bit)!=0 && (cond.expr.op=="=" || cond.expr.op=="==") {
+                for side in 0..2 {
+                    let one=cond.expr.args[side]
+                    let other=cond.expr.args[1-side]
+                    if one.op!="COL" || one.index!=idx || other.op!="COL" {continue}
+                    let needs=cond.mask-bit
+                    links.push(needs)
+                    for term in conds {
+                        if term.mask!=needs {continue}
+                        let n=qBoundCount(term.expr,other.index)
+                        if n>0 {probes=n;break}
+                    }
+                }
+            }
+        }
+        if probes==0 && links.is_empty() {continue}
+        let covers=true
+        let width:u64=1
+        let full:u64=1
+        for k in 0..part.tab.cols.len() {
+            if part.tab.cols[k].pk || part.tab.cols[k].hidden {continue}
+            let size=qCostWidth(part.tab.cols[k])
+            full=full+size
+            let inKey=false
+            for key in obj.columns {if k==key {inKey=true;break}}
+            if inKey {width=width+size;continue}
+            for tok in c.ts {
+                if same(tok.value,part.tab.cols[k].name) {covers=false;break}
+            }
+        }
+        // Estimated key and table widths are in four-byte units. Compare
+        // their logarithms to dampen the influence of large declared sizes.
+        let weight=15*qProbeCost(width*4)/qProbeCost(full*4)
+        // A covering index may also be the cheapest full scan while
+        // waiting for an equality prerequisite from another input.
+        if covers && 201+weight<fullScan.seek {
+            fullScan=QAccess {seek:201+weight,key:i,keys:obj.columns.len()}
+        }
+        let seek=qCostPlus(43,34+weight)
+        if !covers {
+            seek=qCostPlus(seek,49)
+        }
+        choice=i
+        if probes!=0 {
+            let plus=qProbeCost(probes)
+            local=true
+            part.paths.push(QAccess {seek:seek+plus,rows:33+plus,key:i,keys:obj.columns.len()})
+        }
+        if probes!=1 {
+            for needs in links {
+                alternatives.push(QAccess {needs,seek,rows:33,key:i,keys:obj.columns.len()})
+            }
+        }
+    }
+    if choice<db.objects.len() {
+        for alt in move alternatives {part.paths.push(alt)}
+        part.cost=if local {100u64} else {900u64}
+        if local {
+            // Even when a local condition uses another index, a join
+            // column can offer a cheaper automatic covering lookup
+            // once its other side is bound.
+            if automatic && !simple && foreign!=0 {
+                let useful=true
+                for path in part.paths {
+                    if path.rows<43 && (path.needs & foreign)==path.needs {useful=false;break}
+                }
+                if useful {part.paths.push(QAccess {needs:foreign,build:271,seek:53,rows:43,key})}
+            }
+            return
+        }
+    }
+    let rows:u64=200
+    if simple {rows=if binaryFlag {190u64} else {180u64}} else if hasLocal {rows=199}
+    if !hasLocal {part.cost=900}
+    fullScan.rows=rows
+    part.paths.push(fullScan)
+    if automatic && choice>=db.objects.len() && (simple || foreign!=0) {
+        part.paths.push(QAccess {needs:if simple {0u64} else {foreign},build:271,seek:53,rows:43,key})
+    }
+}
+
+// Automatic covering indexes place equality keys first, then other columns
+// actually read by the statement in schema order and finally the rowid.
+fn qOrderedIds(t:Table,ids:Vec<u64>,obj:SchemaObject) -> Vec<u64> {
+    let order=ids.clone()
+    order.sort_by {a,b=>indexCompare(obj,t.rows[a],t.rows[b]).cmp(0)}
+    order
+}
+fn qApplyAccess(mut part:QWideInput,path:QAccess,c:Cursor,db:Database) {
+    if path.build==0 {
+        if path.key<db.objects.len() {
+            part.ids=qOrderedIds(part.tab,part.ids,db.objects[path.key])
+        }
+        return
+    }
+    if path.key>=part.tab.cols.len() {return}
+    let obj=SchemaObject {kind:"index",name:"",tbl:"",sql:"",columns:[path.key]}
+    for j in 0..part.tab.cols.len() {
+        let col=part.tab.cols[j]
+        if col.hidden || j==path.key {continue}
+        for tok in c.ts {
+            if same(tok.value,col.name) {obj.columns.push(j);break}
+        }
+    }
+    part.ids=qOrderedIds(part.tab,part.ids,obj)
+}

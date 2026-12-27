@@ -1,0 +1,117 @@
+namespace bloodlite
+
+// When a replacement overflows the left child but both children together
+// still fit on two pages, move a suffix across their common divider.
+fn redistributePair(prior:[u8],mut image:std.bytes.Bytes,t:Table,width:u64,encoding:u64,wipe:bool,divider:PageCell) -> bool fails {std.Malformed,std.NotFound} {
+    let root=(t.root-1)*width
+    let left=(be(prior,root+divider.pos,4)-1)*width
+    let right=(be(prior,root+8,4)-1)*width
+    if prior[left]!=13 || prior[right]!=13 {return false}
+    let rows=t.rows.clone()
+    rows.sort_by {a,b=>a.id.cmp(b.id)}
+    let widths:Vec<u64> = []
+    let cell=std.bytes.Bytes.new()
+    let temp=std.bytes.Bytes.new()
+    let empty=std.bytes.Bytes.new()
+    let used:u64=8
+    for row in rows {
+        if pack_record(encoding,width,row,t.cols,mut cell,mut temp,empty)!="" || temp.len()!=0 {return false}
+        used+=cell.len()+2
+        widths.push(cell.len()+2)
+    }
+    let remaining:u64=8
+    let cut=rows.len()
+    while cut>1 {
+        let n=widths[cut-1]
+        if remaining+n>used-n {break}
+        if remaining+n>width {return false}
+        cut-=1
+        remaining+=n
+        used-=n
+    }
+    if cut==rows.len() || used>width || rows[cut-1].id>=divider.key {return false}
+    let split=rows[cut-1].id
+    let marker=std.bytes.Bytes.new()
+    put_var(mut marker,split.to_u64())
+    if marker.len()+4!=divider.size {return false}
+    let from=prior[left..left+width]
+    let page=std.bytes.Bytes.new()
+    page.push_bytes(from)
+    let state=PageEdit {entries:[],free:[],h:0,wipe,top:contentTop(from,0),fragments:from[7].to_u64()}
+    if inspect_leaf(from,0,mut state.entries,mut state.free)?!="" {return false}
+    while !state.entries.is_empty() && state.entries[state.entries.len()-1].key>split {
+        let slot=state.entries.len()-1
+        if !free_cell(mut page,mut state,slot)? {return false}
+    }
+    let lower:Vec<Row> = []
+    let upperRows:Vec<Row> = []
+    for r in rows {if r.id<=split {lower.push(r.clone())} else {upperRows.push(r.clone())}}
+    let packed=std.bytes.Bytes.zeroed(width)
+    let target=std.bytes.Bytes.new()
+    if emit_page(encoding,width,mut packed,0,0,lower,t.cols,empty)!="" || packed.len()!=width {return false}
+    if !edit_leaf(page,packed,mut target,0,[],[],[],wipe)? {return false}
+    let other=std.bytes.Bytes.zeroed(width)
+    if emit_page(encoding,width,mut other,0,0,upperRows,t.cols,empty)!="" || other.len()!=width {return false}
+    if !leafPatch(prior,mut image,right,width,other,[],[],true,wipe)? {return false}
+    image.copy_from_slice(left,target,0,width)
+    image.copy_from_slice(root+divider.pos+4,marker,0,marker.len())
+    true
+}
+
+// A deletion in the right child can leave it under one-third full.
+// Move the left sibling's trailing keys across the separator in order,
+// preserving both pages' freeblocks and their inactive pointer bytes.
+fn rebalanceSparseIndex(mut image:std.bytes.Bytes,root:u64,width:u64,divider:PageCell,wipe:bool) -> bool fails {std.Malformed,std.NotFound} {
+    if divider.spilled || divider.pos!=contentTop(image.view_range(root,root+width),0) || be(image,root+1,2)!=0 {return false}
+    let child=be(image,root+divider.pos,4)
+    if child==0 || child>image.len()/width {return false}
+    let left=(child-1)*width
+    let right=(be(image,root+8,4)-1)*width
+    let a=std.bytes.Bytes.new()
+    let b=std.bytes.Bytes.new()
+    a.push_bytes(image.view_range(left,left+width))
+    b.push_bytes(image.view_range(right,right+width))
+    if a.byte(0)!=10 || b.byte(0)!=10 {return false}
+    let x=PageEdit {entries:[],free:[],h:0,wipe,top:contentTop(a,0),fragments:a.byte(7).to_u64()}
+    let y=PageEdit {entries:[],free:[],h:0,wipe,top:contentTop(b,0),fragments:b.byte(7).to_u64()}
+    if inspect_leaf(a,0,mut x.entries,mut x.free)?!="" || inspect_leaf(b,0,mut y.entries,mut y.free)?!="" {return false}
+    let l:u64=8
+    let r:u64=8
+    for c in x.entries {l+=c.size+2}
+    for c in y.entries {r+=c.size+2}
+    if width-r<=width*2/3 || l+r+divider.size-10<=width {return false}
+    let cut=x.entries.len()
+    let next=divider.size-4
+    while cut>1 {
+        let c=x.entries[cut-1]
+        if c.spilled || r+next+2>l-c.size-2 {break}
+        r+=next+2
+        l-=c.size+2
+        next=c.size
+        cut-=1
+    }
+    if cut==x.entries.len() || r>width || next+18>width {return false}
+    let split=x.entries[cut]
+    let moved=x.entries.len()-cut
+    for c in mut y.entries {c.key+=moved.to_i64()}
+    for j in cut+1..x.entries.len() {
+        let cell=x.entries[j]
+        cell.key=(j-cut-1).to_i64()
+        if !add_cell(mut b,mut y,a,cell)? {return false}
+    }
+    let old=PageCell {key:(moved-1).to_i64(),pos:root+divider.pos+4,size:divider.size-4,spilled:false}
+    if !add_cell(mut b,mut y,image,old)? {return false}
+    let at=width-split.size-4
+    if wipe && divider.pos<at {for p in divider.pos..at {image.set(root+p,0)}}
+    image.put_u16_be(root+5,at.to_u16())
+    image.put_u16_be(root+12,at.to_u16())
+    image.put_u32_be(root+at,child.to_u32())
+    image.copy_from_slice(root+at+4,a,split.pos,split.size)
+    while x.entries.len()>cut {
+        let slot=x.entries.len()-1
+        if !free_cell(mut a,mut x,slot)? {return false}
+    }
+    image.copy_from_slice(left,a,0,width)
+    image.copy_from_slice(right,b,0,width)
+    true
+}

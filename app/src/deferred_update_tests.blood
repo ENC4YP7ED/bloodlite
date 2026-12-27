@@ -1,0 +1,86 @@
+namespace bloodlite
+
+test "equal-width updates preserve deferred rowids, exact rollback and scan the active image" {
+    let source=Connection.new()
+    source.exec("PRAGMA page_size=512")?
+    source.exec("CREATE TABLE t(k INTEGER PRIMARY KEY,x INTEGER NOT NULL,n TEXT)")?
+    let sql="INSERT INTO t VALUES"
+    for i in 1u64..161 {
+        if i>1 {sql.push(",")}
+        sql.push("($i,50,'entry')")
+    }
+    source.exec(sql)?
+    let bytes=source.snapshot()
+    let eng=Engine {data:std.bytes.Bytes.new(),snapshot:std.bytes.Bytes.new()}
+    eng.data.push_bytes(bytes)
+    let change="BEGIN;UPDATE t SET x=x+1 WHERE k<=72;"
+    eng.keysOnly=openDeferred(change,bytes,mut eng.db)?
+    assert eng.keysOnly
+    assert executePart(change,mut eng)==0
+    assert eng.tx && eng.dirty && eng.keysOnly && eng.state.changes==72
+    assert !std.bytes.eq(eng.data,bytes)
+    assert executePart("SELECT sum(x),min(k),max(k) FROM t;ROLLBACK;SELECT sum(x) FROM t;",mut eng)==0
+    assert eng.keysOnly && std.bytes.eq(eng.data,bytes)
+    assert executePart("UPDATE t SET x=x+1 WHERE k=1;SELECT sum(x) FROM t;",mut eng)==0
+    assert eng.keysOnly && eng.saved
+    for row in eng.db.tables[0].rows {assert row.cells.is_empty()}
+    assert executePart("SELECT n,x FROM t WHERE k=1;",mut eng)==0
+    assert !eng.keysOnly
+    assert eng.out.to_str()?=="8072|1|160\n8000\n8001\nentry|51\n"
+}
+
+test "a late cell resize discards every preceding deferred page edit" {
+    let source=Connection.new()
+    source.exec("PRAGMA page_size=512")?
+    source.exec("CREATE TABLE t(k INTEGER PRIMARY KEY,x INTEGER)")?
+    let sql="INSERT INTO t VALUES"
+    for i in 1u64..121 {
+        if i>1 {sql.push(",")}
+        let n:i64=if i==101 {127} else {40}
+        sql.push("($i,$n)")
+    }
+    source.exec(sql)?
+    let data=source.snapshot()
+    let eng=Engine {data:std.bytes.Bytes.new(),snapshot:std.bytes.Bytes.new()}
+    eng.data.push_bytes(data)
+    let statement="UPDATE t SET x=1+x WHERE k<=101"
+    eng.keysOnly=openDeferred(statement,data,mut eng.db)?
+    assert eng.keysOnly
+    let c=cursorOf(statement)
+    assert !updateSimple(mut c,mut eng)?
+    assert std.bytes.eq(data,eng.data) && !eng.saved && !eng.dirty && eng.state.changes==0
+    assert executePart(statement,mut eng)==0 && !eng.keysOnly
+    assert eng.db.tables[0].rows[0].cells[1].num==41
+    assert eng.db.tables[0].rows[100].cells[1].num==128
+    assert eng.db.tables[0].rows[101].cells[1].num==40
+}
+
+test "integer growth rebalances deferred pages and preserves later reads" {
+    let source=Connection.new()
+    source.exec("CREATE TABLE t(k INTEGER PRIMARY KEY,bucket INTEGER,x INTEGER,label TEXT)")?
+    let sql="INSERT INTO t VALUES"
+    let sum:i64=0
+    for i in 1u64..2401 {
+        if i>1 {sql.push(",")}
+        let b=i%20
+        let v=i*37%1009
+        sum+=v.to_i64()
+        sql.push("($i,$b,$v,'sample-text')")
+    }
+    source.exec(sql)?
+    let data=source.snapshot()
+    let eng=Engine {data:std.bytes.Bytes.new(),snapshot:std.bytes.Bytes.new()}
+    eng.data.push_bytes(data)
+    let statement="BEGIN;UPDATE t SET x=x+1 WHERE k<=2048;"
+    eng.keysOnly=openDeferred(statement,data,mut eng.db)?
+    assert eng.keysOnly
+    assert executePart(statement,mut eng)==0
+    assert eng.keysOnly && eng.dirty && eng.state.changes==2048
+    assert eng.data.len()>data.len()
+    assert executePart("COMMIT;SELECT sum(x) FROM t;",mut eng)==0
+    assert eng.keysOnly
+    let expected=sum+2048
+    assert eng.out.to_str()?=="$expected\n"
+    assert executePart("SELECT label,x FROM t WHERE k=300;",mut eng)==0
+    assert eng.out.to_str()?=="$expected\nsample-text|2\n"
+}

@@ -1,0 +1,153 @@
+namespace bloodlite
+
+// Work on resolved columns, so table aliases and redundant parentheses
+// do not hide a matching partial index. An AND can restrict the scan.
+fn scanCovers(filter:Expr,term:Expr) -> bool {
+    if bcSameTerm(filter,term) {return true}
+    if filter.op=="AND" {
+        for child in filter.args {if scanCovers(child,term) {return true}}
+    }
+    if (filter.op=="=" || filter.op=="==") && (term.op=="=" || term.op=="==") &&
+       term.args.len()==2 && filter.args.len()==2 && term.args[0].op=="COL" && term.args[1].op=="" {
+        return bcSameTerm(filter.args[1],term.args[0]) && bcSameTerm(filter.args[0],term.args[1])
+    }
+    false
+}
+
+// A generated column can add indirect dependencies. If a column or
+// expression cannot be resolved, assume that the write touches the index.
+fn fieldsTouchIndex(t:Table,obj:SchemaObject,fields:Vec<u64>) -> bool {
+    let changed:Vec<bool> = []
+    for col in t.cols {
+        if !col.generated.is_empty() {return true}
+        changed.push(false)
+    }
+    for field in fields {
+        if field>=t.cols.len() || t.cols[field].pk {return true}
+        changed[field]=true
+    }
+    bcIndexChanged(t,obj,changed) ?? true
+}
+
+// Logical SQL state has already been resolved. This records a physical
+// edit order only. It never changes evaluation, counts or RETURNING rows.
+fn retainKeyEdits(mut t:Table,db:Database,events:Vec<Mutation>,deleting:bool,filter:Expr,returningRows:bool,sensitive:bool) {
+    if events.len()<2 || t.root<2 || !t.keyEdits.is_empty() || db.autoVac!=0 {return}
+    if !deleting && events[0].prior.id!=events[0].after.id {
+        if t.without {return}
+        for event in events {
+            if event.op!="UPDATE" || event.prior.id==event.after.id {return}
+        }
+        for event in events {t.keyEdits.push((event.prior.id,event.after.id))}
+        return
+    }
+    if !deleting {
+        for event in events {if event.op!="UPDATE" || event.prior.id!=event.after.id {return}}
+    }
+    if filter.op!="" {
+        let found=db.objects.len()
+        let multiple=false
+        for i in 0..db.objects.len() {
+            let o=db.objects[i]
+            if o.kind!="index" || !same(o.tbl,t.name) {continue}
+            if found<db.objects.len() {multiple=true;break}
+            found=i
+        }
+        if found==db.objects.len() || tableIndex(db,"sqlite_stat1")<db.tables.len() {return}
+        let obj=db.objects[found]
+        let source=tableIndex(db,t.name)
+        if source>=db.tables.len() {return}
+        if multiple || (!deleting && (t.without || obj.predicate.is_empty())) {
+            planMultipleIndexes(mut t,db,events,filter,source,deleting,returningRows,sensitive)
+            return
+        }
+        if deleting && (t.without || obj.predicate.is_empty()) {
+            planDeleteLeaves(mut t,db,events,filter,obj,source,returningRows,sensitive)
+            return
+        }
+        if returningRows {return}
+        // A rowid bound selects the table unless a partial index also
+        // starts with that key and can service the bound directly.
+        let term=try {bcIndexTerm(t,obj.predicate)?} catch {_=>{return}}
+        if !scanCovers(filter,term) {return}
+        // An update that touches an ordinary partial index collects rowids
+        // first and reinstalls even byte-identical keys. Expression indexes
+        // use the existing value comparison path for unchanged entries.
+        if !deleting && fieldsTouchIndex(t,obj,events[0].fields) {
+            if !obj.expressions.is_empty() {return}
+            for col in t.cols {if !col.generated.is_empty() {return}}
+            for field in events[0].fields {if field>=t.cols.len() || t.cols[field].pk {return}}
+            for event in events {t.keyEdits.push((event.prior.id,event.after.id))}
+            t.rewriteKeys=true
+            return
+        }
+        let bounds=qeBounds(t,filter,std.u64.MAX)
+        let rowidFirst= !obj.columns.is_empty() && obj.columns[0]<t.cols.len() && t.cols[obj.columns[0]].pk
+        if !rowidFirst && (bounds.eq || bounds.low || bounds.high) {return}
+        let before=try {indexTable(obj,db.tables[source])?} catch {_=>{return}}
+        if before.rows.len()<events.len() {return}
+        let selected=Set.new<i64>()
+        for event in events {let _=selected.insert(event.prior.id)}
+        let ordered:Vec<(i64,i64)> = []
+        for i in storageSorted(db.encoding,obj,before) {
+            let id=before.rows[i].id
+            if selected.contains(id) {ordered.push((id,id))}
+        }
+        if ordered.len()==events.len() {t.keyEdits=ordered}
+    }
+}
+
+// Operate on a detached, single rowid leaf. The old key is released
+// immediately before the new key is installed. A failed operation or a
+// mismatch against the independently packed image discards this attempt.
+fn replayKeyEdits(old:[u8],packed:[u8],mut page:std.bytes.Bytes,t:Table,wipe:bool) -> bool fails {std.Malformed,std.NotFound} {
+    if t.without && t.individualDelete {return false}
+    replayEditSlots(old,packed,mut page,t,false,wipe)?
+}
+
+fn replayEditSlots(old:[u8],packed:[u8],mut page:std.bytes.Bytes,t:Table,secondary:bool,wipe:bool) -> bool fails {std.Malformed,std.NotFound} {
+    replayIndexSlots(old,packed,mut page,t.keyEdits,secondary || t.without,secondary,t.individualDelete,wipe)?
+}
+
+fn replayIndexSlots(old:[u8],packed:[u8],mut page:std.bytes.Bytes,edits:Vec<(i64,i64)>,index:bool,secondary:bool,remove:bool,wipe:bool) -> bool fails {std.Malformed,std.NotFound} {
+    if secondary && !remove {return false}
+    if old.len()!=packed.len() || old[0]!=packed[0] || old[0]!=(if index {10u8} else {13u8}) ||
+       edits.is_empty() {return false}
+    let state=PageEdit {wipe,entries:[],free:[],top:contentTop(old,0),fragments:old[7].to_u64(),h:0}
+    let wanted:Vec<PageCell> = []
+    let blocks:Vec<FreeBlock> = []
+    if inspect_leaf(old,0,mut state.entries,mut state.free)?!="" ||
+       inspect_leaf(packed,0,mut wanted,mut blocks)?!="" {return false}
+    for c in state.entries {if c.spilled {return false}}
+    for c in wanted {if c.spilled {return false}}
+    page.push_bytes(old)
+    for pair in edits {
+        let key=if secondary {pair.1} else {pair.0}
+        if secondary && key<0 {continue}
+        let at=locate_cell(state.entries,key)
+        if at>=state.entries.len() {return false}
+        if remove {
+            if !free_cell(mut page,mut state,at)? {return false}
+            continue
+        }
+        let dest=locate_cell(wanted,pair.1)
+        if dest>=wanted.len() {return false}
+        let a=state.entries[at]
+        let b=wanted[dest]
+        if pair.0==pair.1 && a.size==b.size {
+            page.copy_from_slice(a.pos,packed,b.pos,b.size)
+            continue
+        }
+        if !free_cell(mut page,mut state,at)? || locate_cell(state.entries,pair.1)<state.entries.len() ||
+           !add_cell(mut page,mut state,packed,b)? {return false}
+    }
+    let actual:Vec<PageCell> = []
+    if inspect_leaf(page,0,mut actual,mut blocks)?!="" || actual.len()!=wanted.len() {return false}
+    for n in 0..actual.len() {
+        let x=actual[n]
+        let y=wanted[n]
+        if x.key!=y.key || x.size!=y.size ||
+           !std.bytes.eq(page.view_range(x.pos,x.pos+x.size),packed[y.pos..y.pos+y.size]) {return false}
+    }
+    true
+}

@@ -1,0 +1,88 @@
+namespace bloodlite
+
+// Scan an integer aggregate over borrowed cells. Only accept projections for
+// which row order cannot alter the value. On overflow, mixed affinity or a
+// nontrivial expression, use the normal query planner and error path.
+fn scanInteger(t:Table,e:Expr,guard:Expr) -> Option<Value> {
+    let count=e.op=="COUNT"
+    let minimum=e.op=="MIN"
+    let maximum=e.op=="MAX"
+    if !count && !minimum && !maximum && e.op!="SUM" {return .None}
+    if e.distinct || !e.order.is_empty() || !e.filter.is_empty() {return .None}
+    let star=count && e.args.is_empty()
+    let col:u64=0
+    if !star {
+        if e.args.len()!=1 || e.args[0].op!="COL" {return .None}
+        col=e.args[0].index
+        if col>=t.cols.len() {return .None}
+    }
+    let filtered=guard.op!=""
+    let field:u64=0
+    let key:i64=0
+    if filtered {
+        if guard.op!="=" && guard.op!="==" {return .None}
+        if guard.args.len()!=2 || guard.args[0].op!="COL" || guard.args[1].op!="" || guard.args[1].val.kind!=1 {return .None}
+        field=guard.args[0].index
+        if field>=t.cols.len() || affinityKind(t.cols[field].decl)!=1 {return .None}
+        key=guard.args[1].val.num
+    } else {
+        if guard.val.kind!=1 || guard.val.num==0 {return .None}
+        if star {return .Some(intv(t.rows.len().to_i64()))}
+    }
+    let n:i64=0
+    let seen=false
+    for r in t.rows {
+        if filtered {
+            if field>=r.cells.len() {return .None}
+            if r.cells[field].kind==0 {continue}
+            if r.cells[field].kind!=1 {return .None}
+            if r.cells[field].num!=key {continue}
+        }
+        if star {n+=1;continue}
+        if col>=r.cells.len() {return .None}
+        if r.cells[col].kind==0 {continue}
+        if count {n+=1;continue}
+        if r.cells[col].kind!=1 {return .None}
+        let v=r.cells[col].num
+        if minimum || maximum {
+            if !seen || (minimum && v<n) || (maximum && v>n) {n=v}
+        } else {
+            if (v>0 && n>std.i64.MAX-v) || (v<0 && n<std.i64.MIN-v) {return .None}
+            n+=v
+        }
+        seen=true
+    }
+    if !seen && !count {return .Some(Value {})}
+    .Some(intv(n))
+}
+
+fn directAggregates(c:Cursor,db:Database,s:Session) -> Option<ResultSet> fails {Problem} {
+    if s.describe || c.ts.len()<=c.at+6 || c.ts.len()>128 {return .None}
+    let first=c.ts[c.at+1].key
+    if first!="COUNT" && first!="SUM" && first!="MIN" && first!="MAX" {return .None}
+    let from=c.at+1
+    while from<c.ts.len() && c.ts[from].key!="FROM" {from+=1}
+    if from+2>=c.ts.len() {return .None}
+    let q=c.clone()
+    q.at=from+1
+    let name=dbName(mut q)?
+    let ti=tableIndex(db,name)
+    if ti>=db.tables.len() || db.tables[ti].sql.is_empty() || upper(name).starts_with("SQLITE_") {return .None}
+    let guard=predicate(mut q,db.tables[ti])?
+    if !done(q) {return .None}
+    let plan=QPlan {}
+    q.at=c.at+1
+    qSelectTerms(mut q,db.tables[ti],mut plan)?
+    if q.at!=from || plan.terms.is_empty() {return .None}
+    let result=ResultSet {}
+    let row=Row {id:1,cells:[]}
+    for e in plan.terms {
+        let v=scanInteger(db.tables[ti],e,guard) ?? {return .None}
+        result.names.push(e.label.clone())
+        result.declarations.push(e.decl.clone())
+        result.collations.push(e.collate.clone())
+        row.cells.push(v)
+    }
+    result.rows.push(row)
+    .Some(result)
+}

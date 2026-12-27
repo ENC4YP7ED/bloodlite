@@ -1,0 +1,146 @@
+namespace bloodlite
+
+// Data-only edits cannot move sqlite_schema. In particular a packed
+// encoder cannot assume that a displaced child or chain still occupies
+// the first pages available beyond the named roots.
+fn unchangedDirectory(db:Database,old:Database) -> bool {
+    if db.cookie!=old.cookie || db.encoding!=old.encoding || db.pageSize!=old.pageSize ||
+       db.autoVac!=old.autoVac || db.tables.len()!=old.tables.len() ||
+       db.objects.len()!=old.objects.len() {return false}
+    for i in 0..db.tables.len() {
+        let t=db.tables[i]
+        let u=old.tables[i]
+        if t.seq!=u.seq || t.root!=u.root || t.name!=u.name || t.sql!=u.sql {return false}
+    }
+    for i in 0..db.objects.len() {
+        let a=db.objects[i]
+        let b=old.objects[i]
+        if a.seq!=b.seq || a.root!=b.root || a.kind!=b.kind || a.tbl!=b.tbl ||
+           a.name!=b.name || a.sql!=b.sql || a.legacy!=b.legacy {return false}
+    }
+    true
+}
+
+// A leaf-only directory with no overflow needs no reservation. The
+// previous image has already passed decode. Inspect just the payload
+// lengths here, with no allocation or reconstruction of the schema.
+fn directoryHasChildren(prior:[u8],width:u64) -> bool fails {std.Malformed} {
+    if prior[100]==5 {return true}
+    let count=be(prior,103,2)
+    for i in 0..count {
+        let pos=be(prior,108+2*i,2)
+        if prior[pos]>=128 && read_var(prior,mut pos)?>width-35 {return true}
+    }
+    false
+}
+
+// Replaying a column removal also rewrites stored rows. A new index
+// needs its own packed tree. In both paths the schema can still be
+// edited in place, keeping its free blocks and unused pointer bytes.
+// Stage it separately so a failed placement never alters the old image.
+fn stageDirectoryEdit(db:Database,old:Database,prior:[u8],mut image:std.bytes.Bytes) -> bool fails {std.Malformed,std.NotFound} {
+    let width=db.pageSize
+    if db.pageSize!=old.pageSize || db.encoding!=old.encoding || old.autoVac!=0 || db.autoVac!=0 ||
+       db.tables.len()!=old.tables.len() || !old.freepages.is_empty() || !db.freepages.is_empty() {return false}
+    let append=db.objects.len()==old.objects.len()+1
+    if !append && db.objects.len()!=old.objects.len() {return false}
+    let removed=false
+    for j in 0..db.tables.len() {
+        let t=db.tables[j]
+        let was=old.tables[j]
+        if t.seq!=was.seq || t.root!=was.root || t.without!=was.without || t.name!=was.name {return false}
+        if t.sql==was.sql {continue}
+        if append || removed || t.cols.len()+1!=was.cols.len() {return false}
+        removed=true
+    }
+    if !append && !removed {return false}
+    let before=catalog(old).rows
+    let after=catalog(db).rows
+    if before.is_empty() || after.len()!=before.len()+(if append {1u64} else {0u64}) {return false}
+    let pool=Database {tables:[],pageSize:width,encoding:db.encoding,clearMode:db.clearMode}
+    let spilled=false
+    image.push_bytes(prior)
+    // DROP COLUMN after a rename first compacts legacy schema records
+    // for views and triggers. Apply those edits in rowid order before
+    // shrinking the table definition, retaining each child's free list.
+    if removed {
+        for j in 0..before.len() {
+            if !before[j].legacy || after[j].legacy || before[j].cells[3].num!=0 {continue}
+            let compact=before[j].clone()
+            compact.legacy=false
+            if !sameStoredRow(compact,after[j]) {return false}
+            if !patchCatalogPayload(mut image,mut pool,compact,mut spilled)? || spilled {return false}
+            before[j].legacy=false
+        }
+    }
+    for j in 0..before.len() {
+        let a=before[j]
+        let b=after[j]
+        if sameStoredRow(a,b) {continue}
+        if append || a.id!=b.id || a.cells[0].text!="table" || b.cells[0].text!="table" ||
+           a.cells[3].num!=b.cells[3].num {return false}
+        if !patchCatalogPayload(mut image,mut pool,b,mut spilled)? || spilled {return false}
+    }
+    if append {
+        let obj=db.objects[old.objects.len()]
+        let rec=after[before.len()]
+        if obj.kind!="index" || obj.sql=="" || obj.root!=prior.len()/width+1 ||
+           obj.seq.to_i64()!=rec.id || rec.id<=before[before.len()-1].id {return false}
+        // Reserve the index root before asking the schema for space.
+        image.resize(image.len()+width,0)
+        if !appendCatalogValue(mut image,db,rec)? {return false}
+    }
+    true
+}
+
+fn packWithDirectory(db:Database,old:Database,prior:[u8],mut dst:std.bytes.Bytes,mut retired:RetiredLeaf) -> str {
+    if db.cookie==old.cookie && (directoryHasChildren(prior,old.pageSize) ?? false) && unchangedDirectory(db,old) {
+        let frames:Vec<IndexAllocation> = []
+        let status=growthPlan(prior,db.pageSize,1,0,0,mut frames) ?? "invalid catalog tree"
+        if status=="" && !frames.is_empty() {
+            let error=encodeLayout(db,mut dst,prior,frames,mut retired)
+            if error=="" {
+                if db.autoVac!=0 && db.clearMode==0 {keepTableRootPadding(db,old,prior,mut dst)}
+                return ""
+            }
+        }
+    }
+    if db.cookie!=old.cookie && prior[100]==5 {
+        let staged=std.bytes.Bytes.new()
+        if stageDirectoryEdit(db,old,prior,mut staged) ?? false {
+            let frames:Vec<IndexAllocation> = []
+            let status=growthPlan(staged,db.pageSize,1,0,0,mut frames) ?? "invalid catalog tree"
+            if status=="" && !frames.is_empty() && encodeLayout(db,mut dst,staged,frames,mut retired)=="" {return ""}
+        }
+    }
+    encodeLayout(db,mut dst,[],[],mut retired)
+}
+
+// When a rowid leaf becomes an interior root, promotion overwrites the
+// branch header and dividers only. Keep the prior unallocated bytes
+// outside both new and old cell regions for a right-edge append.
+fn keepTableRootPadding(db:Database,old:Database,prior:[u8],mut dst:std.bytes.Bytes) {
+    let width=db.pageSize
+    for i in 0..db.tables.len() {
+        let t=db.tables[i]
+        let was=old.tables[i]
+        if t.without || t.root<2 || t.rows.len()<was.rows.len() {continue}
+        let at=(t.root-1)*width
+        if at+width>prior.len() || at+width>dst.len() || dst.byte(at)!=5 || (prior[at]!=5 && prior[at]!=13) {continue}
+        let low=std.num.max(12+be(dst,at+3,2)*2,(if prior[at]==5 {12u64} else {8u64})+be(prior,at+3,2)*2)
+        let high=std.num.min(contentTop(prior,at),contentTop(dst,at))
+        if high<=low || high>width {continue}
+        let same=true
+        for j in 0..was.rows.len() {
+            if !sameStoredRow(was.rows[j],t.rows[j]) {same=false;break}
+        }
+        if !same {continue}
+        if prior[at]==13 {
+            let child=be(dst,at+be(dst,at+12,2),4)
+            if child<2 || child>dst.len()/width {continue}
+            let base=(child-1)*width
+            if dst.byte(base)!=13 || be(dst,base+3,2)!=was.rows.len() {continue}
+        }
+        dst.copy_from_slice(at+low,prior,at+low,high-low)
+    }
+}

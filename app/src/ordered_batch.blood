@@ -1,0 +1,159 @@
+namespace bloodlite
+
+// Several bounded reads of the same immutable tree can scan one packed
+// column. Store an integer key, null flag and record offsets, never a
+// statement's output. Every SELECT binds its own filter and order, ranks
+// candidates independently, and decodes the chosen rows from the file.
+struct ReadLocation {key:i64,missing:bool,id:i64,at:u64,n:u64}
+
+fn batchColumn(e:Expr,r:Row) -> Value {
+    if e.op=="ROWID" {return intv(r.id)}
+    r.cells[e.index].clone()
+}
+
+fn rankLocations(d:[u8],enc:u64,t:Table,p:QPlan,refs:Vec<ReadLocation>,guard:QTopGuard) -> Option<ResultSet> fails {std.Malformed} {
+    let cap=p.limit+p.skip
+    let items=Vec.with_capacity<QItem>(std.num.min(cap,refs.len()))
+    let heap:Vec<u64> = []
+    let size:u64=0
+    let filtered=guard.col!=std.u64.MAX
+    let desc=p.sorts[0].desc
+    let single=p.sorts.len()==1
+    let cutoff:i64=0
+    let nullCutoff=false
+    for loc in refs {
+        if filtered {
+            if guard.col==0 {
+                if !qGuardMatches(guard,loc.id) {continue}
+            } else if loc.missing || !qGuardMatches(guard,loc.key) {continue}
+        }
+        let full=items.len()==cap
+        let tie=false
+        if full {
+            if loc.missing || nullCutoff {
+                let key=if loc.missing {Value {}} else {intv(loc.key)}
+                let delta=qSortDelta(key,items[heap[0]].keys[0],p.sorts[0])
+                if delta>0 {continue}
+                tie=delta==0
+            } else {
+                if (desc && loc.key<cutoff) || (!desc && loc.key>cutoff) {continue}
+                tie=loc.key==cutoff
+            }
+            if tie && single {continue}
+        }
+        let raw=extract_record(enc,d[loc.at..loc.at+loc.n],loc.id,t.cols)?
+        if raw.cells.len()!=t.cols.len() {return .None}
+        let item=QItem {row:Row {id:loc.id,cells:[]}}
+        for term in p.sorts {item.keys.push(batchColumn(term.expr,raw))}
+        if full && tie && qOrder(item,items[heap[0]],p.sorts)!=std.Ordering.Less {continue}
+        for e in p.terms {item.row.cells.push(batchColumn(e,raw))}
+        if full {size-=qTopWeight(items[heap[0]])}
+        size+=qTopWeight(item)
+        if size>33554432 {return .None}
+        if full {
+            items[heap[0]]=item
+            qTopSift(items,mut heap,0,p.sorts)
+        } else {
+            items.push(item)
+            if items.len()<cap {continue}
+            for j in 0..cap {heap.push(j)}
+            let j=cap/2
+            while j>0 {j-=1;qTopSift(items,mut heap,j,p.sorts)}
+        }
+        let worst=items[heap[0]].keys[0]
+        nullCutoff=worst.kind==0
+        cutoff=worst.num
+    }
+    .Some(qFinish(items,qTermNames(p),p))
+}
+
+// Reject expressions, nested sources and any mixed script before publishing
+// output. The general interpreter will execute the entire original input.
+fn orderedShape(c:Cursor) -> bool fails {Problem} {
+    if peek(c)!="SELECT" || c.ts.len()>256 {return false}
+    let from:u64=0
+    let order=false
+    let bounded=false
+    for j in 1..c.ts.len() {
+        let k=c.ts[j].key
+        if k=="ORDER" {order=true}
+        if k=="LIMIT" {bounded=true}
+        if k=="FROM" {if from!=0 {return false};from=j}
+        if k=="(" || k=="SELECT" || k=="JOIN" || k=="WITH" || k=="VALUES" || k=="IN" ||
+            k=="EXISTS" || k=="OVER" || k=="INTERSECT" || k=="EXCEPT" || k=="UNION" ||
+            k=="DISTINCT" || k=="GROUP" || k=="HAVING" || c.ts[j].tag>=5 {return false}
+    }
+    if !order || !bounded || from==0 || from+2>=c.ts.len() {return false}
+    let source=c.clone()
+    source.at=from+1
+    let _=dbName(mut source)?
+    let _=qAlias(mut source)?
+    peek(source)=="WHERE" || peek(source)=="ORDER"
+}
+
+fn orderedBatch(script:str,d:[u8],mut eng:Engine) -> bool fails {Problem} {
+    let db=Database {tables:[]}
+    let used=std.bytes.Bytes.new()
+    let pos:u64=0
+    let line:u64=1
+    let refs:Vec<ReadLocation> = []
+    let root:u64=0
+    let field:u64=std.u64.MAX
+    let out=std.bytes.Bytes.new()
+    let count:u64=0
+    while pos<script.len() {
+        let c=scan(script,mut pos,mut line)
+        if done(c) {continue}
+        if !orderedShape(c)? {return false}
+        if root==0 {
+            let catalog=try {loadCatalog(d,mut db,mut used,true)?==""} catch {_=>false}
+            if !catalog {return false}
+        }
+        let p=QPlan {}
+        let t=qPrepare(mut c,db,eng.state,0,mut p)?
+        if p.source=="" || upper(p.source).starts_with("SQLITE_") || p.hint!="" || p.combine || p.distinct {return false}
+        let ti=tableIndex(db,p.source)
+        if ti>=db.tables.len() || t.root!=db.tables[ti].root || t.name=="" {return false}
+        let st=NarrowState {}
+        if !narrowBind(t,mut p,mut st) || st.order.is_empty() || st.order[0]==0 {return false}
+        let key=st.order[0]
+        if st.guard.col!=std.u64.MAX && st.guard.col!=0 && st.guard.col!=key {return false}
+        for sort in p.sorts {if sort.collate!="" && sort.collate!="BINARY" {return false}}
+        for e in p.terms {if e.op=="COL" && e.index>=t.cols.len() {return false}}
+        if root==0 {
+            for obj in db.objects {if obj.kind=="index" && same(obj.tbl,p.source) {return false}}
+            root=t.root
+            field=key
+            // Extra keys are fetched only on ties. Do not assume their
+            // storage class or retain a borrowed page past this call.
+            for j in 0..st.wanted.len() {st.wanted[j]=j+1==key}
+            st.stop=key
+            st.collect=key
+            let ok=try {narrowTree(d,db.pageSize,db.encoding,(root-1)*db.pageSize,1,t,p,mut st,mut used)?} catch {_=>false}
+            if !ok {return false}
+            refs=std.mem.replace(mut st.locations,[])
+        } else if t.root!=root || key!=field {return false}
+        let result=try {rankLocations(d,db.encoding,t,p,refs,st.guard)?} catch {_=>.None}
+        let rs=result ?? {return false}
+        shellRender(rs,eng.opt,mut out,eng.shell)?
+        if out.len()>67108864 {return false}
+        count+=1
+    }
+    if count<2 {return false}
+    eng.out=out
+    eng.opened=true
+    true
+}
+
+test "ordered batch shares record offsets while predicates and direction change" {
+    let source=Engine {data:std.bytes.Bytes.new(),snapshot:std.bytes.Bytes.new()}
+    assert runScript("CREATE TABLE t(id INTEGER PRIMARY KEY,x INTEGER,tag TEXT);INSERT INTO t VALUES(-1,4,'a'),(2,NULL,'b'),(3,2,'z'),(8,4,'x');",mut source)==0
+    let eng=Engine {data:std.bytes.Bytes.new(),snapshot:std.bytes.Bytes.new()}
+    let a="SELECT id,tag FROM t ORDER BY x DESC,tag DESC LIMIT 2;"
+    let b="SELECT tag FROM t WHERE x>1 ORDER BY x,id LIMIT 2 OFFSET 1;"
+    assert orderedBatch("${a} ${b}",source.data.view_of(),mut eng)?
+    assert eng.out.to_str()?=="8|x\n-1|a\na\nx\n"
+    assert !orderedBatch("${a} DELETE FROM t; ${b}",source.data.view_of(),mut eng)?
+    assert !orderedBatch("${a} SELECT tag FROM t ORDER BY id LIMIT 2;",source.data.view_of(),mut eng)?
+    assert eng.out.to_str()?=="8|x\n-1|a\na\nx\n"
+}

@@ -1,0 +1,78 @@
+namespace bloodlite
+
+test "rowid updates stage values and pages before exposing their changes" {
+    let c=Connection.new()
+    c.exec("PRAGMA page_size=512")?
+    c.exec("CREATE TABLE t(k INTEGER PRIMARY KEY,x INTEGER NOT NULL,y TEXT)")?
+    let st=c.prepare("INSERT INTO t VALUES(?1,?2,?3)")?
+    for i in 1..81 {
+        st.bind(1,intv(i.to_i64()))?
+        st.bind(2,intv(i.to_i64()+300))?
+        st.bind(3,txt("sample"))?
+        assert !st.step(mut c)?
+        st.reset()
+    }
+    let prior=c.snapshot()
+    c.exec("BEGIN")?
+    let q=cursorOf("UPDATE t SET x=x+1 WHERE k<=72")
+    assert updateSimple(mut q,mut c.engine)?
+    assert c.changes()==72 && c.total_changes()==152
+    assert std.bytes.eq(prior,c.snapshot())
+    c.exec("ROLLBACK")?
+    assert std.bytes.eq(prior,c.snapshot())
+    let z=cursorOf("UPDATE t SET x=x")
+    assert updateSimple(mut z,mut c.engine)?
+    assert c.changes()==80 && std.bytes.eq(prior,c.snapshot())
+    let key=cursorOf("UPDATE t SET k=k+200")
+    assert !updateSimple(mut key,mut c.engine)?
+    // Overflow payloads still need the general writer. A failed trial must
+    // leave all page bytes unchanged, including any earlier split.
+    let text="UPDATE t SET y='".clone()
+    for _i in 0..90 {text.push("abcdef")}
+    text.push("'")
+    let large=cursorOf(text)
+    assert !updateSimple(mut large,mut c.engine)?
+    assert std.bytes.eq(prior,c.snapshot())
+    c.exec("BEGIN")?
+    let grow=cursorOf("UPDATE t SET y=y||y||y||y||y||y")
+    assert updateSimple(mut grow,mut c.engine)?
+    assert c.changes()==80 && c.engine.data.len()>prior.len()
+    c.exec("ROLLBACK")?
+    assert std.bytes.eq(prior,c.snapshot())
+    let a=cursorOf("UPDATE t SET x=x*2,y='commit' WHERE k>60")
+    assert updateSimple(mut a,mut c.engine)?
+    let next=Connection.open(c.snapshot())?
+    let check=next.prepare("SELECT x,y FROM t WHERE k=70")?
+    assert check.step(mut next)? && check.column(0)?.num==740 && check.column(1)?.text=="commit"
+}
+
+test "rollback decodes changed leaf pages and retains untouched ranges" {
+    let c=Connection.new()
+    c.exec("PRAGMA page_size=512")?
+    c.exec("CREATE TABLE t(k INTEGER PRIMARY KEY,x INTEGER,y TEXT)")?
+    let st=c.prepare("INSERT INTO t VALUES(?1,?2,?3)")?
+    for i in 1..121 {
+        st.bind(1,intv(i.to_i64()))?
+        st.bind(2,intv(i.to_i64()+1000))?
+        st.bind(3,txt("still here"))?
+        assert !st.step(mut c)?
+        st.reset()
+    }
+    let old=c.snapshot()
+    c.exec("BEGIN")?
+    c.exec("DELETE FROM t WHERE k<=4")?
+    c.exec("UPDATE t SET x=x+3 WHERE k>=98")?
+    assert rollbackLeaves(mut c.engine)?
+    assert c.engine.db.tables[0].rows.len()==120
+    for j in 0..120 {
+        let row=c.engine.db.tables[0].rows[j]
+        assert row.id==j.to_i64()+1 && row.cells[1].num==row.id+1000
+    }
+    c.exec("ROLLBACK")?
+    assert std.bytes.eq(c.snapshot(),old)
+    c.exec("BEGIN")?
+    c.exec("CREATE TABLE other(z)")?
+    assert !rollbackLeaves(mut c.engine)?
+    c.exec("ROLLBACK")?
+    assert std.bytes.eq(c.snapshot(),old)
+}

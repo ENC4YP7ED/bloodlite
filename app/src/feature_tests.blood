@@ -1,0 +1,30 @@
+namespace bloodlite
+
+test "binary encodings retain shell line endings and IEEE-754 fields" {
+    checkExpressionSql("SELECT base64(x'414243'), base85(x'414243'), is_base85('abcd');",
+        "QUJD\n|,wvB\n|1\n")?
+    checkExpressionSql("SELECT ieee754(1.5), ieee754_to_int(1.5), hex(ieee754_to_blob(-1.5)), ieee754(123,-2);",
+        "ieee754(3,-1)|4609434218613702656|BFF8000000000000|30.75\n")?
+}
+test "exact decimal coefficients retain scale and round across carries" {
+    checkExpressionSql("SELECT decimal('2.50'), decimal_add('999.9','0.11'), decimal_mul('-4.5','2.1'), decimal_exp('999.500',3);",
+        "2.50|1000.01|-9.45|+1.00e+03\n")?
+    checkExpressionSql("SELECT decimal_sum(column1) FROM (VALUES('1.23'),('23.5'),('0.042'));",
+        "24.772\n")?
+}
+test "escaped non-scalars and embedded NUL stay byte-exact" {
+    checkExpressionSql("SELECT hex(unistr('\\ud800')), hex(unistr('\\+110000')), lsmode(33188), hex(strdup(cast(x'610062' AS text)));",
+        "EDA080|F4908080|-rw-r--r--|61\n")?
+}
+test "CLI SQL text completion honors comments and trigger boundaries" {
+    checkExpressionSql("SELECT shell_complete_sql('SELECT (1 /* note',3), shell_complete_sql('CREATE TRIGGER t AFTER INSERT ON a BEGIN SELECT 1;',3), shell_add_schema('CREATE TABLE t(a); SELECT 1;', 'aux', 't');",
+        "*/);|END;|CREATE TABLE aux.t(a);\n")?
+    checkExpressionSql("SELECT hex(trim(cast(x'c2a041c2a0' AS text), x'c2')), hex(unhex(cast(x'4142a04344' AS text), x'c2a0'));",
+        "A041C2A0|ABCD\n")?
+}
+test "decimal_exp precision reflects the input representation" {
+    checkExpressionSql("SELECT decimal_exp(1000.0,6), decimal_exp(1000,6), decimal_exp('1000',6), decimal_exp(ieee754_to_blob(1000.0),6);",
+        "+1.00e+03|+1.000e+03|+1.000e+03|+1.00e+03\n")?
+    checkExpressionSql("SELECT decimal_exp('0.001000e3',5), decimal_exp(1e20,43), decimal_exp(1000000000.25,10);",
+        "+1.00e+00|+1.00e+20|+1.00e+09\n")?
+}

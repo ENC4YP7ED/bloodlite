@@ -1,0 +1,96 @@
+namespace bloodlite
+
+// A parent key may resolve pending violations. The lookup is omitted
+// for a single immediate write where the statement has no such debt.
+fn bcParentChecks(mut b:BCProgram,db:Database,t:Table,s:Session,id:i64,first:i64,multiple:bool) -> i64 fails {Problem} {
+    let cursor=first
+    for i in 0..db.tables.len() {
+        let child=db.tables[db.tables.len()-1-i]
+        for j in 0..child.refs.len() {
+            let rel=child.refs[child.refs.len()-1-j]
+            if !same(rel.parent,t.name) || (!multiple && !s.settings.deferFk && !rel.deferred) {continue}
+            let keys=parentFields(t,child,rel,db)?
+            if keys.is_empty() || child.without {fail bcUnsupported()}
+            let deferred:i64=if rel.deferred {1} else {0}
+            let mark=b.ops.len()
+            bcEmit(mut b,"FkIfZero",deferred,0,0)
+            let parent=t.cols[keys[0]]
+            let key=if parent.pk {id} else {id+1+keys[0].to_i64()}
+            let col=child.cols[rel.columns[0]]
+            let ix=db.objects.len()
+            if keys.len()==1 && !col.pk {
+                for k in 0..db.objects.len() {
+                    let obj=db.objects[k]
+                    if obj.kind!="index" || !same(obj.tbl,child.name) || obj.columns.is_empty() || obj.columns[0]!=rel.columns[0] || derivedIndex(obj) {continue}
+                    let coll=if parent.collate=="" {"BINARY"} else {parent.collate.clone()}
+                    if !same(coll,obj.collations[0]) {continue}
+                    let ty=bcAffinity(parent.decl)
+                    let field=bcAffinity(col.decl)
+                    if (ty>=67 && field<67) || (ty==66 && field!=66) {continue}
+                    ix=k
+                    if obj.unique && obj.columns.len()==1 {break}
+                }
+            }
+            if ix<db.objects.len() {
+                let obj=db.objects[ix]
+                cursor+=1
+                let field=bcAlloc(mut b,1)
+                b.ops.push(BCOp {name:"OpenRead",p1:cursor,p2:obj.root.to_i64(),p4:bcIndexLayout(child,obj),p5:2})
+                bcEmit(mut b,"Copy",key,field,0)
+                bcEmit(mut b,"IsNull",field,0,0)
+                if bcAffinity(parent.decl)>=67 {b.ops.push(BCOp {name:"Affinity",p1:field,p2:1,p4:"C"})}
+                b.ops.push(BCOp {name:"SeekGE",p1:cursor,p3:field,p4:"1"})
+                let top=bcHere(b)
+                b.ops.push(BCOp {name:"IdxGT",p1:cursor,p3:field,p4:"1"})
+                bcEmit(mut b,"FkCounter",deferred,-1,0)
+                if !obj.unique || obj.columns.len()>1 {
+                    bcMarkLoop(mut b,top)
+                    bcEmit(mut b,"Next",cursor,top,1)
+                }
+            } else if keys.len()==1 && col.pk && bcAffinity(parent.decl)>=67 {
+                b.ops.push(BCOp {name:"OpenRead",p1:cursor,p2:child.root.to_i64(),p4:"0"})
+                bcEmit(mut b,"SeekRowid",cursor,0,key)
+                let temp=bcAlloc(mut b,1)
+                b.free.push(temp)
+                bcEmit(mut b,"FkCounter",deferred,-1,0)
+            } else {
+                let width:u64=0
+                for field in rel.columns {if !child.cols[field].pk {width=std.num.max(width,field+1)}}
+                b.ops.push(BCOp {name:"OpenRead",p1:cursor,p2:child.root.to_i64(),p4:"$width"})
+                bcEmit(mut b,"Rewind",cursor,0,0)
+                let top=bcHere(b)
+                for k in 0..keys.len() {
+                    let src=child.cols[rel.columns[k]]
+                    let dst=t.cols[keys[k]]
+                    let target=if dst.pk {id} else {id+1+keys[k].to_i64()}
+                    let tmp=bcTemp(mut b)
+                    let a=bcAffinity(dst.decl)
+                    let c=bcAffinity(src.decl)
+                    let reverse=(a==66 && c!=66) || (a==65 && c>=67)
+                    let flags:i64=if a>=67 {83} else if a==66 && c!=66 {82} else {81}
+                    let coll=if dst.collate=="" {"BINARY"} else {dst.collate.clone()}
+                    if src.pk {bcEmit(mut b,"Rowid",cursor,tmp,0)}
+                    else {bcEmit(mut b,"Column",cursor,rel.columns[k].to_i64(),tmp)}
+                    if c==69 {bcEmit(mut b,"RealAffinity",tmp,0,0)}
+                    if !reverse {
+                        let scratch=bcTemp(mut b)
+                        b.free.push(scratch)
+                    }
+                    b.ops.push(BCOp {name:"Ne",p1:if reverse {tmp} else {target},p3:if reverse {target} else {tmp},p4:"$coll-8",p5:flags})
+                    b.free.push(tmp)
+                }
+                bcEmit(mut b,"FkCounter",deferred,-1,0)
+                bcMarkLoop(mut b,top)
+                b.ops.push(BCOp {name:"Next",p1:cursor,p2:top,p5:1})
+            }
+            let end=bcHere(b)
+            for k in mark..b.ops.len() {
+                let op=b.ops[k].name
+                if op=="FkIfZero" || op=="SeekGE" || op=="IdxGT" || op=="Rewind" || op=="IsNull" || op=="SeekRowid" {b.ops[k].p2=end}
+                if op=="Ne" {b.ops[k].p2=end-1}
+            }
+            cursor+=1
+        }
+    }
+    cursor-first
+}

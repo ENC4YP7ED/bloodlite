@@ -1,0 +1,31 @@
+namespace bloodlite
+
+test "a prepared query returns complete rows before a late window error" {
+    let db=Connection.new()
+    db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY,v)")?
+    db.exec("INSERT INTO t VALUES(1,11),(2,5),(3,7)")?
+    let sql="SELECT nth_value(v,id%3) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND CURRENT ROW EXCLUDE NO OTHERS) AS n FROM t"
+    let st=db.prepare(sql)?
+    assert st.column_name(0)?=="n"
+    assert st.step(mut db)? && st.column(0)?.num==11
+    assert st.step(mut db)? && st.column(0)?.kind==0
+    let err=try {let _=st.step(mut db)?;""} catch {p=>p.message}
+    assert err=="second argument to nth_value must be a positive integer"
+    st.reset()
+    assert st.step(mut db)? && st.column(0)?.num==11
+    let other=try {db.exec(sql)?;""} catch {p=>p.message}
+    assert other==err
+}
+
+test "limit stops before a failing result and an outstanding sort postpones delivery" {
+    let db=Connection.new()
+    db.exec("CREATE TABLE t(v)")?
+    db.exec("INSERT INTO t VALUES(5),(2),(-9223372036854775808)")?
+    let limited=db.prepare("SELECT abs(v) FROM t LIMIT 2")?
+    assert limited.step(mut db)? && limited.column(0)?.num==5
+    assert limited.step(mut db)? && limited.column(0)?.num==2
+    assert !limited.step(mut db)?
+    let sorted=db.prepare("SELECT abs(v) FROM t ORDER BY v")?
+    let error=try {let _=sorted.step(mut db)?;""} catch {p=>p.message}
+    assert error=="integer overflow"
+}

@@ -1,0 +1,225 @@
+namespace bloodlite
+// Compile the register and cursor layout of a VALUES insert.
+// This path is descriptive only. It never mutates the destination.
+fn bcExtraKey(t:Table,ix:SchemaObject) -> bool {
+    if !ix.unique {return true}
+    for i in ix.columns {
+        if i>=t.cols.len() {return true}
+        let col=t.cols[i]
+        if !col.required && !col.pk {return true}
+    }
+    false
+}
+fn bcIndexLayout(t:Table,ix:SchemaObject) -> str {
+    let count=ix.columns.len()
+    let extra=bcExtraKey(t,ix)
+    let fields=""
+    for i in 0..count {
+        fields.push(",")
+        if ix.descending[i] {fields.push("-")}
+        if !same(ix.collations[i],"BINARY") {fields.push(ix.collations[i])}
+    }
+    if extra {fields.push(",");count+=1}
+    "k($count$fields)"
+}
+fn bcRecordAffinity(t:Table) -> str {
+    let chars=""
+    let n:u64=0
+    for col in t.cols {
+        let v=bcAffinity(col.decl)
+        chars.push(["A","B","C","D","E"][(v-65).to_u64()])
+        if v!=65 {n=chars.len()}
+    }
+    chars[0..n].clone()
+}
+fn bcConflictMode(name:str) -> i64 {
+    if name=="ROLLBACK" {return 1}
+    if name=="FAIL" {return 3}
+    if name=="IGNORE" {return 4}
+    if name=="REPLACE" {return 5}
+    2
+}
+fn bcCheckNulls(mut b:BCProgram,t:Table,key:u64,id:i64,policy:str,s:Session) fails {Problem} {
+    // Default replacements run together before the not-null checks.
+    for pass in 0..2 {
+        for j in 0..t.cols.len() {
+            let col=t.cols[j]
+            if !col.required || key==j {continue}
+            let mode=bcConflictMode(if policy=="" {col.policy.clone()} else {policy.clone()})
+            let r=id+1+j.to_i64()
+            if pass==0 {
+                if mode==5 && col.dflt!="" {
+                    let end=bcHere(b)+2
+                    bcEmit(mut b,"NotNull",r,end,0)
+                    bcValue(mut b,sqlDefault(col,s)?,r)?
+                }
+            } else if mode==4 {bcEmit(mut b,"IsNull",r,-1,0)}
+            else {
+                b.ops.push(BCOp {name:"HaltIfNull",p1:1299,p2:if mode==5 {2} else {mode},p3:r,p4:"${t.name}.${col.name}",p5:1})
+            }
+        }
+    }
+}
+struct BCKeyScratch {start:i64=0, size:i64=0, cursor:i64=0, active:Vec<i64> = []}
+// Delete the old index entries when REPLACE resolves an existing key.
+// The conflicting index (if any) already points at the stale entry.
+fn bcDropKeys(mut b:BCProgram,t:Table,db:Database,indexes:Vec<u64>,key:u64,skip:i64,mut space:BCKeyScratch) fails {Problem} {
+    let previous:Vec<u64> = []
+    for j in 0..indexes.len() {
+        let cursor=j.to_i64()+1+space.cursor
+        if cursor==skip || (!space.active.is_empty() && space.active[j]==0) {continue}
+        let obj=db.objects[indexes[j]]
+        let mark=bcPartialStart(mut b,t,obj,0,space.cursor,0)?
+        let columns=obj.columns.clone()
+        if bcExtraKey(t,obj) {columns.push(key)}
+        let width=columns.len().to_i64()
+        if width>space.size {
+            space.start=if width==1 {bcTemp(mut b)} else {bcAlloc(mut b,width)}
+            space.size=width
+            previous=[]
+        }
+        let first=space.start
+        for k in 0..columns.len() {
+            if k<previous.len() && previous[k]==columns[k] && !derivedIndex(obj) {continue}
+            let dest=first+k.to_i64()
+            if k>=obj.columns.len() {bcEmit(mut b,"Rowid",space.cursor,dest,0)}
+            else {bcIndexField(mut b,t,obj,columns[k],0,space.cursor,dest)?}
+        }
+        let expr:i64=if !space.active.is_empty() && !obj.expressions.is_empty() {1} else {0}
+        b.ops.push(BCOp {name:"IdxDelete",p1:cursor,p2:first,p3:expr,p4:obj.name.clone(),p5:width})
+        bcPartialEnd(mut b,mark)
+        previous=if derivedIndex(obj) {[]} else {columns}
+    }
+}
+fn bcCheckRowid(mut b:BCProgram,t:Table,db:Database,indexes:Vec<u64>,key:u64,id:i64,policy:str,mut space:BCKeyScratch) fails {Problem} {
+    let mode=bcConflictMode(policy)
+    let mark=b.ops.len()
+    bcEmit(mut b,"NotExists",space.cursor,0,id)
+    if mode==4 {bcEmit(mut b,"Goto",0,-1,0)}
+    else if mode==5 {bcDropKeys(mut b,t,db,indexes,key,0,mut space)?}
+    else {
+        let alias=if key<t.cols.len() {t.cols[key].name.clone()} else {"rowid"}
+        b.ops.push(BCOp {name:"Halt",p1:if key<t.cols.len() {1555} else {2579},p2:mode,p4:"${t.name}.$alias",p5:2})
+    }
+    let end=bcHere(b)
+    b.ops[mark].p2=end
+}
+fn bcCheckUnique(mut b:BCProgram,t:Table,db:Database,indexes:Vec<u64>,key:u64,idx:u64,reg:i64,policy:str,mut space:BCKeyScratch) fails {Problem} {
+    let obj=db.objects[indexes[idx]]
+    let cursor=idx.to_i64()+1+space.cursor
+    let width=obj.columns.len().to_i64()
+    let mode=bcConflictMode(if policy=="" {obj.policy.clone()} else {policy.clone()})
+    let mark=b.ops.len()
+    b.ops.push(BCOp {name:"NoConflict",p1:cursor,p3:reg+1,p4:"$width"})
+    let temp=if space.size==1 {space.start} else {bcTemp(mut b)}
+    if mode==4 {bcEmit(mut b,"Goto",0,-1,0)}
+    else if mode==5 {
+        bcEmit(mut b,"IdxRowid",cursor,temp,0)
+        let check=b.ops.len()
+        b.ops.push(BCOp {name:"NotExists",p1:space.cursor,p3:temp,p4:"1"})
+        if space.size==1 {space.size=0}
+        bcDropKeys(mut b,t,db,indexes,key,cursor,mut space)?
+        b.ops.push(BCOp {name:"Delete",p1:space.cursor,p4:t.name.clone()})
+        bcEmit(mut b,"Delete",cursor,0,0)
+        let end=bcHere(b)
+        b.ops[check].p2=end
+    } else {
+        b.ops.push(BCOp {name:"Halt",p1:if obj.origin=="pk" {1555} else {2067},p2:mode,p4:keyError(obj,t),p5:2})
+    }
+    b.free.push(temp)
+    let end=bcHere(b)
+    b.ops[mark].p2=end
+}
+fn bcInsert(mut c:Cursor,db:Database,s:Session) -> BCProgram fails {Problem} {
+    let replace=eat(mut c,"REPLACE")
+    let policy=if replace {"REPLACE"} else {""}
+    if !replace {
+        need(mut c,"INSERT")?
+        if eat(mut c,"OR") {policy=readPolicy(mut c)?}
+    }
+    need(mut c,"INTO")?
+    let name=dbName(mut c)?
+    let ti=findTable(db,name)?
+    let t=db.tables[ti]
+    if t.without || !t.checks.is_empty() || (s.fk && !t.refs.is_empty()) {fail bcUnsupported()}
+    let input=bcReadInsert(mut c,t,db,s)?
+    let key=input.key
+    let n=t.cols.len().to_i64()
+    let b=BCProgram {}
+    bcEmit(mut b,"Init",0,0,0)
+    let flow=bcInsertStream(mut b,input,t,db)?
+    let id=flow.id
+    b.ops.push(BCOp {name:"OpenWrite",p1:flow.cursor,p2:t.root.to_i64(),p4:"$n"})
+    let indexes:Vec<u64> = []
+    let reg=b.top+1
+    for j in 0..db.objects.len() {
+        let i=db.objects.len()-1-j
+        let obj=db.objects[i]
+        if !same(obj.tbl,name) {continue}
+        if obj.kind=="trigger" && bcNeedsTrigger(obj,t,"INSERT",[],false,policy)? {fail bcUnsupported()}
+        if obj.kind!="index" {continue}
+        indexes.push(i)
+        b.ops.push(BCOp {name:"OpenWrite",p1:flow.cursor+indexes.len().to_i64(),p2:obj.root.to_i64(),p4:bcIndexLayout(t,obj)})
+        let _=bcAlloc(mut b,obj.columns.len().to_i64()+2)
+    }
+    let _=bcAlloc(mut b,1)
+    bcStreamOpen(mut b,mut flow)
+    let explicit=bcInsertLoad(mut b,input,t,flow,s)?
+    bcCheckNulls(mut b,t,key,id,policy,s)?
+    let space=BCKeyScratch {cursor:flow.cursor}
+    if input.slots[key]>=0 {bcCheckRowid(mut b,t,db,indexes,key,id,policy,mut space)?}
+    let affinity=if t.strict {""} else {bcRecordAffinity(t)}
+    if t.strict {b.ops.push(BCOp {name:"TypeCheck",p1:id+1,p2:n,p4:t.name.clone()})}
+    if !indexes.is_empty() && affinity!="" {
+        b.ops.push(BCOp {name:"Affinity",p1:id+1,p2:affinity.len().to_i64(),p4:affinity.clone(),p5:1})
+    }
+    let writes:Vec<BCOp> = []
+    for j in 0..indexes.len() {
+        let obj=db.objects[indexes[j]]
+        let width=obj.columns.len().to_i64()
+        let cursor=j.to_i64()+1+flow.cursor
+        let mark=bcPartialStart(mut b,t,obj,id,0,reg)?
+        for k in 0..obj.columns.len() {
+            bcIndexField(mut b,t,obj,obj.columns[k],id,0,reg+k.to_i64()+1)?
+        }
+        bcEmit(mut b,"IntCopy",id,reg+width+1,0)
+        bcEmit(mut b,"MakeRecord",reg+1,width+1,reg)
+        if obj.unique {bcCheckUnique(mut b,t,db,indexes,key,j,reg,policy,mut space)?}
+        bcPartialEnd(mut b,mark)
+        if obj.predicate!="" {writes.push(BCOp {name:"IsNull",p1:reg,p2:-4})}
+        let keys=if bcExtraKey(t,obj) {width+1} else {width}
+        writes.push(BCOp {name:"IdxInsert",p1:cursor,p2:reg,p3:reg+1,p4:"$keys",p5:16})
+        reg+=width+2
+    }
+    b.ops.push(BCOp {name:"MakeRecord",p1:id+1,p2:n,p3:reg,p4:if indexes.is_empty() {affinity} else {""}})
+    let probes=if s.fk {bcParentChecks(mut b,db,t,s,id,flow.cursor+indexes.len().to_i64()+1,flow.producer!=0 || !input.result.is_empty())?} else {0i64}
+    bcIndexPut(mut b,writes)
+    b.ops.push(BCOp {name:"Insert",p1:flow.cursor,p2:reg,p3:id,p4:t.name.clone(),p5:if explicit {49} else {57}})
+    let cursor=flow.cursor+indexes.len().to_i64()+2+probes
+    let count=input.result.len().to_i64()
+    let base=bcInsertReturn(mut b,input,t,id,cursor)?
+    b.halt=bcHere(b)
+    bcStreamClose(mut b,flow)
+    bcSequenceWrite(mut b,flow)
+    if count!=0 {bcInsertOutput(mut b,count,base,cursor)}
+    bcEmit(mut b,"Halt",0,0,0)
+    let top=bcHere(b)
+    b.ops[0].p2=top
+    b.ops.push(BCOp {name:"Transaction",p2:1,p3:db.cookie.to_i64(),p4:"0",p5:1})
+    bcSequenceRead(mut b,flow,t)
+    let init=b.init.clone()
+    for item in init {bcExpr(mut b,item.expr,t,item.reg,true,0)?}
+    if count!=0 {bcEmit(mut b,"OpenEphemeral",cursor,count,0)}
+    bcEmit(mut b,"Goto",0,1,0)
+    b
+}
+fn bcRows(b:BCProgram) -> ResultSet {
+    let rs=ResultSet {names:["addr","opcode","p1","p2","p3","p4","p5","comment"]}
+    for j in 0..b.ops.len() {
+        let op=b.ops[j]
+        let jump=if op.name=="FkCounter" {op.p2} else if op.p2== -1 {b.halt} else if op.p2== -2 {b.next} else if op.p2== -3 {b.next+1} else {op.p2}
+        let p4=if op.p4=="" && op.name!="String8" && op.name!="Blob" {Value {}} else {txt(op.p4)}
+        rs.rows.push(Row {id:j.to_i64()+1,cells:[intv(j.to_i64()),txt(op.name),intv(op.p1),intv(jump),intv(op.p3),p4,intv(op.p5),Value {}]})
+    }
+    rs
+}

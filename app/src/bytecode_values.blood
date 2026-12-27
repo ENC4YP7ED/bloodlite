@@ -1,0 +1,192 @@
+namespace bloodlite
+
+// Column slots are in source order. The extra slot represents an explicit
+// rowid on tables without an INTEGER PRIMARY KEY alias.
+struct BCInputRow {terms:Vec<Expr> = []}
+struct BCInsertInput {
+    rows:Vec<BCInputRow> = [], slots:Vec<i64> = [], width:i64=0
+    readTable:Table=Table {name:"",sql:"",cols:[],rows:[]}, predicate:Expr=Expr {}
+    key:u64=0, ordered:bool=true, constantSelect:bool=false, result:Vec<Expr> = []
+}
+// Obtain the source projection from schema alone. EXPLAIN never reads data.
+fn bcSelectRows(mut c:Cursor,mut v:BCInsertInput,db:Database,s:Session) -> bool fails {Problem} {
+    let source=false
+    let end=c.ts.len()-1
+    for j in c.at+1..end {
+        let k=c.ts[j].key
+        if k=="RETURNING" {end=j;break}
+        if k=="FROM" {source=true}
+    }
+    if !source {return false}
+    for j in c.at+1..end {
+        let k=c.ts[j].key
+        if k=="SELECT" || k=="JOIN" || k=="UNION" || k=="OVER" || k=="LIMIT" || k=="GROUP" {fail bcUnsupported()}
+        if k=="FROM" && (c.ts[j+1].key=="(" || qFunctionName(c.ts[j+1].value)) {fail bcUnsupported()}
+    }
+    let schema=Database {tables:[],objects:db.objects.clone()}
+    for src in db.tables {
+        schema.tables.push(Table {name:src.name.clone(),sql:src.sql.clone(),cols:src.cols.clone(),rows:[],root:src.root,without:src.without,primary:src.primary.clone()})
+    }
+    let input=qSlice(c,c.at,end)
+    let plan=QPlan {}
+    let table=qPrepare(mut input,schema,s,0,mut plan)?
+    if plan.distinct || plan.combine || !plan.sorts.is_empty() || plan.index<db.objects.len() || table.name=="" || table.without || table.sql=="" {fail bcUnsupported()}
+    v.readTable=table
+    v.predicate=plan.filters
+    v.rows.push(BCInputRow {terms:plan.terms})
+    c.at=end
+    true
+}
+fn bcReadInsert(mut c:Cursor,t:Table,db:Database,s:Session) -> BCInsertInput fails {Problem} {
+    let v=BCInsertInput {key:t.cols.len()}
+    for j in 0..t.cols.len() {
+        let col=t.cols[j]
+        if col.generated!="" {fail bcUnsupported()}
+        if col.pk {v.key=j}
+        v.slots.push(-1)
+    }
+    v.slots.push(-1)
+    let named=eat(mut c,"(")
+    if named {
+        loop {
+            let field=ident(mut c)?
+            let i=targetIndex(t,field)
+            if i>t.cols.len() {fail Problem {message:"table ${t.name} has no column named $field"}}
+            if v.slots[i]<0 {v.slots[i]=v.width}
+            if v.width!=i.to_i64() {v.ordered=false}
+            v.width+=1
+            if !eat(mut c,",") {break}
+        }
+        need(mut c,")")?
+    } else {
+        for j in 0..t.cols.len() {v.slots[j]=j.to_i64()}
+        v.width=t.cols.len().to_i64()
+    }
+    let defaults=eat(mut c,"DEFAULT")
+    v.constantSelect=peek(c)=="SELECT"
+    if !v.constantSelect && v.width!=t.cols.len().to_i64() {v.ordered=false}
+    if peek(c)=="WITH" {fail bcUnsupported()}
+    if !v.constantSelect {need(mut c,"VALUES")?}
+    if defaults {
+        for j in 0..v.slots.len() {v.slots[j]= -1}
+        v.rows.push(BCInputRow {})
+    } else {
+        let params=Statement {source:Cursor {sql:"",ts:[]}}
+        let fromTable=v.constantSelect && bcSelectRows(mut c,mut v,db,s)?
+        while !fromTable {
+            if v.constantSelect {need(mut c,"SELECT")?} else {need(mut c,"(")?}
+            let row=BCInputRow {}
+            loop {
+                let start=c.at
+                let expr=parseExpr(mut c,emptyTable(),1,0)?
+                for k in start..c.at {
+                    if c.ts[k].tag!=6 {continue}
+                    if c.at!=start+1 {fail bcUnsupported()}
+                    recordSlot(mut params,c.ts[k])?
+                    expr.op="PARAM"
+                    expr.index=params.slots[params.slots.len()-1]+1
+                }
+                if v.constantSelect && eat(mut c,"AS") {let _=ident(mut c)?}
+                row.terms.push(expr)
+                if !eat(mut c,",") {break}
+            }
+            if !v.constantSelect {need(mut c,")")?}
+            if v.constantSelect && peek(c)=="FROM" {fail bcUnsupported()}
+            if !v.rows.is_empty() && row.terms.len()!=v.rows[0].terms.len() {
+                fail Problem {message:"all VALUES must have the same number of terms"}
+            }
+            v.rows.push(row)
+            if v.constantSelect {
+                if !eat(mut c,"UNION") {break}
+                if !eat(mut c,"ALL") {fail bcUnsupported()}
+            } else if !eat(mut c,",") {break}
+        }
+        let count=v.rows[0].terms.len().to_i64()
+        if count!=v.width {
+            if named {fail Problem {message:"$count values for ${v.width} columns"}}
+            fail Problem {message:"table ${t.name} has ${v.width} columns but $count values were supplied"}
+        }
+    }
+    if peek(c)=="ON" {fail bcUnsupported()}
+    let result=ResultSet {}
+    v.result=returning(mut c,t,mut result)?
+    v
+}
+fn bcInsertExpr(mut b:BCProgram,e:Expr,t:Table,dest:i64) fails {Problem} {
+    if e.op=="PARAM" {bcEmit(mut b,"Variable",e.index.to_i64(),dest,0);return}
+    if bcFunction(e) && bcConstant(e) {
+        let reg=bcOnce(mut b,e,t)?
+        bcEmit(mut b,"SCopy",reg,dest,0)
+        return
+    }
+    bcExpr(mut b,e,t,dest,false,0)?
+}
+fn bcInsertLoad(mut b:BCProgram,input:BCInsertInput,t:Table,flow:BCFlow,s:Session) -> bool fails {Problem} {
+    let multiple=flow.producer!=0
+    let id=flow.id
+    let key=input.key
+    let k=input.slots[key]
+    if multiple && k>=0 && !flow.buffered {bcEmit(mut b,"Copy",flow.source+k,id,0)}
+    for j in 0..t.cols.len() {
+        let dest=id+1+j.to_i64()
+        let slot=input.slots[j]
+        if j==key {bcEmit(mut b,"SoftNull",dest,0,0)}
+        else if slot<0 {
+            let val=sqlDefault(t.cols[j],s)?
+            b.init.push(BCInit {expr:Expr {val},reg:dest})
+        } else if flow.buffered {bcEmit(mut b,"Column",flow.cursor-1,slot,dest)}
+        else if multiple {
+            if !input.ordered {bcEmit(mut b,"SCopy",slot+flow.source,dest,0)}
+        } else {bcInsertExpr(mut b,input.rows[0].terms[slot.to_u64()],t,dest)?}
+    }
+    if flow.buffered && k>=0 {bcEmit(mut b,"Column",flow.cursor-1,k,id)}
+    let explicit=k>=0
+    if explicit && !multiple {
+        let e=input.rows[0].terms[k.to_u64()]
+        explicit=e.op!="" || e.val.kind!=0
+        if explicit {bcInsertExpr(mut b,e,t,id)?}
+    }
+    if explicit {
+        let target=bcHere(b)+2
+        bcEmit(mut b,"NotNull",id,target,0)
+    }
+    bcEmit(mut b,"NewRowid",flow.cursor,id,flow.counter)
+    if explicit {bcEmit(mut b,"MustBeInt",id,0,0)}
+    if flow.counter>0 {bcEmit(mut b,"MemMax",flow.counter,id,0)}
+    explicit
+}
+fn bcInsertReturn(mut b:BCProgram,input:BCInsertInput,t:Table,id:i64,cursor:i64) -> i64 fails {Problem} {
+    let n=input.result.len().to_i64()
+    if n==0 {return 0}
+    let base=bcAlloc(mut b,n+2)
+    b.returningBase=id
+    for k in 0..input.result.len() {
+        let e=input.result[k]
+        let dest=base+k.to_i64()
+        if bcConstant(e) {
+            if bcFunction(e) {
+                let mark=b.ops.len()
+                bcEmit(mut b,"Once",0,0,0)
+                bcExpr(mut b,e,t,dest,true,0)?
+                let end=bcHere(b)
+                b.ops[mark].p2=end
+            } else {b.init.push(BCInit {expr:e.clone(),reg:dest})}
+        } else {bcExpr(mut b,e,t,dest,false,0)?}
+    }
+    b.returningBase=0
+    bcEmit(mut b,"MakeRecord",base,n,base+n)
+    bcEmit(mut b,"NewRowid",cursor,base+n+1,0)
+    bcEmit(mut b,"Insert",cursor,base+n,base+n+1)
+    base
+}
+fn bcInsertOutput(mut b:BCProgram,n:i64,base:i64,cursor:i64) {
+    bcEmit(mut b,"FkCheck",0,0,0)
+    let stop=bcHere(b)+n+3
+    bcEmit(mut b,"Rewind",cursor,stop,0)
+    b.first=bcHere(b)
+    for i in 0..n.to_u64() {bcEmit(mut b,"Column",cursor,i.to_i64(),base+i.to_i64())}
+    bcEmit(mut b,"ResultRow",base,n,0)
+    b.next=bcHere(b)
+    let first=b.first
+    bcEmit(mut b,"Next",cursor,first,0)
+}

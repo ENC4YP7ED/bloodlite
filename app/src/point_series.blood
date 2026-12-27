@@ -1,0 +1,214 @@
+namespace bloodlite
+
+// The first statement has already been resolved by qPointBinding. Share
+// only its binding, never the row. All tokens except the final unsigned
+// integer must have identical spelling, including quoted names and aliases.
+fn pointSibling(base:Cursor,c:Cursor) -> Option<i64> {
+    let n=base.ts.len()
+    if n<9 || n!=c.ts.len() || c.at!=base.at || base.at+6!=n {return .None}
+    if base.ts[n-5].key!="WHERE" || base.ts[n-4].tag!=1 || base.ts[n-3].key!="=" ||
+       base.ts[n-2].tag!=4 || c.ts[n-2].tag!=4 {return .None}
+    for j in 0..n-2 {
+        if base.ts[j].tag!=c.ts[j].tag || base.ts[j].value!=c.ts[j].value {return .None}
+    }
+    pointInteger(c.ts[n-2].value)
+}
+
+// Single lookups need the same unsigned literal validation, but no
+// comparison of the cursor's tokens with themselves.
+fn pointLiteral(c:Cursor) -> Option<i64> {
+    let n=c.ts.len()
+    if n<9 || c.at+6!=n || c.ts[n-5].key!="WHERE" || c.ts[n-4].tag!=1 ||
+       c.ts[n-3].key!="=" || c.ts[n-2].tag!=4 {return .None}
+    pointInteger(c.ts[n-2].value)
+}
+fn pointInteger(raw:str) -> Option<i64> {
+    for i in 0..raw.len() {if !digit(raw.byte(i)) {return .None}}
+    let key=std.num.parse_i64(raw) ?? {return .None}
+    .Some(key)
+}
+
+// After the sparse reader has resolved all referenced rows, rebind the
+// integer value of a direct projection against the same immutable table.
+// Every lookup and output row is still evaluated in its original order.
+fn pointSeries(points:Vec<Cursor>,mut eng:Engine)->bool fails {Problem} {
+    if points.is_empty() || eng.capture {return false}
+    let keys=Vec.with_capacity<i64>(points.len())
+    for c in points {
+        let k=pointSibling(points[0],c) ?? {return false}
+        keys.push(k)
+    }
+    emitKeySeries(points[0],keys,mut eng)?
+}
+// pointSibling has checked the exact WHERE tail and qPointBinding has
+// already proved it selects the physical rowid. For a list of bare names
+// use the ordinary projection binder against that same table. Complex
+// syntax and labeled output still go through the full plan.
+fn pointColumns(c:Cursor)->bool {
+    if c.at<3 || c.at%2==0 || c.ts[c.at].tag!=1 {return false}
+    for i in 1..c.at-1 {
+        if i%2==1 {
+            if c.ts[i].tag!=1 || precedence(c.ts[i].key)>0 {return false}
+        } else if c.ts[i].key!="," {return false}
+    }
+    true
+}
+fn emitKeySeries(base:Cursor,keys:Vec<i64>,mut eng:Engine)->bool fails {Problem} {
+    let source=base.clone()
+    let p=QPlan {}
+    let direct=eng.opt.mode==0 && eng.opt.headers==0 && !eng.shell.rowCount && !eng.shell.customSep && !eng.shell.customNull && eng.shell.separator=="" && eng.shell.nullValue==""
+    let ti:u64=0
+    if direct && pointColumns(base) {
+        ti=tableIndex(eng.db,base.ts[base.at].value)
+        if ti>=eng.db.tables.len() {return false}
+        source.at=1
+        p.shortNames=true
+        qSelectTerms(mut source,eng.db.tables[ti],mut p)?
+        if source.at+1!=base.at || p.combine || p.distinct {return false}
+    } else {
+        source.at=0
+        let t=qPrepare(mut source,eng.db,eng.state,0,mut p)?
+        if p.combine || p.distinct || !p.windows.is_empty() || !p.groups.is_empty() || !p.sorts.is_empty() ||
+           p.filters.op!="=" || p.filters.args.len()!=2 || !qePrimary(t,p.filters.args[0]) {return false}
+        ti=tableIndex(eng.db,p.source)
+        if ti>=eng.db.tables.len() || eng.db.tables[ti].root!=t.root {return false}
+    }
+    let width=eng.db.tables[ti].cols.len()
+    for e in p.terms {
+        if e.op!="COL" && e.op!="ROWID" {return false}
+        if e.op=="COL" && e.index>=width {return false}
+    }
+    let names=if direct {[]} else {qTermNames(p)}
+    let out=std.bytes.Bytes.new()
+    for key in keys {
+        let slot=qSeekIndex(eng.db.tables[ti],key)
+        if slot>=eng.db.tables[ti].rows.len() {
+            if direct {continue}
+            // The shell can print headers even on an empty result.
+            let empty=ResultSet {names:names.clone()}
+            shellRender(empty,eng.opt,mut out,eng.shell)?
+            if out.len()>67108864 {return false}
+            continue
+        }
+        let row=eng.db.tables[ti].rows[slot]
+        if row.cells.len()!=width {return false}
+        if direct {
+            for j in 0..p.terms.len() {
+                if j!=0 {out.push_byte(124)}
+                let e=p.terms[j]
+                if e.op=="ROWID" {bufferCell(intv(row.id),0,mut out)}
+                else {bufferCell(row.cells[e.index],0,mut out)}
+                if out.len()>67108864 {return false}
+            }
+            if eng.shell.customEnd || eng.shell.lineEnd!="" {out.push_str(eng.shell.lineEnd)}
+            else {out.push_byte(10)}
+            if out.len()>67108864 {return false}
+            continue
+        }
+        let item=QItem {row:Row {id:row.id,cells:[]}}
+        qTopProject(mut item,p.terms,row,eng.state)?
+        let rs=ResultSet {names:names.clone(),rows:[item.row]}
+        shellRender(rs,eng.opt,mut out,eng.shell)?
+        if out.len()>67108864 {return false}
+    }
+    eng.out=out
+    eng.opened=true
+    true
+}
+
+test "point series binds different rowids and preserves order and misses" {
+    let src=Engine {data:std.bytes.Bytes.new(),snapshot:std.bytes.Bytes.new()}
+    assert runScript("CREATE TABLE t(k INTEGER PRIMARY KEY, s TEXT);INSERT INTO t VALUES(1,'one'),(2,'two');",mut src)==0
+    let frames:Vec<i64> = []
+    let eng=Engine {data:std.bytes.Bytes.new(),snapshot:std.bytes.Bytes.new()}
+    let points:Vec<Cursor> = []
+    let sql="SELECT s FROM t WHERE k=2;SELECT s FROM t WHERE k=4;SELECT s FROM t WHERE k=1;SELECT s FROM t WHERE k=2;"
+    assert pointOpen(sql,frames,src.data.view_of(),mut eng.db,mut points)
+    assert pointSeries(points,mut eng)?
+    assert eng.out.to_str()?=="two\none\ntwo\n"
+    let extra:Vec<Cursor> = []
+    assert pointFrame("SELECT k FROM t WHERE k=2;",mut extra)
+    assert pointSibling(points[0],extra[0]) is .None
+}
+
+// For a sequence of identical point projections, parse and bind the SQL
+// once. Every subsequent statement must repeat the exact prefix up to
+// its final, decimal rowid. The first suffix is validated the same way.
+// Any other text returns to the full input scanner before writing output.
+fn seriesSpace(b:u8)->bool {
+    b==32 || b==9 || b==10 || b==12 || b==13
+}
+fn seriesKeys(script:str,prefix:str,mut keys:Vec<i64>)->bool {
+    let at:u64=0
+    while at<script.len() {
+        while at<script.len() && seriesSpace(script.byte(at)) {at+=1}
+        if at==script.len() {break}
+        if keys.len()>=4096 || script.len()-at<=prefix.len() {return false}
+        for j in 0..prefix.len() {if script.byte(at+j)!=prefix.byte(j) {return false}}
+        at+=prefix.len()
+        let start=at
+        while at<script.len() && digit(script.byte(at)) {at+=1}
+        if at==start || at-start>19 {return false}
+        let key=std.num.parse_i64(script[start..at]) ?? {return false}
+        keys.push(key)
+        while at<script.len() && (script.byte(at)==32 || script.byte(at)==9) {at+=1}
+        if at==script.len() {break}
+        if script.byte(at)!=59 {return false}
+        at+=1
+    }
+    keys.len()>=2
+}
+fn repeatPoint(script:str,frames:[i64],d:[u8],mut eng:Engine)->bool fails {Problem,std.Malformed,std.NotFound} {
+    if d.len()<512 || script.len()<48 || script.len()>262144 || eng.capture {return false}
+    if !frames.is_empty() && (frames.len()!=2 || frames[0]<0 || frames[1]!=script.len().to_i64()) {return false}
+    let start:u64=0
+    while start<script.len() && seriesSpace(script.byte(start)) {start+=1}
+    if start==script.len() || (script.byte(start)!=83 && script.byte(start)!=115) {return false}
+    let end=start
+    while end<script.len() && script.byte(end)!=59 {
+        if end-start>=4096 || script.byte(end)==10 {return false}
+        end+=1
+    }
+    if end==script.len() || script.len()-end<22 {return false}
+    let cursors:Vec<Cursor> = []
+    if !pointFrame(script[start..end+1],mut cursors) || cursors.len()!=1 {return false}
+    let base=cursors[0]
+    let first=pointSibling(base,base) ?? {return false}
+    let stop=base.ts[base.ts.len()-2].start
+    if stop>=base.sql.len() || !base.sql.is_char_boundary(stop) {return false}
+    let keys:Vec<i64> = []
+    if !seriesKeys(script,base.sql[0..stop],mut keys) || keys[0]!=first {return false}
+
+    let local=Engine {data:std.bytes.Bytes.new(),snapshot:std.bytes.Bytes.new(),opt:eng.opt.clone(),shell:eng.shell.clone(),state:eng.state.clone()}
+    let used=std.bytes.Bytes.new()
+    if loadCatalog(d,mut local.db,mut used,true)?!="" {return false}
+    let seek=PointSeek {}
+    if !sparsePointBinding(base,local.db,mut seek)? || first!=seek.key {return false}
+    let ordered=keys.clone()
+    ordered.sort_by {a,b=>a.cmp(b)}
+    let i=seek.slot
+    let rows:Vec<Row> = []
+    if !pointVisit(d,local.db.pageSize,local.db.encoding,local.db.tables[i].root,local.db.tables[i].cols,
+                   ordered[0..ordered.len()],mut rows,mut used,1)? {return false}
+    local.db.tables[i].rows=rows
+    if restoreVirtual(mut local.db.tables[i])!="" {return false}
+    if !emitKeySeries(base,keys,mut local)? {return false}
+    eng.out=local.out
+    eng.opened=true
+    true
+}
+
+test "repeat point binds every integer key and falls back without exposing partial output" {
+    let src=Engine {data:std.bytes.Bytes.new(),snapshot:std.bytes.Bytes.new()}
+    assert runScript("CREATE TABLE t(k INTEGER PRIMARY KEY, s TEXT);INSERT INTO t VALUES(1,'one'),(2,'two');",mut src)==0
+    let frames:Vec<i64> = []
+    let eng=Engine {data:std.bytes.Bytes.new(),snapshot:std.bytes.Bytes.new()}
+    let prefix="SELECT s FROM t WHERE k="
+    let sql="${prefix}2;\n${prefix}4;${prefix}1;${prefix}2;"
+    assert repeatPoint(sql,frames,src.data.view_of(),mut eng)?
+    assert eng.out.to_str()?=="two\none\ntwo\n"
+    for tail in ["2 OR k=1;","0x01;","2e0;","9223372036854775808;","-1;","1+1;","1;DELETE FROM t;","1;SELECT k FROM t WHERE k=2;"] {
+        assert !repeatPoint("$sql$prefix$tail",frames,src.data.view_of(),mut eng)?
+        assert eng.out.to_str()?=="two\none\ntwo\n"
+    }
+}

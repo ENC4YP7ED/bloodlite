@@ -1,0 +1,132 @@
+namespace bloodlite
+
+// Defer allocation of SQL values until a statement needs them. UTF-8
+// text (including nonconforming bytes) and blobs are byte-preserving.
+// Leave missing columns, floats and reserved tags to full decoding.
+fn validDeferredRecord(record:[u8],cols:Vec<Column>) -> bool fails {std.Malformed} {
+    if record.is_empty() {return false}
+    let hp:u64=1
+    let h=record[0].to_u64()
+    if h>=128 {hp=0;h=read_var(record,mut hp)?}
+    if h<hp || h>record.len() {return false}
+    let body=h
+    for col in cols {
+        if hp>=h {return false}
+        let tag=record[hp].to_u64()
+        if tag<128 {hp+=1} else {tag=read_var(record[0..h],mut hp)?}
+        if tag==7 || tag==10 || tag==11 || (col.pk && tag!=0) || (!col.pk && tag==0 && col.required) {return false}
+        let n=if tag<5 {tag} else {serial_width(tag)}
+        if n>record.len()-body {return false}
+        body+=n
+    }
+    body==record.len() && hp==h
+}
+
+// The decision to open with rowids is based on the opening operation.
+// Each subsequent statement is handled independently. Validate schema,
+// ownership, separators and record structure before making keys visible.
+fn openDeferred(script:str,data:[u8],mut db:Database) -> bool fails {std.Malformed,std.NotFound} {
+    if data.len()<1024 {return false}
+    let at:u64=0
+    let lines:u64=0
+    bulkSpace(script,mut at,mut lines)
+    let word=upper(literalWord(script,mut at))
+    if word!="BEGIN" && word!="UPDATE" && word!="DELETE" && word!="SAVEPOINT" {return false}
+    // A transaction starting with a write that needs column values
+    // should open its records once instead of validating a rowid-only
+    // cache that the very first statement would have to invalidate.
+    if word=="BEGIN" {
+        bulkSpace(script,mut at,mut lines)
+        if ch(script,at)==59 {
+            at+=1
+            bulkSpace(script,mut at,mut lines)
+            let next=upper(literalWord(script,mut at))
+            if next=="INSERT" || next=="REPLACE" || next=="CREATE" ||
+               next=="DROP" || next=="ALTER" || next=="PRAGMA" {return false}
+        }
+    }
+    let tmp=Database {tables:[]}
+    let used=std.bytes.Bytes.new()
+    if loadCatalog(data,mut tmp,mut used,true)?!="" {return false}
+    if tmp.tables.len()!=1 || tmp.encoding!=1 || !tmp.objects.is_empty() || !tmp.freepages.is_empty() {return false}
+    let t=tmp.tables[0]
+    if t.root!=2 || t.without || !t.refs.is_empty() || upper(t.name).starts_with("SQLITE_") {return false}
+    for col in t.cols {if !col.generated.is_empty() || col.virtual {return false}}
+    let width=tmp.pageSize
+    let keys=LeafRange {}
+    let rows:Vec<Row> = []
+    let root=data[width..2*width]
+    if root[0]==13 {
+        if tmp.pages!=2 || !readKeyLeaf(root,t.cols,mut rows,mut keys)? {return false}
+    } else {
+        if root[0]!=5 {return false}
+        let cells:Vec<PageCell> = []
+        let free:Vec<FreeBlock> = []
+        if inspect_leaf(root,0,mut cells,mut free)?!="" || cells.is_empty() || cells.len()+3!=tmp.pages {return false}
+        // Estimate from one packed leaf before scanning the rowids.
+        // Bound speculative memory for sparse or malformed inputs.
+        let first=be(root,cells[0].pos,4)
+        if first>=2 && first<=tmp.pages {
+            let count=be(data,(first-1)*width+3,2)
+            let capacity=std.num.min((cells.len()+1)*count,std.num.min(32768u64,data.len()/4))
+            rows=Vec.with_capacity<Row>(capacity)
+        }
+        for j in 0..cells.len()+1 {
+            let at=if j==cells.len() {8u64} else {cells[j].pos}
+            let base=claim_page(width,mut used,be(root,at,4))?
+            if !readKeyLeaf(data[base..base+width],t.cols,mut rows,mut keys)? {return false}
+            if j<cells.len() {
+                if keys.last>cells[j].key {return false}
+                keys.last=cells[j].key
+            }
+        }
+    }
+    tmp.tables[0].rows=rows
+    db=tmp
+    true
+}
+
+fn readKeyLeaf(page:[u8],cols:Vec<Column>,mut rows:Vec<Row>,mut keys:LeafRange) -> bool fails {std.Malformed} {
+    if page[0]!=13 || page[7]!=0 || be(page,1,2)!=0 {return false}
+    readPackedLeaf(1,page,cols,mut rows,mut keys,true)?
+}
+
+// Transactions use the ordinary journal and retain all failure semantics.
+// A predicate delete can only run here if it uses rowids exclusively.
+// Access to columns, triggers, attached databases, shell commands or
+// unsupported grammar restores the complete current image before dispatch.
+fn applyDeferred(mut c:Cursor,mut eng:Engine) -> bool fails {Problem} {
+    let op=peek(c)
+    // The page image is always current. Bring the optional rowid cache
+    // up to date before any consumer or savepoint can observe it. A full
+    // rollback instead restores the original image paired with this cache.
+    if !eng.deferredDeletes.is_empty() && op!="ROLLBACK" {
+        let deleted=std.mem.replace(mut eng.deferredDeletes,[])
+        deleteSelected(mut eng.db.tables[0],deleted)
+    }
+    if op=="BEGIN" || op=="COMMIT" || op=="END" || op=="ROLLBACK" || op=="SAVEPOINT" || op=="RELEASE" {
+        return transactions(mut c,mut eng)?
+    }
+    if op=="UPDATE" && eng.opt.readonly==0 && !eng.state.queryOnly && eng.state.statementSource==0 &&
+        !tempAccess(c) && !hasTryEval(c) {
+        let updated=try {updateSimple(mut c,mut eng)?} catch {_=>false}
+        if updated {return true}
+    }
+    if peek(c)=="DELETE" && eng.opt.readonly==0 && !eng.state.queryOnly && !tempAccess(c) {
+        let deleted=try {deleteSimple(mut c,mut eng)?} catch {_=>false}
+        if deleted {return true}
+    }
+    if peek(c)=="SELECT" && !tempAccess(c) {
+        let aggregate=try {directAggregates(c,eng.db,eng.state)?} catch {_=>.None}
+        if aggregate is .None {aggregate=try {deferredAggregate(c,eng.data.view_of(),eng.state)?} catch {_=>.None}}
+        if aggregate is .Some(rs) {
+            c.at=c.ts.len()-1
+            emitResult(mut eng,move rs)?
+            return true
+        }
+    }
+    let error=decode(eng.data.view_of(),mut eng.db)
+    if error!="" {fail Problem {message:error,runtime:true}}
+    eng.keysOnly=false
+    false
+}

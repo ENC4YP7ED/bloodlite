@@ -1,0 +1,52 @@
+namespace bloodlite
+
+test "clear a table before a later index root, then reopen and reuse its children" {
+    let db=Connection.new()
+    db.exec("PRAGMA page_size=512")?
+    db.exec("CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT)")?
+    let insert="INSERT INTO t VALUES "
+    for i in 1..49 {
+        if i>1 {insert.push(",")}
+        insert.push("($i,'xxxxxxxxxxxxxxxxxxxxxxxxx')")
+    }
+    db.exec(insert)?
+    db.exec("CREATE INDEX ix ON t(b)")?
+    let before=db.snapshot()
+    assert before.len()==11*512
+    db.exec("BEGIN")?
+    db.exec("DELETE FROM t")?
+    assert std.bytes.eq(before,db.snapshot())
+    let count=db.prepare("PRAGMA freelist_count")?
+    assert count.step(mut db)? && count.column(0)?.num==8
+    db.exec("ROLLBACK")?
+    assert std.bytes.eq(before,db.snapshot())
+    db.exec("DELETE FROM t")?
+    let cleared=db.snapshot()
+    assert cleared.len()==before.len() && be(cleared,32,4)==3 && be(cleared,36,4)==8
+    let copy=Connection.open(cleared)?
+    copy.exec("CREATE TABLE other(v)")?
+    let root=copy.prepare("SELECT rootpage FROM sqlite_schema WHERE name='other'")?
+    assert root.step(mut copy)? && root.column(0)?.num==4
+    let again=Connection.open(cleared)?
+    again.exec(insert)?
+    let after=again.snapshot()
+    assert after.len()==before.len() && be(after,36,4)==0
+    let reopened=Connection.open(after)?
+    let q=reopened.prepare("SELECT count(*) FROM t")?
+    assert q.step(mut reopened)? && q.column(0)?.num==48
+}
+
+test "clear an overflow chain and reuse one page without changing file size" {
+    let db=Connection.new()
+    db.exec("PRAGMA page_size=512")?
+    db.exec("CREATE TABLE t(n)")?
+    db.exec("INSERT INTO t VALUES(zeroblob(2200))")?
+    db.exec("CREATE TABLE later(v)")?
+    let before=db.snapshot()
+    db.exec("DELETE FROM t")?
+    let cleared=db.snapshot()
+    assert cleared.len()==before.len() && be(cleared,36,4)>1
+    let copy=Connection.open(cleared)?
+    copy.exec("CREATE TABLE r(a)")?
+    assert copy.snapshot().len()==before.len()
+}

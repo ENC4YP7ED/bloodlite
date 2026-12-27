@@ -1,0 +1,269 @@
+namespace bloodlite
+
+// A record in sqlite_schema has the same overflow format as a table
+// record. Avoid repacking its neighbors when DDL changes only its SQL.
+fn schemaChain(image:[u8],width:u64,key:i64,mut pages:Vec<u64>) -> bool fails {std.Malformed} {
+    let n=catalogLeafPage(image,width,key)?
+    if n==0 {return false}
+    let leaf=catalogNode(image,width,n,false)?
+    let at=locate_cell(leaf.state.entries,key)
+    if at>=leaf.state.entries.len() {return false}
+    let cell=leaf.state.entries[at]
+    if !cell.spilled {return true}
+    let head=be(leaf.page,cell.pos+cell.size-4,4)
+    releaseOverflow(image,width,head,mut pages)==""
+}
+
+fn spillCatalogPresent(image:[u8],width:u64) -> bool fails {std.Malformed} {
+    let node=catalogNode(image,width,1,false)?
+    if node.page.byte(100)==5 {return true}
+    for cell in node.state.entries {if cell.spilled {return true}}
+    false
+}
+
+fn sameSchemaStorage(a:Table,b:Table) -> bool {
+    if a.root!=b.root || a.seq!=b.seq || a.without!=b.without || a.rows.len()!=b.rows.len() {return false}
+    if a.sql==b.sql {
+        for j in 0..a.rows.len() {if !sameStoredRow(a.rows[j],b.rows[j]) {return false}}
+        return true
+    }
+    for j in 0..a.rows.len() {
+        let x=a.rows[j]
+        let y=b.rows[j]
+        let old=if x.stored==0 {x.cells.len()} else {x.stored}
+        let stored=if y.stored==0 {y.cells.len()} else {y.stored}
+        if old!=stored || x.id!=y.id || x.legacy!=y.legacy || old>x.cells.len() || stored>y.cells.len() {return false}
+        for k in 0..stored {
+            let v=x.cells[k]
+            let w=y.cells[k]
+            if v.kind!=w.kind || v.num!=w.num || v.text!=w.text || v.real.to_bits()!=w.real.to_bits() {return false}
+        }
+    }
+    true
+}
+
+// ALTER can outgrow a schema leaf after earlier catalog rows have already
+// moved. Split the edited sibling window in place so the old cell offsets,
+// free blocks and unused pointer bytes survive the column rename.
+fn splitCatalogPayload(mut image:std.bytes.Bytes,pool:Database,leaf:SchemaLeaf,key:i64,raw:[u8]) -> bool fails {std.Malformed,std.NotFound} {
+    let width=pool.pageSize
+    if pool.autoVac!=0 || !pool.freepages.is_empty() || image.byte(100)!=5 {return false}
+    let wipe=pool.clearMode!=0
+    let root=catalogNode(image,width,1,wipe)?
+    let nodes=catalogChildren(image,width,root,wipe)?
+    let at:u64=0
+    while at<nodes.len() && nodes[at].base!=leaf.base {at+=1}
+    if at==nodes.len() {return false}
+    let count=std.num.min(nodes.len(),3u64)
+    let first=if at==0 {0u64} else {at-1}
+    if first+count>nodes.len() {first=nodes.len()-count}
+    let window:Vec<SchemaLeaf> = []
+    for i in first..first+count {
+        let node=if i==at {leaf.clone()} else {nodes[i].clone()}
+        for cell in node.state.entries {if cell.spilled {return false}}
+        window.push(node)
+    }
+    let empty=std.bytes.Bytes.new()
+    if balanceWindowCore(width,mut image,empty,mut window,at-first,key,raw,true,false,true,false)?!="" {return false}
+    if window.len()<count || window.len()>count+1 {return false}
+    storeCatalogWindow(mut image,mut root,mut window,first,count,width)?
+}
+
+fn patchCatalogPayload(mut image:std.bytes.Bytes,mut pool:Database,row:Row,mut changed:bool) -> bool fails {std.Malformed,std.NotFound} {
+    let width=pool.pageSize
+    let n=catalogLeafPage(image,width,row.id)?
+    if n==0 {return false}
+    let leaf=catalogNode(image,width,n,pool.clearMode!=0)?
+    let index=locate_cell(leaf.state.entries,row.id)
+    if index>=leaf.state.entries.len() {return false}
+    let src=leaf.state.entries[index].clone()
+    let old:Vec<u64> = []
+    if src.spilled {
+        let head=be(leaf.page,src.pos+src.size-4,4)
+        if releaseOverflow(image,width,head,mut old)!="" {return false}
+    }
+    let raw=std.bytes.Bytes.new()
+    let overflow=std.bytes.Bytes.new()
+    let empty=std.bytes.Bytes.new()
+    if pack_record(pool.encoding,width,row,[],mut raw,mut overflow,empty)!="" {return false}
+    if src.spilled || !overflow.is_empty() {changed=true}
+    let pos=src.pos
+    let before=read_var(leaf.page,mut pos)?
+    pos=0
+    let size=read_var(raw,mut pos)?
+    let remaining=size-payloadBytes(width,size,false)
+    let target:Vec<u64> = []
+    if before==size {
+        target=old.clone()
+    } else {
+        // The replacement owns all its pages before the previous chain
+        // is released. Reusing an old page here would change the freelist.
+        let near=if pool.autoVac==0 {0u64} else {1u64}
+        for _page in 0..overflow.len()/width {
+            let dest:u64=0
+            if !pool.freepages.is_empty() {dest=reservePage(mut pool,near)}
+            else {
+                dest=if pool.autoVac==0 {image.len()/width+1} else {nextVacuumRoot(width,image.len()/width)}
+                image.resize(dest*width,0)
+            }
+            target.push(dest)
+            near=dest+1
+        }
+        let start=pool.freepages.len()
+        for page in old {
+            if pool.clearMode==1 {image.copy_from_slice((page-1)*width,std.bytes.Bytes.zeroed(width),0,width)}
+            pool.freepages.push(page)
+        }
+        splitFreeList(mut pool,start)
+    }
+    if target.len()!=overflow.len()/width {return false}
+    for j in 0..target.len() {
+        let base=(target[j]-1)*width
+        let next=if j+1==target.len() {0u64} else {target[j+1]}
+        let used=std.num.min(remaining,width-4)
+        image.put_u32_be(base,next.to_u32())
+        image.copy_from_slice(base+4,overflow,j*width+4,used)
+        remaining-=used
+    }
+    if !target.is_empty() {raw.put_u32_be(raw.len()-4,target[0].to_u32())}
+    if src.size==raw.len() {leaf.page.copy_from_slice(src.pos,raw,0,raw.len())}
+    else {
+        if !free_cell(mut leaf.page,mut leaf.state,index)? {return false}
+        let slot=PageCell {pos:0,size:raw.len(),key:row.id,spilled:!target.is_empty()}
+        if !add_cell(mut leaf.page,mut leaf.state,raw,slot)? {
+            if n!=1 {
+                if src.spilled || slot.spilled {return false}
+                return splitCatalogPayload(mut image,pool,leaf,row.id,raw)?
+            }
+            // Moving the schema root to its own page makes the hundred
+            // bytes of file header available to the record stream.
+            let child:u64=0
+            if !pool.freepages.is_empty() {child=reservePage(mut pool,1)}
+            else {
+                child=if pool.autoVac==0 {image.len()/width+1} else {nextVacuumRoot(width,image.len()/width)}
+                image.resize(child*width,0)
+            }
+            let node=blankSchemaLeaf(width,(child-1)*width,0)
+            let header=std.num.min(leaf.state.top,108+2*leaf.state.entries.len())
+            node.page.copy_from_slice(0,leaf.page,100,header)
+            // A promoted root has 100 additional bytes for the pointer
+            // array. Preserve cell offsets, free blocks and unused bytes
+            // when the pending replacement fits without rebalancing.
+            let keep=leaf.state.clone()
+            keep.h=0
+            keep.rebalancing=true
+            node.page.copy_from_slice(keep.top,leaf.page,keep.top,width-keep.top)
+            let direct=insertPageCell(mut node.page,mut keep,raw,slot,true)?
+            if !direct {
+                // A repacked child no longer has the old free blocks or
+                // fragments. Clear the unused gap and the old free head.
+                node.page=std.bytes.Bytes.zeroed(width)
+                node.page.copy_from_slice(0,leaf.page,100,header)
+                page_start(width,mut node.page,0,13)
+                let inserted=false
+                for other in leaf.state.entries {
+                    if !inserted && other.key>slot.key {
+                        if !trySchemaInsert(mut node,raw,slot)? {return false}
+                        inserted=true
+                    }
+                    if !trySchemaInsert(mut node,leaf.page,other)? {return false}
+                }
+                if !inserted && !trySchemaInsert(mut node,raw,slot)? {return false}
+            }
+            image.copy_from_slice(node.base,node.page,0,width)
+            // The new branch has no live cells. Both secure modes wipe
+            // the former leaf, including its obsolete row pointers.
+            if pool.clearMode!=0 {image.copy_from_slice(100,std.bytes.Bytes.zeroed(width-100),0,width-100)}
+            else {image.copy_from_slice(0,leaf.page,0,width)}
+            page_start(width,mut image,100,5)
+            image.put_u32_be(108,child.to_u32())
+            return true
+        }
+    }
+    image.copy_from_slice(leaf.base,leaf.page,0,width)
+    true
+}
+
+fn rewriteCatalogSpill(mut db:Database,old:Database,prior:[u8],mut image:std.bytes.Bytes) -> bool fails {std.Malformed,std.NotFound} {
+    if old.pageSize!=db.pageSize || old.autoVac!=db.autoVac || old.encoding!=db.encoding ||
+       old.tables.len()!=db.tables.len() || old.objects.len()!=db.objects.len() ||
+       old.freepages.len()!=db.freepages.len() || old.cookie==db.cookie {return false}
+    let before=catalog(old).rows
+    let after=catalog(db).rows
+    let changed=false
+    let pool=Database {tables:[],pageSize:db.pageSize,encoding:db.encoding,autoVac:db.autoVac,
+        clearMode:db.clearMode,freepages:db.freepages.clone(),trunkOffsets:db.trunkOffsets.clone()}
+    for j in 0..before.len() {
+        let a=before[j]
+        let b=after[j]
+        if a.id!=b.id || a.cells[0].text!=b.cells[0].text || a.cells[3].num!=b.cells[3].num {return false}
+        if sameStoredRow(a,b) {continue}
+        if image.is_empty() {image.push_bytes(prior)}
+        if !patchCatalogPayload(mut image,mut pool,b,mut changed)? {return false}
+    }
+    if image.is_empty() || (!changed && prior[100]!=5 && image.byte(100)!=5) {return false}
+    for i in 0..old.tables.len() {if !sameSchemaStorage(old.tables[i],db.tables[i]) {return false}}
+    db.freepages=pool.freepages
+    db.trunkOffsets=pool.trunkOffsets
+    image.put_u32_be(28,(image.len()/db.pageSize).to_u32())
+    image.put_u32_be(40,db.cookie.to_u32())
+    if !db.memoryJournal {
+        image.put_u32_be(24,db.changes.to_u32())
+        image.put_u32_be(92,db.changes.to_u32())
+        image.put_u32_be(96,FORMAT_VERSION)
+    }
+    true
+}
+
+// Allocating the next empty table need not repack the existing schema.
+// Keep its physical history when appending or reusing a released root.
+fn appendCatalogTable(mut db:Database,old:Database,prior:[u8],mut image:std.bytes.Bytes) -> bool fails {std.Malformed,std.NotFound} {
+    if db.tables.len()!=old.tables.len()+1 || db.objects.len()!=old.objects.len() ||
+       old.pageSize!=db.pageSize ||
+       db.autoVac!=old.autoVac || db.encoding!=old.encoding || prior[100]!=5 {return false}
+    let t=db.tables[db.tables.len()-1]
+    if t.without || !t.rows.is_empty() || t.seq!=nextSeq(old) {return false}
+    let fresh=db.autoVac==0 && old.freepages.is_empty() && db.freepages.is_empty() && t.root==old.pages+1
+    if !fresh {
+        if old.freepages.len()!=db.freepages.len()+1 {return false}
+        let usable=false
+        for p in old.freepages {if p==t.root {usable=true;break}}
+        if !usable {return false}
+    }
+    for i in 0..old.tables.len() {if !sameSchemaStorage(old.tables[i],db.tables[i]) {return false}}
+    let before=catalog(old).rows
+    let after=catalog(db).rows
+    if after.len()!=before.len()+1 {return false}
+    for i in 0..before.len() {if !sameStoredRow(before[i],after[i]) {return false}}
+    let row=after[before.len()]
+    if row.id!=t.seq.to_i64() {return false}
+    image.push_bytes(prior)
+    if fresh {image.resize(prior.len()+db.pageSize,0)}
+    let placeholder=Row {id:row.id,cells:[Value {},Value {},Value {},Value {},Value {}]}
+    if !appendCatalogValue(mut image,db,placeholder)? || !appendCatalogValue(mut image,db,row)? {return false}
+    if !fresh && image.len()!=prior.len() {
+        // A catalog split or long SQL record can need further pages
+        // after the new root has already consumed one freelist entry.
+        if db.autoVac!=0 {return false}
+        let pool=Database {tables:[],pageSize:db.pageSize,clearMode:db.clearMode,
+            freepages:db.freepages.clone(),trunkOffsets:db.trunkOffsets.clone()}
+        if emitFree(pool,mut image)!="" {return false}
+        if recycleTreePages(mut pool,prior,mut image,[1u64])!="" {return false}
+        db.freepages=pool.freepages
+        db.trunkOffsets=pool.trunkOffsets
+    }
+    let width=db.pageSize
+    let base=(t.root-1)*width
+    if !fresh && (t.root!=old.freepages[activeTrunk(old)] || db.clearMode!=0) {
+        image.copy_from_slice(base,std.bytes.Bytes.zeroed(width),0,width)
+    }
+    page_start(width,mut image,base,13)
+    image.put_u32_be(28,(image.len()/width).to_u32())
+    image.put_u32_be(40,db.cookie.to_u32())
+    if !db.memoryJournal {
+        image.put_u32_be(24,db.changes.to_u32())
+        image.put_u32_be(92,db.changes.to_u32())
+        image.put_u32_be(96,FORMAT_VERSION)
+    }
+    true
+}

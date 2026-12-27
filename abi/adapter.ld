@@ -1,0 +1,101 @@
+/* Keep the public bindings and the core operations they call together.
+   This changes code placement only. Normal lazy execution is preserved. */
+SECTIONS
+{
+  .text.bl_adapter :
+  {
+    /* Keep cold connection setup and the first prepare close together.
+       The remaining paths retain the normal section order below. */
+    *compat.o(.text)
+    *(.text.bl_create .text.__blood_export* .text.__blood_trap_guard* .text.__blood_arena*)
+    *(.text.*.bl_create$* .text.*.Connection.new$* .text.*.bytes.Bytes.new$*)
+    /* Keep the allocator's cold initialization, runtime configuration
+       and character classification beside their first callers. */
+    /* Keep first-use runtime checks on the same pages as connection
+       setup, including the slab page map and environment lookups. */
+    *(.text.*.rt.env_has_case$* .text.*.rt.env_is_case$* .text.*.rt.env_ascii_upper$*)
+    *(.text.*.rt.regrow_mode$* .text.*.rt.rt_alloc$* .text.*.rt.rt_free$* .text.*.rt.Eq_for_HotCellHeader_*)
+    *(.text.*.rt.slab_page$* .text.*.rt.slab_l2_make$* .text.*.rt.slab_chunk_mark$* .text.*.rt.map_table_once$*)
+    *(.text.*.rt.maybe_tune_glibc_mmap$* .text.*.rt.tune_glibc_mmap$* .text.*.rt.rt_nocache_enabled$* .text.*.rt.rt_scrub_enabled$*)
+    *(.text.__blood_rt_state_get .text.*.rt.rt_dlsym_optional$* .text.*.rt.rt_env_secure$* .text.*.rt.pool_env_scan_* .text.*.text.is_ascii_*)
+    *(.text.*.rt.slab_chunk_claim$* .text.*.rt.slab_chunk_new$* .text.*.rt.slab_range_widen$* .text.*.rt.slab_fresh$* .text.*.rt.buf_resize_*)
+    *(.text.blood_rt_run_job .text.*.rt.pool_env_limit* .text.*.rt.rt_prof_init_env_with$* .text.*.rt.rt_host_alloc_aligned$* .text.*.rt.cache_take* .text.*.rt.buf_class_span_flags$*)
+    *(.text.*.validate_utf8* .text.*.bytes.find_byte* .text.*.bytes.find_substr* .text.*.text.contains$*)
+    *(.text.*.rt.prof_env_* .text.*.rt.lockdep_capture_env$* .text.*.rt.str_copy_bytes$* .text.*.rt.str_free_val$* .text.*.rt.cache_ext_new$*)
+    *(.text.*.rt.buf_block_flags$* .text.*.hot.hot_off_for* .text.*.find_pair_slice$* .text.*.bytes.find$*)
+    *(.text.*.rt.str_small_word$* .text.*.rt.rt_guard_holds$* .text.*.rt.rt_guard_free$*)
+    *(.text.*.rt.rt_prof_* .text.*.rt.lockdep_* .text.*.rt.buf_class* .text.*.rt.cache_ext_* .text.*.rt.str_copy_* .text.*.rt.str_free_* .text.*.rt.rt_host_* .text.*.rt.rt_env_*)
+    *(.text.*.rt.lockdep_parse_env$* .text.*.rt.str_copy_bytes_heap$* .text.*.rt.env_prefix_* .text.*.rt.sanitize_word_* .text.*.rt.str_slice* .text.*.rt.slab_next$*)
+    *(.text.*.bytes.eq_ignore_ascii_case$* .text.*.text.ascii_* .text.*.text.eq_ignore_ascii_case$*)
+    *(.text.*.rt.block_new$* .text.*.rt.slab_take$* .text.*.rt.slab_check_listed$* .text.*.rt.str_clone_val$* .text.*.text.find_sub_in$* .text.*.constraintWord$*)
+    *(.text.*.rt.block_new_slow$* .text.*.rt.slab_take_cold$* .text.*.rt.str_push_* .text.*.rt.str_join_* .text.*.dbName$* .text.*.eat$* .text.*.peek$* .text.*.done$*)
+    *(.text.*.rt.slab_take_refill$* .text.*.rt.slab_in_range$* .text.*.rt.str_clone_val_slow$*)
+    *(.text.*.rt.slab_find_empty$* .text.*.text.from_utf8_lossy$* .text.*.rt.rt_host_free$*)
+    *(.text.*.rt.rt_sanitize_init* .text.*.rt.rt_prof_register_exit* .text.*.rt.host_multi_threaded* .text.*.rt.asan_nocache_flag* .text.*.rt.lockdep_register_atfork* .text.*.rt.rt_once_commit_u32*)
+    *(.text.*.rt.buf_grow_val$* .text.*.rt.buf_regrow_u8_val$* .text.*.rt.cell_* .text.*.rt.hot_* .text.*.rand.splitmix_mix$*)
+    *(.text.*.rt.arena_* .text.*.rt.buf_alloc* .text.*.rt.buf_free* .text.*.rt.alloc* .text.*.rt.local* .text.*.rt.free* .text.*.rt.thread*)
+    *(.text.*.hot.try_box_ticket* .text.*.hot.box_open* .text.*.hot.box_restore* .text.*.hot.try_box_new_shared* .text.*.hot.box_retire*)
+    *(.text.*.rt.buf_grow_val_* .text.*.rt.buf_regrow_empty_* .text.*.rt.buf_regrow_u8_val* .text.*.rt.buf_heap_bytes_add*)
+    *(.text.bl_invoke .text.*.bl_invoke$* .text.*.abiDispatch$* .text.*.abiCall$* .text.*.abiStatus$*)
+    *(.text.*.abiPlainTable$* .text.*.abiCanCreate$* .text.*.abiInstallFirst$* .text.*.firstTableImage$* .text.*.databaseHeader$* .text.*.page_start$*)
+    *(.text.*.literalWord$* .text.*.literalKeyword$* .text.*.bulkSpace$* .text.*.colIndex$* .text.*.same$* .text.*.upper$* .text.*.wantsRandom$*)
+    *(.text.*.bytes.to_str$* .text.*.text.matches_at$* .text.*.text.from_utf8_slice$* .text.*.bytes.of_str$*)
+    *(.text.*.bytes.Bytes.with_capacity$* .text.*.bytes.Bytes.put_u16_be$* .text.*.bytes.Bytes.put_u32_be$* .text.*.bytes.Bytes.put_u64_be$* .text.*.bytes.Bytes.resize$* .text.*.bytes.Bytes.copy_from_str$* .text.*.bytes.Bytes.set$* .text.*.putSizedVar$*)
+    /* Place transaction control, the compact record writer and the leaf
+       helpers beside the schema and direct execution code they share. */
+    /* Keep the append entry, packed writer and binding checks together. */
+    *(.text.__blood_drop_t_Buf_u8_* .text.*.bytes.Bytes.len$* .text.__blood_retain_t_Vec_SchemaObject_*)
+    *(.text.bl_append .text.*.bl_append$* .text.*.abiPackedAppend$* .text.*.abiPackedWidth$* .text.*.boundSchema$*)
+    *(.text.*.abiAppendLiteralRow$* .text.*.abiStageLiteralList$*)
+    *(.text.*.abiAppendLiterals$* .text.*.abiAppendLiteralCell$*)
+    *(.text.*.abiPublishCell$* .text.*.finishAppend$* .text.*.appendSlot$* .text.*.boundMain$* .text.*.boundAppendable$*)
+    *(.text.*.bareInsertForbidden$* .text.*.literalTypes$* .text.*.literalEnd$* .text.*.tableIndex$*)
+    *(.text.*.bytes.Bytes.copy_from_slice$* .text.*.bytes.Bytes.view_of$* .text.*.bytes.Bytes.zeroed$*)
+    *(.text.*.integer_tag$* .text.*.serial_width$* .text.*.digit$* .text.*.be$* .text.*.ch$*)
+    *(.text.*.abiKeyword$* .text.*.openTx$* .text.*.finishTx$*)
+    *(.text.*.rt.str_push_bytes$* .text.*.text.starts_with$* .text.*.abiPositional$*)
+    *(.text.*.abiPrepare$* .text.*.Connection.prepare_next$* .text.*.describeStatement$* .text.*.prepareBound$* .text.*.prepareBoundInsert$* .text.*.positionalTuple$*)
+    *(.text.*.scanLiteralInsert$* .text.*.recordSlot$* .text.*.abiNames$* .text.*.abiText$* .text.*.boundTable$* .text.*.affinityKind$*)
+    *(.text.*.Value.storage_class$* .text.*.hasVirtualFields$* .text.*.findTable$* .text.*.colExpr$* .text.*.bulkHeader$*)
+    *(.text.*.Statement.is_readonly$* .text.*.Statement.explain_kind$* .text.*.Statement.column_name$* .text.*.Statement.column_decltype$*)
+    *(.text.*.abiReadPlan$* .text.*.preparePointColumn$* .text.*.bareBoundColumn$* .text.*.foldToken$*)
+    *(.text.*.prepareAggregate$* .text.*.plainAggregateSource$* .text.*.boundAggregateExpr$* .text.*.bindCol$* .text.*.sliceSql$* .text.*.real_decl$* .text.*.qReserved$*)
+    *(.text.*.abiLiveInteger$* .text.*.abiFoldInteger$* .text.*.abiSuffixValues$* .text.*.abiSuffixAggregate$* .text.*.abiCellInteger$* .text.*.abiOK$* .text.*.read_var$*)
+    *(.text.__blood_drop_t_Database_* .text.__blood_drop_t_Str_* .text.__blood_drop_t_Bytes_* .text.__blood_drop_t_Table_* .text.__blood_drop_t_Column_* .text.__blood_drop_t_Vec_Token_* .text.__blood_drop_t_Result_u64_Vec_Driver_*)
+    *(.text.*.rt.rt_sanitize_init$* .text.*.rt.buf_*)
+    *(.text.bl_key .text.bl_project .text.bl_release)
+    *(.text.*.bl_key$* .text.*.bl_project$* .text.*.bl_release$*)
+    *(.text.*.abiPageRow$* .text.*.abiAppendRow$* .text.*.abiLeafSpace$*)
+    /* Keep right-edge splits near the checked compact append path. */
+    *(.text.*.splitAppend$* .text.*.contentTop$* .text.*.bytes.Bytes.copy_within$* .text.*.bytes.Bytes.view_range$* .text.*.var_size$*)
+    *(.text.*.abiStatement$*)
+    *(.text.*.captureTx$* .text.*.abiSnapshot$*)
+    *(.text.*.appendLiteralPrefix$* .text.*.literalTuple$*)
+    *(.text.*.bulkInt*$* .text.*.literal*$* .text.*.exactBoundRow$* .text.*.storeAppend$* .text.*.compactAppend$* .text.*.stagePlannedRows$*)
+    *(.text.*.abiAppend*$* .text.*.compactCell$* .text.*.publishAppend$*)
+    *(.text.*.compactSize$* .text.*.growBatch$* .text.*.replace_shrink$* .text.*.eq_other$*)
+    *(.text.*.abiStep$* .text.*.abiQueued$*)
+    *(.text.*.hot.try_box_lease_* .text.*.hot.box_restore_*)
+    *(.text.*.abiFirstTable$*)
+    *(.text.*.var_size$* .text.*.abiSuffixFold$*)
+    *(.text.*.abiQueuedText$* .text.*.abiIntegerKey$* .text.*.beginTx$*)
+    *(.text.*.Connection.set_now_ms$*)
+    *(.text.*.scan$* .text.*.scanCollect$* .text.*.literalName$*)
+    *(.text.*.need$* .text.*.finish$*)
+    *(.text.*.ident$*)
+    *(.text.*.letter$* .text.*.scanName$* .text.*.hasObject$*)
+    *(.text.*.simpleName$* .text.*.createTable$* .text.*.createTableInner$* .text.*.columnDef$*)
+    *(.text.*.makeKey$* .text.*.takeRoot$* .text.*.nextSeq$* .text.*.conflictPolicy$*)
+    *(.text.*.addCheck$* .text.*.boundSelect$* .text.*.boundInsert$* .text.*.boundColumn$*)
+    *(.text.*.stepBound$*)
+    *(.text.*.intv$*)
+    *(.text.*.txt$* .text.*.realv$* .text.*.quickCell$*)
+    *(.text.*.hot.box_new_shared_* .text.*.hot.try_box_take_*)
+    *(.text.*.bytes.Bytes.* .text.*.copy_tiny_bytes$*)
+    *(.text.__blood_* .text.blood_rt_* .text.blood$priv._own.* .text.blood$std.hot.* .text.blood$std.text.*)
+    *(.text.*.num.parse_u64$*)
+    *(.text.*.scanInteger$*)
+    *(.text.*.bound*$* .text.*.abi*$* .text.*.bl_*$*)
+  }
+}
+INSERT BEFORE .text;

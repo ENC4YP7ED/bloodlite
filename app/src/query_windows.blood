@@ -1,0 +1,296 @@
+namespace bloodlite
+
+// A window is bound in the input scope and contributes a hidden result slot.
+// Its order is independent of the final SELECT's ORDER BY.
+struct QWindow {
+    slot:u64, call:Expr
+    sorts:Vec<QSort> = [], partition:u64=0
+    unit:str="RANGE", lower:QBound=QBound {side:-2}, upper:QBound=QBound {side:0}, exclude:str=""
+}
+struct QBound { side:i64, distance:Value=Value {} }
+// Offset expressions support SQL literals, operators, casts and parameters.
+// References and function calls do not become constants by evaluating them
+// against the first row. The offset is checked only when a frame is read.
+fn qOffsetConstant(c:Cursor,start:u64,stop:u64) -> bool {
+    for k in start..stop {
+        let token=c.ts[k]
+        if token.end>token.start && c.sql.byte(token.start)==40 && token.key!="(" {return false}
+        if k+1>=stop || c.ts[k+1].key!="(" || (token.tag!=1 && token.tag!=3) {continue}
+        let op=token.key
+        if op!="CAST" && op!="NOT" && op!="IN" && op!="WHEN" && op!="THEN" && op!="ELSE" && precedence(op)==0 {return false}
+    }
+    true
+}
+fn qBound(mut c:Cursor,unit:str,lower:bool,s:Session) -> QBound fails {Problem} {
+    if eat(mut c,"CURRENT") { need(mut c,"ROW")?; return QBound {side:0} }
+    if eat(mut c,"UNBOUNDED") {
+        if lower { need(mut c,"PRECEDING")?; return QBound {side:-2} }
+        need(mut c,"FOLLOWING")?
+        return QBound {side:2}
+    }
+    let empty=Table {name:"",sql:"",cols:[],rows:[]}
+    let start=c.at
+    let distance=Value {}
+    try {
+        let expr=parseExpr(mut c,empty,1,0)?
+        if qOffsetConstant(c,start,c.at) {
+            let v=evalExpr(expr,Row {id:0,cells:[]},s)?
+            distance=if unit=="RANGE" && v.kind==2 {v.clone()} else {affinity(v,"NUMERIC")}
+            if unit!="RANGE" && distance.kind==2 && distance.real==0.0 {distance=intv(0)}
+        }
+    } catch {p=>{
+        if !p.message.starts_with("no such column: ") && !p.message.starts_with("no such function: ") {fail p}
+        c.at=start
+        while !done(c) && peek(c)!="PRECEDING" && peek(c)!="FOLLOWING" {
+            if peek(c)=="(" {c.at=qClose(c,c.at)?+1} else {c.at+=1}
+        }
+    }}
+    if eat(mut c,"PRECEDING") { return QBound {side:-1,distance} }
+    need(mut c,"FOLLOWING")?
+    QBound {side:1,distance}
+}
+fn qCheckOffset(b:QBound,unit:str,which:str) fails {Problem} {
+    if b.side!=1 && b.side!= -1 {return}
+    if !numeric(b.distance) || number(b.distance)<0.0 || (unit!="RANGE" && b.distance.kind!=1) {
+        let ty=if unit=="RANGE" {"number"} else {"integer"}
+        fail Problem {message:"frame $which offset must be a non-negative $ty",runtime:true}
+    }
+}
+fn qWindowSpec(mut c:Cursor,t:Table,s:Session,mut w:QWindow) fails {Problem} {
+    if eat(mut c,"PARTITION") {
+        need(mut c,"BY")?
+        loop (i:u64=0) {
+            let term=parseExpr(mut c,t,1,0)?
+            let seq=resolvedCollation(term.collate)?
+            w.sorts.push(QSort {expr:term,collate:seq})
+            if !eat(mut c,",") { break }; continue(i+1)
+        }
+        w.partition=w.sorts.len()
+    }
+    if eat(mut c,"ORDER") {
+        need(mut c,"BY")?
+        loop (i:u64=0) {
+            w.sorts.push(qSortSuffix(mut c,parseExpr(mut c,t,1,0)?)?)
+            if !eat(mut c,",") { break }; continue(i+1)
+        }
+    }
+    if peek(c)=="ROWS" || peek(c)=="GROUPS" || peek(c)=="RANGE" {
+        w.unit=peek(c).to_owned()
+        c.at=c.at+1
+        let pair=eat(mut c,"BETWEEN")
+        w.lower=qBound(mut c,w.unit,true,s)?
+        if pair { need(mut c,"AND")?; w.upper=qBound(mut c,w.unit,false,s)? }
+        if w.lower.side>w.upper.side { fail Problem {message:"unsupported frame specification"} }
+        if w.unit=="RANGE" && (w.lower.side== -1 || w.lower.side==1 || w.upper.side== -1 || w.upper.side==1) && w.sorts.len()!=w.partition+1 {
+            fail Problem {message:"RANGE with offset PRECEDING/FOLLOWING requires one ORDER BY expression"}
+        }
+        if eat(mut c,"EXCLUDE") {
+            if eat(mut c,"CURRENT") { need(mut c,"ROW")?; w.exclude="ROW" }
+            else if eat(mut c,"TIES") { w.exclude="TIES" }
+            else if eat(mut c,"GROUP") { w.exclude="GROUP" }
+            else { need(mut c,"NO")?; need(mut c,"OTHERS")?; w.exclude="NO OTHERS" }
+        }
+    }
+    finish(c)?
+}
+fn qWindowCall(mut c:Cursor,t:Table) -> Expr fails {Problem} {
+    let name=c.ts[c.at].value.clone()
+    let op=upper(name)
+    let pos=c.ts[c.at].start.to_i64()
+    if aggregation(op) {
+        let e=parseExpr(mut c,t,1,0)?
+        if op=="SHA3_AGG" || !aggregation(e.op) {fail Problem {message:"$name() may not be used as a window function",pos}}
+        return e
+    }
+    c.at=c.at+1
+    need(mut c,"(")?
+    let call=Expr {op:op.clone()}
+    if peek(c)!=")" {
+        loop (i:u64=0) {
+            call.args.push(parseExpr(mut c,t,1,0)?)
+            if !eat(mut c,",") { break }; continue(i+1)
+        }
+    }
+    need(mut c,")")?
+    let n=call.args.len()
+    let ok=windowCallArity(op,name,n,pos)?
+    if peek(c)=="FILTER" { fail Problem {message:"FILTER clause may only be used with aggregate window functions"} }
+    if !ok { fail Problem {message:"wrong number of arguments to function $name()",pos} }
+    call
+}
+fn qWindowDefinitions(c:Cursor,mut named:Map<str,Cursor>) -> (u64,u64) fails {Problem} {
+    for j in c.at..c.ts.len() {
+        if j+3>=c.ts.len() || c.ts[j].key!="WINDOW" || c.ts[j+2].key!="AS" || c.ts[j+3].key!="(" { continue }
+        loop (k:u64=j+1) {
+            if k+2>=c.ts.len() || c.ts[k+1].key!="AS" || c.ts[k+2].key!="(" { fail Problem {message:"incomplete input"} }
+            let end=qClose(c,k+2)?
+            // Chained definitions see only previously declared windows.
+            // A missing base in a WINDOW declaration contributes no clauses.
+            let spec=qSlice(c,k+3,end)
+            let first=peek(spec)
+            if !done(spec) && first!="PARTITION" && first!="ORDER" && first!="ROWS" && first!="RANGE" && first!="GROUPS" {
+                let prior=named.get(upper(spec.ts[0].value)) ?? Cursor {sql:"",ts:[]}
+                if prior.ts.is_empty() {spec=qSlice(c,k+4,end)}
+                else {spec=qWindowResolve(spec,named,0)?}
+            }
+            named.insert(upper(c.ts[k].value),spec)
+            if c.ts[end+1].key!="," { return (j,end+1) }
+            continue(end+2)
+        }
+    }
+    (0,0)
+}
+fn qWindowResolve(spec:Cursor,named:Map<str,Cursor>,depth:u64) -> Cursor fails {Problem} {
+    let key=peek(spec)
+    if done(spec) || key=="PARTITION" || key=="ORDER" || key=="RANGE" || key=="ROWS" || key=="GROUPS" {return spec.clone()}
+    let name=spec.ts[0].value
+    if depth>20 {fail Problem {message:"no such window: $name"}}
+    let base=named.get(upper(name)) ?? {fail Problem {message:"no such window: $name"}}
+    let parent=qWindowResolve(base,named,depth+1)?
+    if spec.ts[1].key=="PARTITION" {fail Problem {message:"cannot override PARTITION clause of window: $name"}}
+    let nesting:u64=0
+    for tok in parent.ts {
+        if tok.key=="(" {nesting+=1;continue}
+        if tok.key==")" {if nesting>0 {nesting-=1};continue}
+        if nesting!=0 {continue}
+        if tok.key=="ORDER" && spec.ts[1].key=="ORDER" {fail Problem {message:"cannot override ORDER BY clause of window: $name"}}
+        if tok.key=="ROWS" || tok.key=="RANGE" || tok.key=="GROUPS" {
+            fail Problem {message:"cannot override frame specification of window: $name"}
+        }
+    }
+    let result=Cursor {sql:spec.sql.clone(),ts:[]}
+    for j in 0..parent.ts.len()-1 {result.ts.push(parent.ts[j].clone())}
+    for j in 1..spec.ts.len() {result.ts.push(spec.ts[j].clone())}
+    result
+}
+fn windowCallArity(op:str,name:str,n:u64,pos:i64) -> bool fails {Problem} {
+    if op=="ROW_NUMBER" || op=="RANK" || op=="DENSE_RANK" || op=="CUME_DIST" || op=="PERCENT_RANK" { n==0 }
+        else if op=="FIRST_VALUE" || op=="LAST_VALUE" || op=="NTILE" { n==1 }
+        else if op=="LAG" || op=="LEAD" { n>=1 && n<=3 }
+        else if op=="NTH_VALUE" { n==2 }
+        else {
+            let _=scalarArity(op,name,n,pos)?
+            fail Problem {message:"$name() may not be used as a window function",pos}
+        }
+}
+fn qWindowBuiltin(k:str) -> bool {
+    k=="ROW_NUMBER" || k=="RANK" || k=="DENSE_RANK" || k=="CUME_DIST" ||
+    k=="PERCENT_RANK" || k=="FIRST_VALUE" || k=="LAST_VALUE" ||
+    k=="NTILE" || k=="LAG" || k=="LEAD" || k=="NTH_VALUE"
+}
+fn qWindowMisuse(tok:Token) -> Problem {
+    Problem {message:"misuse of window function ${tok.value}()",pos:tok.start.to_i64()}
+}
+// Window slots are populated after grouping and before final ordering.
+// Check their original positions before rewriting calls as hidden columns.
+fn qWindowPlacement(c:Cursor,t:Table) fails {Problem} {
+    let aliases=Map.new<str,str>()
+    let ordinals=Map.new<u64,Token>()
+    let depth:u64=0
+    let blocked:u64=0
+    let position:u64=1
+    let clause="SELECT"
+    let grouped=false
+    let stop=c.ts.len()-1
+    for i in c.at..stop {
+        let tok=c.ts[i]
+        let k=tok.key
+        if k=="(" {depth+=1;continue}
+        if k==")" {if depth>0 {depth-=1};continue}
+        if depth==0 {
+            if k=="WHERE" || k=="GROUP" || k=="HAVING" || k=="ORDER" || k=="LIMIT" {clause=k.clone()}
+            if k=="GROUP" {grouped=true}
+            if clause=="SELECT" && k=="," {position+=1}
+            if clause=="SELECT" && k=="AS" && i+1<stop && (ordinals.get(position) ?? Token {}).tag!=0 {
+                let name=c.ts[i+1].value
+                aliases.insert(upper(name),name.clone())
+            }
+            if clause=="GROUP" && tok.tag==4 && i>0 && (c.ts[i-1].key=="BY" || c.ts[i-1].key==",") && (i+1==stop || precedence(c.ts[i+1].key)==0) {
+                let n=std.num.parse_u64(tok.value) ?? 0
+                let original=ordinals.get(n) ?? Token {}
+                if original.tag!=0 {fail qWindowMisuse(original)}
+            }
+        }
+        let restricted=clause!="SELECT" && clause!="ORDER"
+        if restricted && (clause!="HAVING" || grouped) && (tok.tag==1 || tok.tag==3) && c.ts[i+1].key!="." && c.ts[i+1].key!="(" {
+            let alias=aliases.get(upper(tok.value)) ?? ""
+            if alias!="" && qVisible(t,alias)==t.cols.len() {fail Problem {message:"misuse of aliased window function $alias"}}
+        }
+        if c.ts[i+1].key!="(" || (tok.tag!=1 && tok.tag!=3) {continue}
+        let op=upper(tok.value)
+        let builtin=qWindowBuiltin(op)
+        if !builtin && !aggregation(op) && k!="OVER" {continue}
+        let end=qClose(c,i+1)?
+        if k=="OVER" {blocked=std.num.max(blocked,end);continue}
+        let tail=end
+        if end+2<stop && c.ts[end+1].key=="FILTER" && c.ts[end+2].key=="(" {tail=qClose(c,end+2)?}
+        if c.ts[tail+1].key!="OVER" {
+            if builtin {
+                let call=qSlice(c,i,end+1)
+                let _=qWindowCall(mut call,t)?
+                fail qWindowMisuse(tok)
+            }
+            if depth==0 && clause=="SELECT" {grouped=true}
+            if op!="MIN" && op!="MAX" {blocked=std.num.max(blocked,tail)}
+            continue
+        }
+        if i<blocked || restricted {fail qWindowMisuse(tok)}
+        if tail+2>=stop {continue}
+        let last=if c.ts[tail+2].key=="(" {qClose(c,tail+2)?} else {tail+2}
+        blocked=std.num.max(blocked,last)
+        if clause=="SELECT" {
+            ordinals.insert(position,tok.clone())
+            if last+1<stop && (c.ts[last+1].tag==1 || c.ts[last+1].tag==3) && c.ts[last+1].key!="AS" && !qReserved(c.ts[last+1].key) && precedence(c.ts[last+1].key)==0 {
+                let name=c.ts[last+1].value
+                aliases.insert(upper(name),name.clone())
+            }
+        }
+    }
+}
+fn qWindows(mut c:Cursor,mut t:Table,s:Session,mut plan:QPlan) fails {Problem} {
+    let triggered=false
+    for tok in c.ts { if tok.key=="OVER" || tok.key=="WINDOW" || qWindowBuiltin(tok.key) { triggered=true; break } }
+    if !triggered { return }
+    qWindowPlacement(c,t)?
+    let named=Map.new<str,Cursor>()
+    let def=qWindowDefinitions(c,mut named)?
+    let out:Vec<Token> = []
+    loop (i:u64=c.at) {
+        if i>=c.ts.len() { break }
+        if def.1>0 && i==def.0 { continue(def.1) }
+        if i+2<c.ts.len() && (c.ts[i].tag==1 || c.ts[i].tag==3) && c.ts[i+1].key=="(" {
+            let end=qClose(c,i+1)?
+            if end+2<c.ts.len() && c.ts[end+1].key=="FILTER" && c.ts[end+2].key=="(" { end=qClose(c,end+2)? }
+            if c.ts[end+1].key=="OVER" {
+                let call=qSlice(c,i,end+1)
+                let w=QWindow {slot:t.cols.len(),call:qWindowCall(mut call,t)?}
+                if !w.call.order.is_empty() {fail Problem {message:"ORDER BY may not be used with non-aggregate ${c.ts[i].value}()",pos:c.ts[i].start.to_i64()}}
+                if w.call.distinct {fail Problem {message:"DISTINCT is not supported for window functions"}}
+                let at=end+2
+                if c.ts[at].key=="(" {
+                    end=qClose(c,at)?
+                    let spec=qWindowResolve(qSlice(c,at+1,end),named,0)?
+                    qWindowSpec(mut spec,t,s,mut w)?
+                } else {
+                    let name=c.ts[at].value
+                    let parent=named.get(upper(name)) ?? {fail Problem {message:"no such window: $name"}}
+                    let spec=qWindowResolve(parent,named,0)?
+                    qWindowSpec(mut spec,t,s,mut w)?
+                    end=at
+                }
+                for arg in w.call.args { if qAggregate(arg) { plan.combine=true } }
+                for filter in w.call.filter {if qAggregate(filter) {plan.combine=true}}
+                for sort in w.sorts { if qAggregate(sort.expr) { plan.combine=true } }
+                let start=c.ts[i].start
+                let stop=c.ts[end].end
+                qHidden(mut out,mut t,c.sql[start..stop].clone(),start,stop)
+                plan.windows.push(w)
+                continue(end+1)
+            }
+        }
+        out.push(c.ts[i].clone())
+        continue(i+1)
+    }
+    c.at=0
+    c.ts=out
+}

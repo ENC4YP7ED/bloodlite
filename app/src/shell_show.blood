@@ -1,0 +1,132 @@
+namespace bloodlite
+
+// The mounted host can append the original argv spelling after a NUL.
+// Keep the canonical path for SQL and filesystem operations. Existing
+// single-path callers continue to supply only that canonical path.
+fn shellPaths(path:[u8],mounted:bool,mut eng:Engine) {
+    let stop=path.len()
+    if mounted {
+        for i in 0..path.len() {if path[i]==0 {stop=i;break}}
+    }
+    eng.mainPath=std.text.from_utf8_slice(path[0..stop]) ?? ""
+    if stop<path.len() {eng.displayPath=std.text.from_utf8_slice(path[stop+1..path.len()]) ?? ""}
+}
+
+// Dot commands split unquoted words on whitespace. Only double quotes
+// enable backslash escapes. Each argument can contain SQL punctuation.
+fn shellControlArgs(sql:str) -> Vec<str> {
+    let i:u64=0
+    while i<sql.len() && sql.byte(i)>32 {i+=1}
+    let args:Vec<str> = []
+    while i<sql.len() {
+        if sql.byte(i)<=32 {i+=1;continue}
+        let value=shellTextArg(sql,mut i)
+        args.push(std.text.from_utf8_lossy(value.view_of()))
+    }
+    args
+}
+fn shellSettingText(s:str,mut out:std.bytes.Bytes) {
+    out.push_byte(34)
+    for i in 0..s.len() {
+        let c=s.byte(i)
+        if c==9 {out.push_str("\\t")}
+        else if c==10 {out.push_str("\\n")}
+        else if c==12 {out.push_str("\\f")}
+        else if c==13 {out.push_str("\\r")}
+        else if c<32 || c==127 {
+            out.push_byte(92)
+            out.push_byte(48+c/64)
+            out.push_byte(48+c/8%8)
+            out.push_byte(48+c%8)
+        } else {
+            if c==34 || c==92 {out.push_byte(92)}
+            out.push_byte(c)
+        }
+    }
+    out.push_str("\"\n")
+}
+fn shellColumnSep(m:i64,cfg:ShellConfig) -> str {
+    if cfg.customSep || !cfg.separator.is_empty() {return cfg.separator.clone()}
+    if m==1 || m==3 {return ","}
+    if m==4 {return "\t"}
+    if m==9 {return ": "}
+    if m==12 {return "\u{1f}"}
+    if m==14 {return " "}
+    "|"
+}
+fn shellRowSep(m:i64,cfg:ShellConfig) -> str {
+    if cfg.customEnd || !cfg.lineEnd.is_empty() {return cfg.lineEnd.clone()}
+    if m==1 {return "\r\n"}
+    if m==12 {return "\u{1e}"}
+    "\n"
+}
+fn shellNullText(m:i64,cfg:ShellConfig) -> str {
+    if !cfg.customNull && cfg.nullValue.is_empty() {
+        if m==2 {return "null"}
+        if m==11 {return "NULL"}
+    }
+    shellNull(m,cfg)
+}
+
+// Formats which do not consume separators keep the previous pair for
+// introspection. Formats with a native delimiter choose a new pair.
+fn shellSwitchMode(m:i64,mut eng:Engine) {
+    if m==2 || (m>=5 && m<=8) || m==10 || m==11 || m==13 || m==15 {
+        let col=shellColumnSep(eng.opt.mode,eng.shell)
+        let row=shellRowSep(eng.opt.mode,eng.shell)
+        eng.shell.separator=col
+        eng.shell.lineEnd=row
+        eng.shell.customSep=true
+        eng.shell.customEnd=true
+    } else {
+        eng.shell.separator="";eng.shell.lineEnd=""
+        eng.shell.customSep=false;eng.shell.customEnd=false
+    }
+    if m==15 {
+        let nullName=shellNullText(eng.opt.mode,eng.shell)
+        eng.shell.nullValue=nullName;eng.shell.customNull=true
+    } else {eng.shell.nullValue="";eng.shell.customNull=false}
+    eng.shell.insertTable="tab"
+    eng.opt.mode=m
+}
+
+fn showShell(sql:str,mut eng:Engine) {
+    if !shellControlArgs(sql).is_empty() {shellDotError("Usage: .show\n",mut eng);return}
+    let modes=["list","csv","json","quote","tabs","column","box","markdown","table","line","html","insert","ascii","qbox","tcl","off"]
+    let m=eng.opt.mode
+    let mode=if m>=0 && m.to_u64()<modes.len() {modes[m.to_u64()].clone()} else {"list"}
+    let header=if !shellHeader(eng.opt,eng.shell) {"off"} else if eng.opt.headers==1 && eng.shell.customHeader {"on"} else {"always"}
+    let file=if eng.memoryOnly || eng.mainPath.is_empty() {":memory:"} else if !eng.displayPath.is_empty() {eng.displayPath.clone()} else {eng.mainPath.clone()}
+    let echo=if eng.echo {"on"} else {"off"}
+    let sink=if eng.outputMount==std.u64.MAX {"stderr"} else if eng.outputMount>0 && eng.outputMount<=eng.mounts.len() {eng.mounts[eng.outputMount-1].path.clone()} else {"stdout"}
+    let explain=if eng.rawPlan {"off"} else {"auto"}
+    let nullName=shellNullText(m,eng.shell)
+    let col=shellColumnSep(m,eng.shell)
+    let row=shellRowSep(m,eng.shell)
+    eng.out.push_str("        echo: $echo\n         eqp: off\n     explain: $explain\n     headers: $header\n        mode: $mode\n   nullvalue: ")
+    shellSettingText(nullName,mut eng.out)
+    eng.out.push_str("      output: $sink\ncolseparator: ")
+    shellSettingText(col,mut eng.out)
+    eng.out.push_str("rowseparator: ")
+    shellSettingText(row,mut eng.out)
+    eng.out.push_str("       stats: off\n       width: ")
+    for w in eng.shell.widths {eng.out.push_str("$w ")}
+    eng.out.push_str("\n    filename: $file\n")
+}
+
+fn shellWidthArgs(args:Vec<str>,mut cfg:ShellConfig) {
+    cfg.widths.clear()
+    for arg in args {
+        let i:u64=0
+        while i<arg.len() && radixWhitespace(arg.byte(i)) {i+=1}
+        let negative=ch(arg,i)==45
+        if negative || ch(arg,i)==43 {i+=1}
+        let n:i64=0
+        while i<arg.len() && digit(arg.byte(i)) {
+            n=n*10+arg.byte(i).to_i64()-48
+            if n>10000 {n=10000;break}
+            i+=1
+        }
+        cfg.widths.push(if negative {-n} else {n})
+    }
+}

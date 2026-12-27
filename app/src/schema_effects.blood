@@ -1,0 +1,129 @@
+namespace bloodlite
+
+// A preceding column rename can leave root page zero in a one-byte
+// integer. Both RENAME COLUMN and DROP COLUMN first normalize those
+// catalog rows. Only the rename then restores the legacy encoding.
+fn normalizeColumnEdit(old:Database,mut db:Database) -> bool {
+    if db.cookie==old.cookie || db.tables.len()!=old.tables.len() ||
+       db.objects.len()!=old.objects.len() || old.objects.is_empty() {return false}
+    let needed=false
+    for o in old.objects {if o.root==0 && o.legacy {needed=true;break}}
+    if !needed {return false}
+    let drop=false
+    let renamed=false
+    for i in 0..old.tables.len() {
+        let a=old.tables[i]
+        let b=db.tables[i]
+        if a.name!=b.name || a.root!=b.root || a.seq!=b.seq {return false}
+        if a.cols.len()!=b.cols.len() {
+            if drop || a.cols.len()!=b.cols.len()+1 {return false}
+            drop=true
+            continue
+        }
+        for j in 0..a.cols.len() {if a.cols[j].name!=b.cols[j].name {renamed=true;break}}
+    }
+    if drop {
+        for obj in mut db.objects {if obj.root==0 {obj.legacy=false}}
+    }
+    drop || renamed
+}
+
+// Replay the temporary compact encoding on a detached leaf. This can
+// move a view or trigger into an earlier free block, even for equal names.
+fn normalizeCatalogPage(old:Database,db:Database,prior:[u8],mut staged:std.bytes.Bytes) -> bool fails {std.Malformed,std.NotFound} {
+    if prior[100]!=13 || spillCatalogPresent(prior,db.pageSize)? {return false}
+    let rows=catalog(old).rows
+    for row in mut rows {if row.cells[3].num==0 {row.legacy=false}}
+    let width=db.pageSize
+    let normalized=std.bytes.Bytes.zeroed(width)
+    if emit_page(db.encoding,width,mut normalized,0,100,rows,[],[])!="" || normalized.len()!=width || normalized.byte(100)!=13 {return false}
+    edit_leaf(prior[0..width],normalized.view_of(),mut staged,100,[],[],[],db.clearMode!=0)?
+}
+
+// An UPDATE can enter or leave a partial index and DELETE can visit
+// one index cell at a time. Replay membership changes in rowid order.
+// Even when every key leaves, the unused directory retains that order.
+fn partialMembership(old:[u8],packed:[u8],mut page:std.bytes.Bytes,encoding:u64,
+                     obj:SchemaObject,a:Table,b:Table,wipe:bool,edits:Vec<(i64,i64)>,rewrite:bool) -> bool fails {std.Malformed,std.NotFound} {
+    if a.without || b.without || obj.predicate.is_empty() || old[0]!=10 || packed[0]!=10 {return false}
+    let state=PageEdit {wipe,entries:[],free:[],top:contentTop(old,0),fragments:old[7].to_u64(),h:0}
+    let wanted:Vec<PageCell> = []
+    let blocks:Vec<FreeBlock> = []
+    if inspect_leaf(old,0,mut state.entries,mut state.free)?!="" ||
+       inspect_leaf(packed,0,mut wanted,mut blocks)?!="" ||
+       state.entries.len()!=a.rows.len() || wanted.len()!=b.rows.len() {return false}
+    for c in state.entries {if c.spilled {return false}}
+    for c in wanted {if c.spilled {return false}}
+    let left=storageSorted(encoding,obj,a)
+    let right=storageSorted(encoding,obj,b)
+    let keys:Vec<i64> = []
+    let events:Vec<(i64,i64)> = []
+    let i:u64=0
+    let j:u64=0
+    while i<left.len() || j<right.len() {
+        let rank=(i+j).to_i64()
+        if j==right.len() || (i<left.len() && storageCompare(encoding,obj,a.rows[left[i]],b.rows[right[j]])<=0) {
+            keys.push(rank)
+            state.entries[i].key=rank
+            events.push((a.rows[left[i]].id,i.to_i64()))
+            i+=1
+        } else {
+            wanted[j].key=rank
+            events.push((b.rows[right[j]].id,-1-j.to_i64()))
+            j+=1
+        }
+    }
+    // Pair each old and new identity by operation position. Unselected
+    // cells stay in the directory and are checked against the packed leaf.
+    if !edits.is_empty() {
+        let prior=Map.new<i64,i64>()
+        let after=Map.new<i64,i64>()
+        for p in 0..edits.len() {
+            prior.insert(edits[p].0,p.to_i64())
+            after.insert(edits[p].1,p.to_i64())
+        }
+        let ordered:Vec<(i64,i64)> = []
+        for event in events {
+            let rank=if event.1>=0 {prior.get(event.0) ?? -1} else {after.get(event.0) ?? -1}
+            if rank>=0 {ordered.push((rank,event.1))}
+        }
+        events=ordered
+    }
+    events.sort_by {x,y=>if x.0!=y.0 {x.0.cmp(y.0)} else {y.1.cmp(x.1)}}
+    let membershipChanged=false
+    page.push_bytes(old)
+    let k:u64=0
+    while k<events.len() {
+        let row=events[k].0
+        let remove=events[k].1>=0
+        let add= !remove || (k+1<events.len() && events[k+1].0==row)
+        if !remove || !add {membershipChanged=true}
+        if remove {
+            let at=locate_cell(state.entries,keys[events[k].1.to_u64()])
+            if at>=state.entries.len() {return false}
+            k+=1
+            if add && !rewrite {
+                let src=state.entries[at]
+                let dest=wanted[(-1-events[k].1).to_u64()]
+                if src.size==dest.size && std.bytes.eq(page.view_range(src.pos,src.pos+src.size),packed[dest.pos..dest.pos+dest.size]) {
+                    k+=1
+                    continue
+                }
+            }
+            if !free_cell(mut page,mut state,at)? {return false}
+        }
+        if add {
+            if events[k].1>=0 || !add_cell(mut page,mut state,packed,wanted[(-1-events[k].1).to_u64()])? {return false}
+            k+=1
+        }
+    }
+    if !membershipChanged && edits.is_empty() {return false}
+    let actual:Vec<PageCell> = []
+    if inspect_leaf(page,0,mut actual,mut blocks)?!="" || actual.len()!=wanted.len() {return false}
+    for n in 0..actual.len() {
+        let x=actual[n]
+        let y=wanted[n]
+        if x.size!=y.size || !std.bytes.eq(page.view_range(x.pos,x.pos+x.size),packed[y.pos..y.pos+y.size]) {return false}
+    }
+    true
+}

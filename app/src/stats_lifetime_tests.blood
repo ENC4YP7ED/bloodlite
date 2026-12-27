@@ -1,0 +1,18 @@
+namespace bloodlite
+
+test "manual statistics edits take effect only after reload" {
+    let eng=Engine {data:std.bytes.Bytes.new(),snapshot:std.bytes.Bytes.new()}
+    let sql="create table t(a,b,c);create index ta on t(a);create index tb on t(b);analyze;insert into sqlite_stat1 values('t','ta','1000 1'),('t','tb','1000 900');explain query plan select * from t where a=1 and b=1;analyze sqlite_schema;explain query plan select * from t where a=1 and b=1;"
+    assert runScript(sql,mut eng)==0
+    assert eng.out.to_str()?=="QUERY PLAN\n`--SEARCH t USING INDEX tb (b=?)\nQUERY PLAN\n`--SEARCH t USING INDEX ta (a=?)\n"
+}
+
+test "reload preserves the table estimate independently of rolled back stat rows" {
+    let eng=Engine {data:std.bytes.Bytes.new(),snapshot:std.bytes.Bytes.new()}
+    let sql="create table t(a);analyze;begin;insert into sqlite_stat1 values('t',null,'50000');analyze sqlite_schema;rollback;select count(*) from sqlite_stat1;"
+    assert runScript(sql,mut eng)==0
+    assert eng.out.to_str()?=="0\n"
+    let stats=qsRead(eng.db,"t")
+    assert stats.len()==1
+    assert stats[0].counts[0]==qProbeCost(50000)
+}

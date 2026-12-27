@@ -1,0 +1,83 @@
+namespace bloodlite
+
+// A single equality fixes a key for every returned row. Multiple IN
+// candidates, ORs and IS TRUE/FALSE do not establish that property.
+fn qFixedIndexKey(t:Table,e:Expr,obj:SchemaObject,k:u64)->bool {
+    if e.op=="AND" {return qFixedIndexKey(t,e.args[0],obj,k) || qFixedIndexKey(t,e.args[1],obj,k)}
+    if e.op=="ISNULL" {return qIndexKey(e.args[0],obj,k)}
+    if e.args.len()!=2 || (e.op!="=" && e.op!="==" && e.op!="IS" && e.op!="IN") {return false}
+    if e.op=="IS" && e.args[1].boolean {return false}
+    if e.op=="IN" && e.args[0].op!="COL" {return false}
+    if e.args[0].op!="" && e.args[1].op!="" {return false}
+    qsBounds(t,e,obj,k).eq
+}
+struct QIndexOrder {
+    prefix:u64=0,reverse:bool=false,oriented:bool=false
+    nullColumn:u64=std.u64.MAX,nullFirst:bool=false
+}
+// Determine direction from the first nonconstant requested key. Reversing
+// a scan reverses every suffix key too, including the implicit rowid.
+fn qIndexOrder(t:Table,obj:SchemaObject,filters:Expr,sorts:Vec<QSort>)->QIndexOrder {
+    let order=QIndexOrder {}
+    let multi=false
+    for k in 0..obj.columns.len()+1 {
+        if order.prefix>=sorts.len() {break}
+        let term=sorts[order.prefix]
+        let tail=k==obj.columns.len()
+        let fixed=!tail && qFixedIndexKey(t,filters,obj,k)
+        if tail {
+            if !qePrimary(t,term.expr) {break}
+        } else {
+            let seq=if k<obj.collations.len() && obj.collations[k]!="" {obj.collations[k].clone()} else {"BINARY"}
+            let collate=if term.collate=="" {"BINARY"} else {term.collate.clone()}
+            if term.expr.op!="COL" || term.expr.index!=obj.columns[k] || !same(seq,collate) {
+                if fixed {continue}
+                // Multiple equality probes can use the order within each
+                // run, but the runs still need a final global sort.
+                if !order.oriented && qsProbes(filters,obj.columns[k])>1 && qsBounds(t,filters,obj,k).eq {
+                    multi=true
+                    continue
+                }
+                break
+            }
+        }
+        if !fixed {
+            let reverse=term.desc!=(k<obj.descending.len() && obj.descending[k])
+            if order.oriented && reverse!=order.reverse {break}
+            // Only the leading variable key can be split into NULL and
+            // non-NULL runs without disrupting the preceding order.
+            if !tail && term.nulls!=0 && (term.nulls==1)==term.desc {
+                if order.oriented {break}
+                order.nullColumn=obj.columns[k]
+                order.nullFirst=term.nulls==1
+            }
+            order.reverse=reverse
+            order.oriented=true
+        }
+        if multi {if order.oriented {break};continue}
+        order.prefix+=1
+    }
+    order
+}
+fn qUsesIndexOrder(mut t:Table,db:Database,p:QPlan)->bool {
+    if p.index>=db.objects.len() || p.sorts.is_empty() || p.combine || !p.windows.is_empty() ||
+       t.without || t.name=="" || p.routes.len()>1 {return false}
+    let obj=db.objects[p.index]
+    if obj.kind!="index" || derivedIndex(obj) || obj.columns.is_empty() || obj.predicate!="" {return false}
+    for col in obj.columns {if col>=t.cols.len() {return false}}
+    let order=qIndexOrder(t,obj,p.filters,p.sorts)
+    if order.prefix!=p.sorts.len() {return false}
+    if order.oriented && !p.routes.is_empty() && order.reverse!=p.routes[0].reverse {return false}
+    if order.nullColumn<t.cols.len() {
+        let first:Vec<Row> = []
+        let last:Vec<Row> = []
+        while !t.rows.is_empty() {
+            let r=t.rows.pop() ?? emptyRow()
+            if (r.cells[order.nullColumn].kind==0)==order.nullFirst {first.push(r)}
+            else {last.push(r)}
+        }
+        while !first.is_empty() {t.rows.push(first.pop() ?? emptyRow())}
+        while !last.is_empty() {t.rows.push(last.pop() ?? emptyRow())}
+    }
+    true
+}

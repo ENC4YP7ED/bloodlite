@@ -1,0 +1,244 @@
+namespace bloodlite
+
+// Changed indexes need a packed record and a register for each key field.
+// Their positions in the full index list still determine cursor numbers.
+struct BCChange {
+    update:bool, policy:str, changed:Vec<bool>, sets:Vec<Expr>
+    rekey:bool, rowid:Expr, replaceUnique:bool=false
+    indexes:Vec<u64> = [], registers:Vec<i64> = [], key:u64
+    record:i64=1, old:i64=2, fresh:i64=2, spool:i64=1, finishSeek:bool=false
+    result:BCInsertInput=BCInsertInput {}, outCursor:i64=0, outBase:i64=0
+}
+fn bcChangePlan(mut b:BCProgram,t:Table,db:Database,mut plan:BCChange) fails {Problem} {
+    for k in 0..db.objects.len() {
+        let i=db.objects.len()-k-1
+        let obj=db.objects[i]
+        if !same(obj.tbl,t.name) {continue}
+        if obj.kind=="trigger" && bcNeedsTrigger(obj,t,if plan.update {"UPDATE"} else {"DELETE"},plan.changed,plan.rekey,plan.policy)? {fail bcUnsupported()}
+        if obj.kind!="index" {continue}
+        if obj.columns.is_empty() {fail bcUnsupported()}
+        plan.indexes.push(i)
+        let active=plan.rekey || bcIndexChanged(t,obj,plan.changed)?
+        if plan.update && active && obj.unique && (plan.policy=="REPLACE" || (plan.policy=="" && obj.policy=="REPLACE")) {plan.replaceUnique=true}
+        let reg:i64=if !plan.update {1} else if active {bcAlloc(mut b,obj.columns.len().to_i64()+2)} else {0}
+        plan.registers.push(reg)
+    }
+    plan.spool=plan.indexes.len().to_i64()+1
+    plan.outCursor=plan.spool+(if plan.update {2} else {1})
+    plan.record=bcAlloc(mut b,1)
+    if plan.update {
+        plan.old=bcAlloc(mut b,t.cols.len().to_i64()+1)
+        if !plan.result.result.is_empty() {plan.fresh=bcAlloc(mut b,t.cols.len().to_i64()+1)}
+        else if plan.rekey {
+            let _=bcAlloc(mut b,1)
+            plan.fresh=plan.old+1
+        } else {plan.fresh=plan.old}
+    }
+}
+fn bcChangeOpen(mut b:BCProgram,t:Table,db:Database,plan:BCChange,skip:i64,once:bool) {
+    let mark=b.ops.len()
+    for j in 0..plan.indexes.len() {
+        let cursor=j.to_i64()+1
+        if (plan.registers[j]==0 && !plan.replaceUnique) || cursor==skip {continue}
+        if mark==b.ops.len() && once {bcEmit(mut b,"Once",0,0,0)}
+        let obj=db.objects[plan.indexes[j]]
+        bcIndexOpen(mut b,t,obj,cursor,true,if plan.update {0} else {8})
+    }
+    if once && b.ops.len()>mark {
+        let next=bcHere(b)
+        b.ops[mark].p2=next
+    }
+}
+// When the scan key itself changes, collect rowids before the first write.
+// RETURNING also needs a second pass for multi-row changes.
+fn bcChangeScan(mut b:BCProgram,t:Table,db:Database,mut plan:BCChange,filter:Expr,path:BCPath) -> BCScan fails {Problem} {
+    let result=!plan.result.result.is_empty()
+    let detached=(result || plan.rekey || plan.replaceUnique) && !path.point
+    let staged=detached || (plan.update && !path.point && path.cursor>0 && plan.registers[(path.cursor-1).to_u64()]!=0)
+    if plan.update {
+        bcEmit(mut b,"Null",0,plan.record,plan.old)
+        bcEmit(mut b,if staged {"OpenEphemeral"} else {"Noop"},plan.spool,0,plan.record)
+    } else {bcEmit(mut b,"Null",0,plan.record,0)}
+    let scan=if path.cursor==0 {bcScanStart(mut b,t,filter,!detached)?} else {
+        let obj=db.objects[plan.indexes[(path.cursor-1).to_u64()]]
+        let cursor=if detached {plan.outCursor-1} else {path.cursor}
+        if detached {plan.outCursor+=1}
+        bcIndexStart(mut b,t,obj,path,cursor,!detached,result || plan.rekey || plan.replaceUnique,plan.update)?
+    }
+    if detached && !scan.cover {
+        let width=b.width
+        b.ops[scan.open].p4="$width"
+    }
+    if plan.update && !plan.rekey && path.cursor>0 && !scan.cover {
+        plan.finishSeek=true
+        for j in 0..t.cols.len() {
+            if !plan.changed[j] && !t.cols[j].pk {plan.finishSeek=false;break}
+        }
+    }
+    if !plan.update {plan.old=bcAlloc(mut b,1)}
+    if detached && path.cursor>0 {bcEmit(mut b,"IdxRowid",scan.cursor,plan.old,0)}
+    else {bcEmit(mut b,"Rowid",0,plan.old,0)}
+    if !staged {
+        if scan.point && plan.update {
+            let miss=bcHere(b)
+            for k in scan.open..b.ops.len() {if b.ops[k].p2<0 {b.ops[k].p2=miss}}
+        }
+        bcChangeOpen(mut b,t,db,plan,path.cursor,!scan.point)
+        if plan.update {bcEmit(mut b,"IsNull",plan.old,-1,0)}
+        return scan
+    }
+    if plan.update {bcEmit(mut b,"Insert",plan.spool,plan.record,plan.old)}
+    else {bcEmit(mut b,"RowSetAdd",plan.record,plan.old,0)}
+    bcScanClose(mut b,scan)
+    let start=b.ops.len()
+    b.ops.push(BCOp {name:"OpenWrite",p2:t.root.to_i64(),p4:"${t.cols.len()}"})
+    bcChangeOpen(mut b,t,db,plan,0,false)
+    if plan.update {
+        plan.record=bcAlloc(mut b,1)
+        bcEmit(mut b,"Rewind",plan.spool,-1,0)
+        let head=bcHere(b)
+        bcEmit(mut b,"Rowid",plan.spool,plan.old,0)
+        bcEmit(mut b,"NotExists",0,-2,plan.old)
+        return BCScan {open:start,start,point:false,first:head,plain:false,cursor:plan.spool}
+    }
+    let head=bcHere(b)
+    bcEmit(mut b,"RowSetRead",plan.record,-1,plan.old)
+    b.ops.push(BCOp {name:"NotExists",p2:-2,p3:plan.old,p4:"1"})
+    BCScan {open:start,start,point:false,first:head,plain:false,rowset:true}
+}
+fn bcOldColumns(mut b:BCProgram,t:Table,id:i64) {
+    for j in 0..t.cols.len() {
+        let dest=id+1+j.to_i64()
+        if t.cols[j].pk {bcEmit(mut b,"Rowid",0,dest,0)}
+        else {bcEmit(mut b,"Column",0,j.to_i64(),dest)}
+    }
+}
+fn bcChangedColumns(mut b:BCProgram,t:Table,plan:BCChange) fails {Problem} {
+    let base=plan.fresh+1
+    for j in 0..t.cols.len() {
+        let col=t.cols[j]
+        let dest=base+j.to_i64()
+        if col.pk {bcEmit(mut b,"Null",0,dest,0)}
+        else if plan.changed[j] {bcInsertExpr(mut b,plan.sets[j],t,dest)?}
+        else {bcEmit(mut b,"Column",0,j.to_i64(),dest)}
+    }
+    for j in 0..t.cols.len() {
+        let col=t.cols[j]
+        if !plan.changed[j] || !col.required {continue}
+        let mode=bcConflictMode(if plan.policy=="" {col.policy.clone()} else {plan.policy.clone()})
+        let dest=base+j.to_i64()
+        if mode==4 {bcEmit(mut b,"IsNull",dest,-2,0)}
+        else if mode==5 {fail bcUnsupported()}
+        else {b.ops.push(BCOp {name:"HaltIfNull",p1:1299,p2:mode,p3:dest,p4:"${t.name}.${col.name}",p5:1})}
+    }
+}
+fn bcChangedUnique(mut b:BCProgram,t:Table,db:Database,obj:SchemaObject,plan:BCChange,cursor:i64,reg:i64,mut space:BCKeyScratch) fails {Problem} {
+    let mode=bcConflictMode(if plan.policy=="" {obj.policy.clone()} else {plan.policy.clone()})
+    let temp=bcTemp(mut b)
+    let mark=b.ops.len()
+    let end=bcHere(b)+4
+    b.ops.push(BCOp {name:"NoConflict",p1:cursor,p2:end,p3:reg+1,p4:"${obj.columns.len()}"})
+    bcEmit(mut b,"IdxRowid",cursor,temp,0)
+    b.ops.push(BCOp {name:"Eq",p1:temp,p2:end,p3:plan.old,p5:144})
+    if mode==4 {bcEmit(mut b,"Goto",0,-2,0)}
+    else if mode==5 {
+        // With REPLACE, a conflicting row can own entries in indexes
+        // untouched by SET. Remove those before deleting the row.
+        b.ops.push(BCOp {name:"NotExists",p3:temp,p4:"1"})
+        bcDropKeys(mut b,t,db,plan.indexes,plan.key,cursor,mut space)?
+        b.ops.push(BCOp {name:"Delete",p4:t.name.clone()})
+        bcEmit(mut b,"Delete",cursor,0,0)
+        let next=bcHere(b)
+        b.ops[mark].p2=next
+        b.ops[mark+2].p2=next
+        b.ops[mark+3].p2=next
+    }
+    else {b.ops.push(BCOp {name:"Halt",p1:if obj.origin=="pk" {1555} else {2067},p2:mode,p4:keyError(obj,t),p5:2})}
+    b.free.push(temp)
+}
+fn bcChangedRecord(mut b:BCProgram,t:Table,db:Database,plan:BCChange,mut space:BCKeyScratch) fails {Problem} {
+    let base=plan.fresh+1
+    let n=t.cols.len().to_i64()
+    let affinity=if t.strict {""} else {bcRecordAffinity(t)}
+    if t.strict {b.ops.push(BCOp {name:"TypeCheck",p1:base,p2:n,p4:t.name.clone()})}
+    let writes:Vec<BCOp> = []
+    for j in 0..plan.indexes.len() {
+        let reg=plan.registers[j]
+        if reg==0 {continue}
+        if affinity!="" {
+            b.ops.push(BCOp {name:"Affinity",p1:base,p2:affinity.len().to_i64(),p4:affinity.clone(),p5:1})
+            affinity=""
+        }
+        let obj=db.objects[plan.indexes[j]]
+        let cursor=j.to_i64()+1
+        let width=obj.columns.len().to_i64()
+        let mark=bcPartialStart(mut b,t,obj,plan.fresh,0,reg)?
+        for k in 0..obj.columns.len() {
+            bcIndexField(mut b,t,obj,obj.columns[k],plan.fresh,0,reg+1+k.to_i64())?
+        }
+        bcEmit(mut b,"IntCopy",plan.fresh,reg+1+width,0)
+        bcEmit(mut b,"MakeRecord",reg+1,width+1,reg)
+        if obj.unique {bcChangedUnique(mut b,t,db,obj,plan,cursor,reg,mut space)?}
+        bcPartialEnd(mut b,mark)
+        if derivedIndex(obj) {writes.push(BCOp {name:"IsNull",p1:reg,p2:-4})}
+        let count=if bcExtraKey(t,obj) {width+1} else {width}
+        writes.push(BCOp {name:"IdxInsert",p1:cursor,p2:reg,p3:reg+1,p4:"$count"})
+    }
+    b.ops.push(BCOp {name:"MakeRecord",p1:base,p2:n,p3:plan.record,p4:affinity})
+    if plan.rekey || plan.replaceUnique {bcEmit(mut b,"NotExists",0,-2,plan.old)}
+    space.active=plan.registers.clone()
+    bcDropKeys(mut b,t,db,plan.indexes,plan.key,0,mut space)?
+    if plan.rekey {bcEmit(mut b,"Delete",0,0,0)}
+    else if plan.finishSeek {bcEmit(mut b,"FinishSeek",0,0,0)}
+    bcIndexPut(mut b,writes)
+}
+fn bcWriteChange(mut b:BCProgram,t:Table,db:Database,mut plan:BCChange,scan:BCScan) fails {Problem} {
+    let result=!plan.result.result.is_empty()
+    let output=plan.fresh
+    if plan.rekey {
+        bcInsertExpr(mut b,plan.rowid,t,plan.fresh)?
+        bcEmit(mut b,"MustBeInt",plan.fresh,0,0)
+    }
+    if result {
+        if !plan.update {
+            output=bcAlloc(mut b,t.cols.len().to_i64()+1)
+            bcEmit(mut b,"Copy",plan.old,output,0)
+        }
+        bcOldColumns(mut b,t,if plan.update {plan.old} else {output})
+        if plan.update && !plan.rekey {bcEmit(mut b,"Copy",plan.old,plan.fresh,0)}
+    }
+    if plan.update {
+        bcChangedColumns(mut b,t,plan)?
+        let space=BCKeyScratch {}
+        if plan.rekey {
+            // The new rowid may equal the original. Only different keys
+            // need to be probed for an existing row before the rewrite.
+            let mode=bcConflictMode(plan.policy)
+            let mark=b.ops.len()
+            let end=bcHere(b)+3
+            b.ops.push(BCOp {name:"Eq",p1:plan.fresh,p2:end,p3:plan.old,p5:144})
+            bcEmit(mut b,"NotExists",0,end,plan.fresh)
+            if mode==4 {bcEmit(mut b,"Goto",0,-2,0)}
+            else if mode==5 {
+                bcDropKeys(mut b,t,db,plan.indexes,plan.key,0,mut space)?
+                let next=bcHere(b)
+                b.ops[mark].p2=next
+                b.ops[mark+1].p2=next
+            }
+            else {
+                let key=if plan.key<t.cols.len() {t.cols[plan.key].name.clone()} else {"rowid"}
+                b.ops.push(BCOp {name:"Halt",p1:if plan.key<t.cols.len() {1555} else {2579},p2:mode,p4:"${t.name}.$key",p5:2})
+            }
+        }
+        bcChangedRecord(mut b,t,db,plan,mut space)?
+        let flag:i64=if scan.point || scan.cursor==plan.spool {5} else {7}
+        b.ops.push(BCOp {name:"Insert",p2:plan.record,p3:plan.fresh,p4:t.name.clone(),p5:flag})
+    } else {
+        let space=BCKeyScratch {}
+        bcDropKeys(mut b,t,db,plan.indexes,plan.key,scan.cursor,mut space)?
+        let flag:i64=if scan.cursor>0 {4} else if scan.point || scan.rowset {0} else {2}
+        b.ops.push(BCOp {name:"Delete",p2:1,p4:t.name.clone(),p5:flag})
+        if scan.cursor>0 {b.ops.push(BCOp {name:"Delete",p1:scan.cursor,p5:if scan.point {0} else {2}})}
+    }
+    if result {plan.outBase=bcInsertReturn(mut b,plan.result,t,output,plan.outCursor)?}
+}

@@ -1,0 +1,85 @@
+namespace bloodlite
+
+// Match an ASCII keyword only at a token boundary. Do not copy its spelling
+// or fold a following identifier into the current keyword.
+fn literalKeyword(s:str,mut pos:u64,keyword:str) -> bool {
+    let end=pos+keyword.len()
+    if end>s.len() || !s.is_char_boundary(end) || !same(s[pos..end],keyword) {return false}
+    if letter(ch(s,end)) || digit(ch(s,end)) {return false}
+    pos=end
+    true
+}
+
+// A single positional VALUES tuple still needs real token spans. The
+// statement can be expanded, rebound, or prepared against a new schema.
+// Leave named variables, expressions and mixed tuples to the full scanner.
+fn positionalTuple(s:str,mut pos:u64,base:u64,mut ts:Vec<Token>) -> bool {
+    if ch(s,pos)!=40 {return false}
+    let line:u64=0
+    ts.push(Token {key:"(",value:"(",start:pos-base,end:pos-base+1})
+    pos+=1
+    loop (j:u64=0) {
+        if j>=60 {return false}
+        bulkSpace(s,mut pos,mut line)
+        if ch(s,pos)!=63 {return false}
+        let at=pos
+        pos+=1
+        while digit(ch(s,pos)) {pos+=1}
+        if pos-at>5 {return false}
+        let v=s[at..pos].clone()
+        ts.push(Token {key:v.clone(),value:v,start:at-base,end:pos-base,tag:6})
+        bulkSpace(s,mut pos,mut line)
+        if ch(s,pos)==41 {break}
+        if ch(s,pos)!=44 {return false}
+        ts.push(Token {key:",",value:",",start:pos-base,end:pos-base+1})
+        pos+=1
+        continue(j+1)
+    }
+    ts.push(Token {key:")",value:")",start:pos-base,end:pos-base+1})
+    pos+=1
+    bulkSpace(s,mut pos,mut line)
+    pos==s.len() || ch(s,pos)==59
+}
+
+// Recognize an unqualified INSERT with an unquoted table name and a list
+// of literal tuples. Produce the same cursor spans as the ordinary lexer,
+// including the original spelling, any newline in a literal, and SQL tail.
+// Parsing is speculative until the complete VALUES list has been checked.
+fn scanLiteralInsert(s:str,mut off:u64,mut pending:Vec<Row>) -> Option<Cursor> {
+    let base=off
+    let pos=base
+    if !literalKeyword(s,mut pos,"INSERT") {return .None}
+    let line:u64=0
+    bulkSpace(s,mut pos,mut line)
+    let into=pos
+    if !literalKeyword(s,mut pos,"INTO") {return .None}
+    bulkSpace(s,mut pos,mut line)
+    let target=pos
+    let n=literalWord(s,mut pos)
+    if n.is_empty() {return .None}
+    let after=pos
+    bulkSpace(s,mut pos,mut line)
+    let values=pos
+    if !literalKeyword(s,mut pos,"VALUES") {return .None}
+    bulkSpace(s,mut pos,mut line)
+    let start=pos
+    let rows:Vec<Row> = []
+    let first=start+1
+    bulkSpace(s,mut first,mut line)
+    let positional=ch(s,start)==40 && ch(s,first)==63
+    let width=if positional {1u64} else {bulkSpan(s,mut pos,mut line,mut rows,true)}
+    if width==0 {return .None}
+    let ts=Vec.with_capacity<Token>(if positional {16} else {6})
+    ts.push(Token {key:"INSERT",value:s[base..base+6].clone(),start:0,end:6,tag:1})
+    ts.push(Token {key:"INTO",value:s[into..into+4].clone(),start:into-base,end:into-base+4,tag:1})
+    ts.push(Token {key:upper(n),value:n,start:target-base,end:after-base,tag:1})
+    ts.push(Token {key:"VALUES",value:s[values..values+6].clone(),start:values-base,end:values-base+6,tag:1})
+    if positional && !positionalTuple(s,mut pos,base,mut ts) {return .None}
+    let end=if pos<s.len() {pos+1} else {pos}
+    let stop=if s.byte(end-1)==10 {end-1} else {end}
+    if !positional {ts.push(Token {key:"VALUES-LIST",start:start-base,end:std.num.min(pos,stop)-base,tag:9,bound:intv(width.to_i64())})}
+    ts.push(Token {start:stop-base,end:stop-base})
+    pending=rows
+    off=end
+    .Some(Cursor {sql:s[base..stop].clone(),ts})
+}

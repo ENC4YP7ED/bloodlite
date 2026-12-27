@@ -1,0 +1,41 @@
+namespace bloodlite
+
+/// Authorize one prepared statement to obtain entropy through the caller's
+/// Random layer. The first step materializes rows. Other steps reuse them.
+pub fn Statement.step_with_random(mut st:Statement,mut db:Connection) -> bool needs {std.sys.Random} fails {Problem} {
+    if st.started || db.engine.state.randomSource!=0 {return st.step(mut db)?}
+    let id=openSqlRandom()
+    if id==0 {fail Problem {message:"disk I/O error",code:10,runtime:true}}
+    defer closeSqlRandom(id)
+    db.engine.state.randomSource=id
+    let row=try {st.step(mut db)?} catch {p=>{
+        db.engine.state.randomSource=0
+        fail p
+    }}
+    db.engine.state.randomSource=0
+    row
+}
+
+pub fn Connection.exec_with_random(mut db:Connection,sql:str) needs {std.sys.Random} fails {Problem} {
+    let st=db.prepare(sql)?
+    let _=st.step_with_random(mut db)?
+    if !st.result.pending.message.is_empty() {fail st.result.pending.clone()}
+}
+
+test "scoped SQL entropy advances within a statement and releases on failure" {
+    provide {std.sys.Random.Fixed} {
+        let c=Connection.new()
+        c.exec("CREATE TABLE t(x)")?
+        c.exec_with_random("INSERT INTO t VALUES(random()),(random())")?
+        let st=c.prepare("SELECT x, randomblob(65) FROM t")?
+        assert st.step_with_random(mut c)?
+        let a=st.column(0)?
+        let b=st.column(1)?
+        assert a.kind==1 && b.kind==4 && b.text.len()==130
+        assert st.step_with_random(mut c)?
+        assert st.column(0)?.num!=a.num && st.column(1)?.text!=b.text
+        assert !st.step_with_random(mut c)?
+        let failed=try {c.exec_with_random("SELECT randomblob(1000000001)")?;false} catch {p=>p.code==18}
+        assert failed && c.engine.state.randomSource==0
+    }
+}

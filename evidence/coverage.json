@@ -1,0 +1,693 @@
+{
+  "version": "0.6.33 Preview",
+  "reference": "3.55.0",
+  "cli": "b3f49c6aa036a2d01b716dfd79ac12f2505a3240ad070e8b98ff5bb1a8384e62",
+  "adapter": "037f1a4c50d8ea76c3af4862adb66c38a6a010627d829bf9a33eba6fdd578a90",
+  "comparisons": [
+    {
+      "name": "inline-record",
+      "exact": 1560,
+      "total": 1560,
+      "open": 0
+    },
+    {
+      "name": "direct-scalar",
+      "exact": 258,
+      "total": 258,
+      "open": 0
+    },
+    {
+      "name": "aggregate-affinity",
+      "exact": 720,
+      "total": 720,
+      "open": 0
+    },
+    {
+      "name": "aggregate-reprepare",
+      "exact": 112,
+      "total": 112,
+      "open": 0
+    },
+    {
+      "name": "index-gaps",
+      "exact": 6,
+      "total": 6,
+      "open": 0
+    },
+    {
+      "name": "index-growth",
+      "exact": 264,
+      "total": 264,
+      "open": 0
+    },
+    {
+      "name": "index-shuffle",
+      "exact": 270,
+      "total": 270,
+      "open": 0
+    },
+    {
+      "name": "shuffle-growth",
+      "exact": 432,
+      "total": 432,
+      "open": 0
+    },
+    {
+      "name": "shuffle-boundary",
+      "exact": 180,
+      "total": 180,
+      "open": 0
+    },
+    {
+      "name": "retired-leaf-cases",
+      "exact": 18,
+      "total": 18,
+      "open": 0
+    },
+    {
+      "name": "retired-leaf-reuse",
+      "exact": 72,
+      "total": 72,
+      "open": 0
+    },
+    {
+      "name": "literal-pages",
+      "exact": 219,
+      "total": 219,
+      "open": 0
+    },
+    {
+      "name": "literal-one",
+      "exact": 621,
+      "total": 621,
+      "open": 0
+    },
+    {
+      "name": "schema-shapes",
+      "exact": 151,
+      "total": 151,
+      "open": 0
+    },
+    {
+      "name": "positional-insert",
+      "exact": 99,
+      "total": 99,
+      "open": 0
+    },
+    {
+      "name": "released-roots",
+      "exact": 98,
+      "total": 98,
+      "open": 0
+    },
+    {
+      "name": "without-collations",
+      "exact": 92,
+      "total": 92,
+      "open": 0
+    },
+    {
+      "name": "index-files",
+      "exact": 270,
+      "total": 270,
+      "open": 0
+    },
+    {
+      "name": "foreign-read-open",
+      "exact": 3,
+      "total": 4,
+      "open": 1
+    },
+    {
+      "name": "readonly-dml",
+      "exact": 28,
+      "total": 28,
+      "open": 0
+    },
+    {
+      "name": "fold-pages",
+      "exact": 54,
+      "total": 54,
+      "open": 0
+    },
+    {
+      "name": "parameter-offsets",
+      "exact": 24,
+      "total": 24,
+      "open": 0
+    },
+    {
+      "name": "shell-print",
+      "exact": 162,
+      "total": 162,
+      "open": 0
+    },
+    {
+      "name": "scalar-order",
+      "exact": 165,
+      "total": 165,
+      "open": 0
+    },
+    {
+      "name": "scalar-planner",
+      "exact": 403,
+      "total": 403,
+      "open": 0
+    },
+    {
+      "name": "statement-random",
+      "exact": 196,
+      "total": 196,
+      "open": 0
+    },
+    {
+      "name": "shell-prompt",
+      "exact": 166,
+      "total": 166,
+      "open": 0
+    },
+    {
+      "name": "shell-input-edges",
+      "exact": 137,
+      "total": 137,
+      "open": 0
+    },
+    {
+      "name": "output-routes",
+      "exact": 27,
+      "total": 27,
+      "open": 0
+    },
+    {
+      "name": "output-controls",
+      "exact": 319,
+      "total": 319,
+      "open": 0
+    },
+    {
+      "name": "shell-controls",
+      "exact": 500,
+      "total": 500,
+      "open": 0
+    },
+    {
+      "name": "shell-checks",
+      "exact": 353,
+      "total": 353,
+      "open": 0
+    },
+    {
+      "name": "without-shuffle",
+      "exact": 755,
+      "total": 755,
+      "open": 0
+    },
+    {
+      "name": "schema-effects",
+      "exact": 36,
+      "total": 36,
+      "open": 0
+    },
+    {
+      "name": "schema-rewrites",
+      "exact": 108,
+      "total": 108,
+      "open": 0
+    },
+    {
+      "name": "schema-transitions",
+      "exact": 480,
+      "total": 480,
+      "open": 0
+    },
+    {
+      "name": "prepared-pages",
+      "exact": 70,
+      "total": 70,
+      "open": 0
+    },
+    {
+      "name": "mixed-lifetime",
+      "exact": 90,
+      "total": 90,
+      "open": 0
+    },
+    {
+      "name": "secure-interleaved",
+      "exact": 2,
+      "total": 2,
+      "open": 0
+    },
+    {
+      "name": "partial-followup",
+      "exact": 120,
+      "total": 120,
+      "open": 0
+    },
+    {
+      "name": "session-setup",
+      "exact": 114,
+      "total": 114,
+      "open": 0
+    },
+    {
+      "name": "session-gaps",
+      "exact": 9,
+      "total": 9,
+      "open": 0
+    },
+    {
+      "name": "compact-stage",
+      "exact": 200,
+      "total": 200,
+      "open": 0
+    },
+    {
+      "name": "staged-directory",
+      "exact": 144,
+      "total": 144,
+      "open": 0
+    },
+    {
+      "name": "reprepare-insert",
+      "exact": 150,
+      "total": 150,
+      "open": 0
+    },
+    {
+      "name": "append-extrema",
+      "exact": 114,
+      "total": 114,
+      "open": 0
+    },
+    {
+      "name": "statement-random-gaps",
+      "exact": 31,
+      "total": 31,
+      "open": 0
+    },
+    {
+      "name": "partial-transactions",
+      "exact": 312,
+      "total": 312,
+      "open": 0
+    },
+    {
+      "name": "partial-key-rewrite",
+      "exact": 63,
+      "total": 63,
+      "open": 0
+    },
+    {
+      "name": "partial-scan-order",
+      "exact": 32,
+      "total": 32,
+      "open": 0
+    },
+    {
+      "name": "leaf-actions",
+      "exact": 128,
+      "total": 128,
+      "open": 0
+    },
+    {
+      "name": "retired-restart-bloodlite",
+      "exact": 60,
+      "total": 60,
+      "open": 0
+    },
+    {
+      "name": "width-ordinary",
+      "exact": 96,
+      "total": 96,
+      "open": 0
+    },
+    {
+      "name": "width-ordinary-stress",
+      "exact": 192,
+      "total": 192,
+      "open": 0
+    },
+    {
+      "name": "width-defaults",
+      "exact": 96,
+      "total": 96,
+      "open": 0
+    },
+    {
+      "name": "width-defaults-stress",
+      "exact": 192,
+      "total": 192,
+      "open": 0
+    },
+    {
+      "name": "operations",
+      "exact": 180,
+      "total": 180,
+      "open": 0
+    },
+    {
+      "name": "directory-changes",
+      "exact": 243,
+      "total": 243,
+      "open": 0
+    },
+    {
+      "name": "delete-ranges",
+      "exact": 234,
+      "total": 234,
+      "open": 0
+    },
+    {
+      "name": "delete-secure",
+      "exact": 234,
+      "total": 234,
+      "open": 0
+    },
+    {
+      "name": "delete-multi",
+      "exact": 288,
+      "total": 288,
+      "open": 0
+    },
+    {
+      "name": "expire",
+      "exact": 191,
+      "total": 191,
+      "open": 0
+    },
+    {
+      "name": "width-leaf",
+      "exact": 60,
+      "total": 60,
+      "open": 0
+    },
+    {
+      "name": "round-boundaries",
+      "exact": 308,
+      "total": 308,
+      "open": 0
+    },
+    {
+      "name": "point_prepare",
+      "exact": 229,
+      "total": 229,
+      "open": 0
+    },
+    {
+      "name": "packed-points",
+      "exact": 1176,
+      "total": 1176,
+      "open": 0
+    },
+    {
+      "name": "aggregate_prepare",
+      "exact": 161,
+      "total": 161,
+      "open": 0
+    },
+    {
+      "name": "native-shell",
+      "exact": 58,
+      "total": 58,
+      "open": 0
+    },
+    {
+      "name": "packed-lease",
+      "exact": 30,
+      "total": 30,
+      "open": 0
+    },
+    {
+      "name": "competing",
+      "exact": 144,
+      "total": 144,
+      "open": 0
+    },
+    {
+      "name": "competing-more",
+      "exact": 96,
+      "total": 96,
+      "open": 0
+    },
+    {
+      "name": "ordered-branches",
+      "exact": 192,
+      "total": 192,
+      "open": 0
+    },
+    {
+      "name": "ordered-branch-pages",
+      "exact": 144,
+      "total": 144,
+      "open": 0
+    },
+    {
+      "name": "ordered-branch-single",
+      "exact": 28,
+      "total": 28,
+      "open": 0
+    },
+    {
+      "name": "nested-branches",
+      "exact": 48,
+      "total": 48,
+      "open": 0
+    },
+    {
+      "name": "overlap-order",
+      "exact": 144,
+      "total": 144,
+      "open": 0
+    },
+    {
+      "name": "overlap-rowid",
+      "exact": 108,
+      "total": 108,
+      "open": 0
+    },
+    {
+      "name": "file-scalars",
+      "exact": 55,
+      "total": 55,
+      "open": 0
+    },
+    {
+      "name": "file-volume",
+      "exact": 55,
+      "total": 55,
+      "open": 0
+    },
+    {
+      "name": "live-integer",
+      "exact": 112,
+      "total": 112,
+      "open": 0
+    },
+    {
+      "name": "idle-status",
+      "exact": 42,
+      "total": 42,
+      "open": 0
+    },
+    {
+      "name": "schema-dependents",
+      "exact": 64,
+      "total": 64,
+      "open": 0
+    },
+    {
+      "name": "trigger-scope",
+      "exact": 64,
+      "total": 64,
+      "open": 0
+    },
+    {
+      "name": "schema-binding",
+      "exact": 120,
+      "total": 120,
+      "open": 0
+    },
+    {
+      "name": "schema-aliases",
+      "exact": 30,
+      "total": 30,
+      "open": 0
+    },
+    {
+      "name": "rename-scopes",
+      "exact": 123,
+      "total": 123,
+      "open": 0
+    },
+    {
+      "name": "rename-guards",
+      "exact": 54,
+      "total": 54,
+      "open": 0
+    },
+    {
+      "name": "deferred-update",
+      "exact": 121,
+      "total": 121,
+      "open": 0
+    },
+    {
+      "name": "deferred-update-gaps",
+      "exact": 11,
+      "total": 11,
+      "open": 0
+    },
+    {
+      "name": "update-assignment-errors",
+      "exact": 40,
+      "total": 40,
+      "open": 0
+    },
+    {
+      "name": "mutation-plans",
+      "exact": 204,
+      "total": 204,
+      "open": 0
+    },
+    {
+      "name": "primary-overwrites",
+      "exact": 192,
+      "total": 192,
+      "open": 0
+    },
+    {
+      "name": "numeric-update",
+      "exact": 72,
+      "total": 72,
+      "open": 0
+    },
+    {
+      "name": "delete-window",
+      "exact": 104,
+      "total": 120,
+      "open": 16
+    },
+    {
+      "name": "tuple-assignment",
+      "exact": 60,
+      "total": 60,
+      "open": 0
+    },
+    {
+      "name": "catalog-rename-split",
+      "exact": 64,
+      "total": 64,
+      "open": 0
+    },
+    {
+      "name": "branch-gap",
+      "exact": 216,
+      "total": 216,
+      "open": 0
+    },
+    {
+      "name": "update-reopen76",
+      "exact": 144,
+      "total": 144,
+      "open": 0
+    },
+    {
+      "name": "update-failures",
+      "exact": 96,
+      "total": 96,
+      "open": 0
+    },
+    {
+      "name": "packed recovery",
+      "exact": 60,
+      "total": 60,
+      "open": 0
+    },
+    {
+      "name": "diskused stable",
+      "exact": 36,
+      "total": 36,
+      "open": 0
+    },
+    {
+      "name": "writefile 0077 steps",
+      "exact": 116,
+      "total": 117,
+      "open": 1
+    },
+    {
+      "name": "writefile 0077 histories",
+      "exact": 64,
+      "total": 65,
+      "open": 1
+    },
+    {
+      "name": "export replay and close order",
+      "exact": 20,
+      "total": 20,
+      "open": 0
+    },
+    {
+      "name": "writefile byte steps",
+      "exact": 116,
+      "total": 117,
+      "open": 1
+    },
+    {
+      "name": "writefile 0022 histories",
+      "exact": 0,
+      "total": 65,
+      "open": 65
+    },
+    {
+      "name": "aggregate-retained",
+      "exact": 216,
+      "total": 216,
+      "open": 0
+    },
+    {
+      "name": "retained-select",
+      "exact": 16,
+      "total": 16,
+      "open": 0
+    },
+    {
+      "name": "select-dependency",
+      "exact": 439,
+      "total": 439,
+      "open": 0
+    },
+    {
+      "name": "select-shadow",
+      "exact": 108,
+      "total": 108,
+      "open": 0
+    },
+    {
+      "name": "select-cursor",
+      "exact": 105,
+      "total": 105,
+      "open": 0
+    },
+    {
+      "name": "transaction histories",
+      "exact": 190,
+      "total": 190,
+      "open": 0
+    },
+    {
+      "name": "function signatures",
+      "exact": 188,
+      "total": 192,
+      "open": 4
+    }
+  ],
+  "missing_signatures": [
+    "edit|0|s|utf8|1|0",
+    "edit|0|s|utf8|2|0",
+    "load_extension|1|s|utf8|1|524288",
+    "load_extension|1|s|utf8|2|524288"
+  ],
+  "scope": "Overlapping samples. No completeness or durability claim."
+}

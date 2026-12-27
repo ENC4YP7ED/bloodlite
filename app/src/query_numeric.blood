@@ -1,0 +1,220 @@
+namespace bloodlite
+
+// Shell .explain off rows follow the order of Explain instructions.
+// Keep their program counters separate from estimates and parent IDs.
+fn qnPut(mut out:ResultSet,pc:u64,parent:u64,cost:u64,detail:str) {
+    out.rows.push(Row {id:out.rows.len().to_i64()+1,cells:[intv(pc.to_i64()),intv(parent.to_i64()),intv(cost.to_i64()),txt(detail)]})
+}
+fn qnUnsupported() -> Problem {
+    Problem {message:"numeric query plan unavailable for this statement"}
+}
+fn qnOperands(e:Expr) -> u64 {
+    if e.op=="AND" {return qnOperands(e.args[0])+qnOperands(e.args[1])}
+    if e.op=="BETWEEN" {return 2}
+    if e.op=="" {return 0}
+    1
+}
+fn qnIn(e:Expr) -> u64 {
+    if e.op=="IN" && !e.args.is_empty() {return e.args.len()-1}
+    if e.op=="OR" {return qProbeCount(e)}
+    if e.op=="AND" {return std.num.max(qnIn(e.args[0]),qnIn(e.args[1]))}
+    1
+}
+// Number of instructions inside a probe before the row can be consumed.
+// A seek opens the range, then optional upper bounds and residual tests
+// guard the result. DeferredSeek links a non-covering key to its table.
+fn qnLoop(e:Expr,path:QStatRoute) -> u64 {
+    let count=qnOperands(e)
+    let n=1u64
+    let used:u64=0
+    if path.bounds!="" {
+        let low=path.bounds.contains(">?")
+        let high=path.bounds.contains("<?")
+        let eq=path.bounds.contains("=?")
+        if eq {
+            used=std.num.max(1u64,path.nEq)
+            n=used+2
+        }
+        if low {used+=1;n+=1}
+        if high {used+=1;n+=if path.index==std.u64.MAX {3u64} else {2u64}}
+        if path.index!=std.u64.MAX && !path.cover {n+=1}
+    }
+    n+2*qsDecr(count,used)
+}
+fn qnValues(c:Cursor,db:Database,s:Session,mut out:ResultSet) fails {Problem} {
+    let rows:u64=0
+    let slots:u64=0
+    loop (i:u64=c.at+1) {
+        if i+1>=c.ts.len() {break}
+        if c.ts[i].key!="(" {continue(i+1)}
+        let end=qClose(c,i)?
+        rows+=1
+        slots+=1
+        loop (j:u64=i+1) {
+            if j>=end {break}
+            if c.ts[j].key=="(" {continue(qClose(c,j)?+1)}
+            if c.ts[j].key=="," {slots+=1}
+            continue(j+1)
+        }
+        continue(end+1)
+    }
+    let tree=qeQuery(c,db,s,0,false)?
+    if rows==1 {qnPut(mut out,1,0,0,tree[0].text)}
+    else {qnPut(mut out,3+slots+rows,0,216,tree[0].text)}
+}
+// Ordered alternatives are enumerated newest index first. When a
+// constrained seek is no cheaper than a scan, it competes against both
+// the ordered traversal and another probe on the same prefix.
+fn qnPrice(t:Table,db:Database,p:QPlan,stats:Vec<QStatKey>,path:QStatRoute) -> u64 {
+    let price=path.cost
+    if path.index>=db.objects.len() || p.sorts.is_empty() || p.combine {return price}
+    let obj=db.objects[path.index]
+    let used=Set.new<u64>()
+    for e in p.terms {qNeeds(e,mut used)}
+    for term in p.sorts {qNeeds(term.expr,mut used)}
+    qNeeds(p.filters,mut used)
+    let total=stats[0].counts[0]
+    let copy=path.clone()
+    let weight=qsWidth(t,obj,used,mut copy)
+    if path.bounds=="" && !path.cover {
+        // Test a residual equality on a later key before fetching the row.
+        for j in 1..obj.columns.len() {
+            if qsBounds(t,p.filters,obj,j).eq {
+                return qCostPlus(total+weight,qsDecr(total,20)+16)
+            }
+        }
+    }
+    if path.nEq==0 || !qePrimary(t,p.sorts[0].expr) || path.ordered==0 {return price}
+    let peer=false
+    for j in path.index+1..db.objects.len() {
+        let other=db.objects[j]
+        if other.kind!="index" || !same(obj.tbl,other.tbl) || derivedIndex(other) || other.columns.len()<path.nEq {continue}
+        let prefix=true
+        for k in 0..path.nEq {if other.columns[k]!=obj.columns[k] {prefix=false}}
+        if !prefix {continue}
+        let _=qsWidth(t,other,used,mut copy)
+        if path.cover==copy.cover {peer=true;break}
+    }
+    if path.cover && price==total+weight && peer {return price+1}
+    if !path.cover && price==total+15 && !peer {return price-1}
+    price
+}
+fn qnRaw(mut c:Cursor,db:Database,s:Session) -> ResultSet fails {Problem} {
+    let out=ResultSet {names:["id","parent","notused","detail"]}
+    if peek(c)=="VALUES" {
+        qnValues(c,db,s,mut out)?
+        c.at=c.ts.len()-1
+        return out
+    }
+    let schema=Database {tables:[],objects:db.objects.clone()}
+    for t in db.tables {
+        if same(t.name,"sqlite_stat1") {schema.tables.push(t.clone());continue}
+        schema.tables.push(Table {name:t.name.clone(),sql:t.sql.clone(),cols:t.cols.clone(),rows:[],without:t.without,primary:t.primary.clone()})
+    }
+    if peek(c)=="UPDATE" || peek(c)=="DELETE" {
+        let _=qeMutation(c,schema,s,0,true,mut out)?
+        c.at=c.ts.len()-1
+        return out
+    }
+    if peek(c)!="SELECT" {fail qnUnsupported()}
+    let input=c.clone()
+    let p=QPlan {}
+    let table=qPrepare(mut c,schema,s,0,mut p)?
+    if !done(c) || !p.windows.is_empty() || p.distinct || table.without {fail qnUnsupported()}
+    let pc:u64=1
+    if !p.sorts.is_empty() {pc+=1}
+    if p.limit!=std.u64.MAX {pc+=1}
+    if p.skip>0 {pc+=3}
+    if p.from==0 {
+        qnPut(mut out,pc,0,0,"SCAN CONSTANT ROW")
+        return out
+    }
+    if qFunctionName(p.source) || p.source=="" {fail qnUnsupported()}
+    if table.name=="" {
+        qnrJoin(mut out,input,table,schema,s,p,pc)?
+        return out
+    }
+    if !p.groups.is_empty() {
+        qnrGroup(mut out,table,schema,p,pc)?
+        return out
+    }
+    let stats=qsRead(schema,p.source)
+    if stats.is_empty() {stats.push(QStatKey {name:"",counts:[200]})}
+    if p.routes.is_empty() {
+        let used=Set.new<u64>()
+        for e in p.terms {qNeeds(e,mut used)}
+        for e in p.sorts {qNeeds(e.expr,mut used)}
+        qNeeds(p.filters,mut used)
+        if p.hint=="-" {schema.objects=[];p.hint=""}
+        p.routes=qsChoice(table,schema,p,used,stats)
+    }
+    let path=p.routes[0]
+    if path.cost==std.u64.MAX {fail qnUnsupported()}
+    let fast=p.combine && p.terms.len()==1 && p.terms[0].op=="COUNT" && p.terms[0].args.is_empty() && p.terms[0].filter.is_empty() && p.filters.op=="" && p.filters.val.num==1
+    if fast {
+        qnPut(mut out,pc+3,0,0,qsDescribe(table,schema,path))
+        return out
+    }
+    pc+=1
+    if p.combine {pc+=1;if !p.sorts.is_empty() {pc+=1}}
+    if !qsRowValue(p.filters) && !truth(p.filters.val) {pc+=1}
+    let sorted=path.ordered<p.sorts.len() && !p.combine
+    let produces=pc
+    if p.routes.len()==1 {
+        if path.index<schema.objects.len() && !path.cover {pc+=1}
+        let price=qnPrice(table,schema,p,stats,path)
+        if path.bounds=="rowid=?" && qnIn(p.filters)>1 {
+            price=qCostPlus(qsDepth(stats[0].counts[0]),16)+qProbeCost(qnIn(p.filters))
+        }
+        qnPut(mut out,pc,0,price,qsDescribe(table,schema,path))
+        produces=pc+qnLoop(p.filters,path)
+        // Skip scans add a loop advancing over distinct leading keys.
+        if path.bounds.starts_with("ANY(") {produces+=7}
+    } else {
+        pc+=2
+        let root=pc
+        qnPut(mut out,root,0,0,"MULTI-INDEX OR")
+        let arms:Vec<Expr> = []
+        qOrArms(p.filters,mut arms)
+        for j in 0..p.routes.len() {
+            pc+=1
+            let parent=pc
+            let branch=p.routes[j]
+            qnPut(mut out,pc,root,0,"INDEX ${j+1}")
+            let direct=branch.index==std.u64.MAX
+            let price=branch.cost
+            if direct {
+                pc+=3
+                if branch.bounds=="rowid=?" {price=qCostPlus(qsDepth(stats[0].counts[0]),16)}
+            } else {
+                pc+=2+qnLoop(arms[j],branch)
+                if branch.cover {pc+=1}
+                if branch.bounds.starts_with("ANY(") {pc+=6}
+            }
+            qnPut(mut out,pc,parent,price,qsDescribe(table,schema,branch))
+            pc+=if direct {3u64} else {4u64}
+        }
+        produces=pc+3
+        sorted=!p.sorts.is_empty() && !p.combine
+    }
+    if sorted {
+        // Count projected expressions plus sort keys not already emitted.
+        let fields=p.terms.len()
+        for term in p.sorts {
+            let present=false
+            for e in p.terms {if e.op==term.expr.op && e.index==term.expr.index {present=true;break}}
+            if !present {fields+=1}
+        }
+        let end=produces+fields+4
+        if p.limit!=std.u64.MAX {end+=5}
+        qnPut(mut out,end,0,0,"USE TEMP B-TREE FOR ORDER BY")
+    }
+    out
+}
+
+test "numeric query plans follow the shell explain mode" {
+    let eng=Engine {data:std.bytes.Bytes.new(),snapshot:std.bytes.Bytes.new()}
+    let sql=".explain off\nEXPLAIN QUERY PLAN SELECT 1;\n.explain auto\nEXPLAIN QUERY PLAN SELECT 1;\n.explain 0\nEXPLAIN QUERY PLAN VALUES(1),(2);\n"
+    assert runScript(sql,mut eng)==0
+    assert eng.out.to_str()?=="1|0|0|SCAN CONSTANT ROW\nQUERY PLAN\n`--SCAN CONSTANT ROW\n7|0|216|SCAN 2-ROW VALUES CLAUSE\n"
+}

@@ -1,0 +1,165 @@
+namespace bloodlite
+
+// SQLite format 3, section 4. The offline host holds frames in memory.
+// It never modifies an existing live -wal, -shm or rollback journal.
+struct WalSum {a:u64=0,b:u64=0}
+fn walWord(d:[u8],i:u64,little:bool) -> u64 {
+    if !little {return be(d,i,4)}
+    d[i].to_u64() + (d[i+1].to_u64()<<8) + (d[i+2].to_u64()<<16) + (d[i+3].to_u64()<<24)
+}
+fn walAccumulate(mut sum:WalSum,d:[u8],little:bool) {
+    for k in 0..d.len()/8 {
+        sum.a=(sum.a+walWord(d,k*8,little)+sum.b) & 4294967295
+        sum.b=(sum.b+walWord(d,k*8+4,little)+sum.a) & 4294967295
+    }
+}
+fn walPutSum(mut log:std.bytes.Bytes,at:u64,sum:WalSum) {
+    log.put_u32_be(at,sum.a.to_u32())
+    log.put_u32_be(at+4,sum.b.to_u32())
+}
+fn walStart(mut log:std.bytes.Bytes,width:u64,seq:u64,salt:u64) {
+    log.clear()
+    log.resize(32,0)
+    log.put_u32_be(0,0x377f0682)
+    log.put_u32_be(4,3007000)
+    log.put_u32_be(8,width.to_u32())
+    log.put_u32_be(12,seq.to_u32())
+    log.put_u32_be(16,(salt>>32).to_u32())
+    log.put_u32_be(20,(salt & 4294967295).to_u32())
+    let sum=WalSum {}
+    walAccumulate(mut sum,log.view_range(0,24),true)
+    walPutSum(mut log,24,sum)
+}
+fn walAppend(mut log:std.bytes.Bytes,prior:[u8],next:[u8],size:u64,salt:u64) fails {Problem} {
+    walAppendDirty(mut log,prior,next,size,salt,[])?
+}
+fn walAppendDirty(mut log:std.bytes.Bytes,prior:[u8],next:[u8],size:u64,salt:u64,touched:Vec<bool>) fails {Problem} {
+    if !validPageWidth(size) || next.len()==0 || next.len()%size!=0 {fail Problem {runtime:true,message:"invalid WAL input"}}
+    let dirty:Vec<u64> = []
+    let count=next.len()/size
+    for i in 0..count {
+        let start=i*size
+        let end=start+size
+        if (i<touched.len() && touched[i]) || prior.len()<end || !std.bytes.eq(prior[start..end],next[start..end]) {dirty.push(i)}
+    }
+    if dirty.is_empty() && prior.len()==next.len() {return}
+    if dirty.is_empty() {dirty.push(0)}
+    if log.len()+dirty.len()*(size+24)>134217728 {fail Problem {runtime:true,message:"WAL buffer limit exceeded"}}
+    if log.len()==0 {walStart(mut log,size,0,salt)}
+    let start=log.len()
+    let last=if start==32 {24u64} else {start-size-8}
+    let sum=WalSum {a:be(log.view_of(),last,4),b:be(log.view_of(),last+4,4)}
+    let s1=be(log.view_of(),16,4)
+    let s2=be(log.view_of(),20,4)
+    for k in 0..dirty.len() {
+        let i=dirty[k]
+        let at=log.len()
+        log.resize(at+24,0)
+        log.put_u32_be(at,(i+1).to_u32())
+        if k+1==dirty.len() {log.put_u32_be(at+4,count.to_u32())}
+        log.put_u32_be(at+8,s1.to_u32())
+        log.put_u32_be(at+12,s2.to_u32())
+        walAccumulate(mut sum,log.view_range(at,at+8),true)
+        let page=next[i*size..(i+1)*size]
+        walAccumulate(mut sum,page,true)
+        walPutSum(mut log,at+16,sum)
+        log.push_bytes(page)
+    }
+}
+fn walCheckpoint(base:[u8],log:[u8],mut result:std.bytes.Bytes) -> u64 fails {Problem} {
+    if log.len()<32 {fail Problem {message:"short WAL header",runtime:true}}
+    let magic=be(log,0,4)
+    let size=be(log,8,4)
+    if (magic!=0x377f0682 && magic!=0x377f0683) || be(log,4,4)!=3007000 ||
+       !validPageWidth(size) || base.len()%size!=0 {fail Problem {message:"invalid WAL header",runtime:true}}
+    let little=magic==0x377f0682
+    let sum=WalSum {}
+    walAccumulate(mut sum,log[0..24],little)
+    if sum.a!=be(log,24,4) || sum.b!=be(log,28,4) {fail Problem {message:"invalid WAL checksum",runtime:true}}
+    let committed:u64=0
+    let pages:u64=0
+    let frames=(log.len()-32)/(size+24)
+    for i in 0..frames {
+        let at=32+i*(size+24)
+        if be(log,at,4)==0 || be(log,at+8,8)!=be(log,16,8) {break}
+        walAccumulate(mut sum,log[at..at+8],little)
+        walAccumulate(mut sum,log[at+24..at+24+size],little)
+        if sum.a!=be(log,at+16,4) || sum.b!=be(log,at+20,4) {break}
+        let n=be(log,at+4,4)
+        if n>0 {committed=i+1;pages=n}
+    }
+    result.clear()
+    result.push_bytes(base)
+    if committed==0 {return 0}
+    if pages*size>67108864 {fail Problem {message:"WAL image too large",runtime:true}}
+    result.resize(pages*size,0)
+    for i in 0..committed {
+        let at=32+i*(size+24)
+        let n=be(log,at,4)
+        if n<=pages {result.copy_from_slice((n-1)*size,log,at+24,size)}
+    }
+    committed
+}
+fn appendCommit(mut log:std.bytes.Bytes,mut base:std.bytes.Bytes,prior:[u8],next:[u8],size:u64,clock:i64,touched:Vec<bool>) fails {Problem} {
+    if log.len()==0 {base.clear();base.push_bytes(prior)}
+    // The log is private and discarded at close. The clock distinguishes
+    // sessions, with deterministic salts available to the low-level codec.
+    let stamp=clock.to_u64()
+    walAppendDirty(mut log,prior,next,size,stamp,touched)?
+}
+fn autoCheckpoint(mut eng:Engine) fails {Problem} {
+    let n=eng.state.settings.walSteps
+    if n<=0 || eng.log.len()<32 {return}
+    let count=(eng.log.len()-32)/(eng.db.pageSize+24)
+    if count>=n.to_u64() {eng.priorCheckpoint=flushWal(mut eng,true)?}
+}
+fn flushWal(mut eng:Engine,reset:bool) -> i64 fails {Problem} {
+    if eng.log.len()==0 {return 0}
+    let image=std.bytes.Bytes.new()
+    let count=walCheckpoint(eng.walBase.view_of(),eng.log.view_of(),mut image)?
+    if !std.bytes.eq(image.view_of(),eng.data.view_of()) {fail Problem {runtime:true,message:"WAL checkpoint differs from committed image"}}
+    eng.data=image
+    if reset {eng.log.clear();eng.walBase.clear()}
+    count.to_i64()
+}
+fn checkpointPragma(mut c:Cursor,mut eng:Engine) fails {Problem} {
+    let name=dbName(mut c)?
+    let mode=""
+    if eat(mut c,"(") {
+        mode=upper(ident(mut c)?)
+        need(mut c,")")?
+    } else if eat(mut c,"=") {mode=upper(ident(mut c)?)}
+    finish(c)?
+    if eng.tx && eng.dirty {fail Problem {runtime:true,message:"database table is locked"}}
+    let count:i64= -1
+    if eng.db.wal {
+        if eng.log.len()>0 {eng.priorCheckpoint=flushWal(mut eng,true)?}
+        if mode=="TRUNCATE" {eng.priorCheckpoint=0}
+        count=eng.priorCheckpoint
+    }
+    let rs=ResultSet {names:["busy","log","checkpointed"],rows:[Row {id:0,cells:[intv(0),intv(count),intv(count)]}]}
+    emitResult(mut eng,move rs)?
+}
+
+test "WAL applies the last complete commit and ignores torn frames" {
+    let base=std.bytes.Bytes.zeroed(512)
+    let page=std.bytes.Bytes.zeroed(1024)
+    page.set(3,12)
+    page.set(800,77)
+    let log=std.bytes.Bytes.new()
+    walAppend(mut log,base.view_of(),page.view_of(),512,1234)?
+    assert log.len()==32+2*536
+    let image=std.bytes.Bytes.new()
+    assert walCheckpoint(base.view_of(),log.view_of(),mut image)?==2
+    assert std.bytes.eq(image.view_of(),page.view_of())
+    let later=std.bytes.Bytes.zeroed(512)
+    later.set(3,91)
+    walAppend(mut log,page.view_of(),later.view_of(),512,1234)?
+    assert walCheckpoint(base.view_of(),log.view_of(),mut image)?==3
+    assert std.bytes.eq(image.view_of(),later.view_of())
+    assert walCheckpoint(base.view_of(),log.view_range(0,log.len()-1),mut image)?==2
+    assert std.bytes.eq(image.view_of(),page.view_of())
+    log.set(32+536*2+24+11,1)
+    assert walCheckpoint(base.view_of(),log.view_of(),mut image)?==2
+    assert std.bytes.eq(image.view_of(),page.view_of())
+}

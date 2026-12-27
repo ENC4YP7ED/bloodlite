@@ -1,0 +1,12 @@
+build/
+trial.*/
+*.a
+*.so
+*.o
+*.obj
+*.exe
+*.db
+*.db-*
+*.sqlite*
+__pycache__/
+.blood/

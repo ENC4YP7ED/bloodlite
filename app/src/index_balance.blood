@@ -1,0 +1,182 @@
+namespace bloodlite
+
+// A sorted stream can be inserted by advancing only the right edge. Each
+// split redistributes up to three siblings. Separator records move between
+// the parent and its children, so cuts name the excluded records themselves.
+fn indexCuts(pageSize:u64, slots:Vec<PageCell>, first:u64, limit:u64, bulk:bool) -> Vec<u64> {
+    let ends:Vec<u64> = []
+    let sizes:Vec<u64> = []
+    let at=first
+    while at<=limit {
+        let used:u64=0
+        while at<limit && used+slots[at].size+2<=pageSize-8 {
+            used+=slots[at].size+2
+            at+=1
+        }
+        ends.push(at)
+        sizes.push(used)
+        at+=1
+    }
+    for k in 1..ends.len() {
+        let j=ends.len()-k
+        let min=if j==1 {first+1} else {ends[j-2]+2}
+        while ends[j-1]>min {
+            let pivot=ends[j-1]
+            let gain=slots[pivot].size+2
+            let lose=slots[pivot-1].size+2
+            // The final sibling has no separator on its right edge.
+            // Account for that two-byte pointer when comparing payloads.
+            let edge=if j+1==ends.len() {2u64} else {0u64}
+            if sizes[j]!=0 && (bulk || sizes[j]+gain>sizes[j-1]-lose+edge) { break }
+            if sizes[j]+gain>pageSize-8 { break }
+            sizes[j]+=gain
+            sizes[j-1]-=lose
+            ends[j-1]-=1
+        }
+    }
+    ends
+}
+fn blankIndexLeaf(pageSize:u64, base:u64) -> SchemaLeaf {
+    let node=blankSchemaLeaf(pageSize,base,0)
+    node.page.set(0,10)
+    node
+}
+fn rebuildIndexRange(pageSize:u64, mut leaf:SchemaLeaf, body:[u8], slots:Vec<PageCell>, first:u64, end:u64) -> bool fails { std.NotFound } {
+    let base=leaf.base
+    leaf=blankIndexLeaf(pageSize,base)
+    fillSchemaLeaf(mut leaf,body,slots,first,end)?
+}
+
+fn growSortedIndex(pageSize:u64, mut dst:std.bytes.Bytes, base:u64, body:[u8], cells:Vec<IndexCell>, count:u64, roots:[u8], bulk:bool, mut events:Vec<IndexAllocation>) -> bool fails { std.NotFound, std.Malformed } {
+    let first=blankIndexLeaf(pageSize,newPage(pageSize,mut dst,roots))
+    first.page.copy_from_slice(0,dst,base,pageSize)
+    first.state.top=be(first.page,5,2)
+    if inspect_leaf(first.page,0,mut first.state.entries,mut first.state.free)?!="" { return false }
+    let leaves:Vec<SchemaLeaf> = [first]
+    let ends:Vec<u64> = [count]
+    let allocated:Vec<u64> = [count+1]
+    let slots:Vec<PageCell> = []
+    for i in 0..cells.len() {
+        slots.push(PageCell {key:i.to_i64(),pos:cells[i].pos,size:cells[i].size,spilled:false})
+    }
+    let n=count
+    while n<cells.len() {
+        let begin=if leaves.len()>3 { leaves.len()-3 } else { 0u64 }
+        let start=if begin==0 {0u64} else {ends[begin-1]+1}
+        n+=1
+        let cuts=indexCuts(pageSize,slots,start,n,bulk)
+        if cuts.len()+begin<leaves.len() || cuts.len()+begin>leaves.len()+1 { return false }
+        let from=start
+        for j in 0..cuts.len() {
+            let at=begin+j
+            let end=cuts[j]
+            if end<=from || end>n { return false }
+            if at==leaves.len() {
+                leaves.push(blankIndexLeaf(pageSize,newPage(pageSize,mut dst,roots)))
+                allocated.push(n)
+                ends.push(end)
+            }
+            trimSchemaLeaf(mut leaves[at],from.to_i64(),end.to_i64()-1)
+            if !fillSchemaLeaf(mut leaves[at],body,slots,from,end)? {
+                if !rebuildIndexRange(pageSize,mut leaves[at],body,slots,from,end)? { return false }
+            }
+            ends[at]=end
+            from=end+1
+        }
+        let right=leaves.len()-1
+        let low=if right==0 {0u64} else {ends[right-1]+1}
+        let room=pageSize-8
+        for j in low..n {
+            if room<slots[j].size+2 { return false }
+            room-=slots[j].size+2
+        }
+        while n<cells.len() && slots[n].size+2<=room {
+            if !trySchemaInsert(mut leaves[right],body,slots[n])? {
+                if !rebuildIndexRange(pageSize,mut leaves[right],body,slots,low,n+1)? { return false }
+            }
+            room-=slots[n].size+2
+            n+=1
+        }
+        ends[right]=n
+    }
+    if leaves.len()<2 { return false }
+    let parent:Vec<IndexCell> = []
+    let need:u64=12
+    for i in 0..leaves.len()-1 {
+        let c=cells[ends[i]]
+        need+=c.size+6
+        if need>pageSize { return false }
+        parent.push(IndexCell {pos:c.pos,size:c.size,child:leaves[i].base/pageSize+1})
+    }
+    let right=leaves[leaves.len()-1].base/pageSize+1
+    let msg=writeIndexNode(pageSize,mut dst,base,body,parent,0,parent.len(),right,false)
+    if msg!="" { return false }
+    for i in 0..leaves.len() {
+        let p=leaves[i].base
+        dst.copy_from_slice(p,leaves[i].page,0,pageSize)
+        if !bulk {
+            let slot=if i==parent.len() {base+8} else {base+be(dst,base+12+2*i,2)}
+            events.push(IndexAllocation {slot,page:p/pageSize+1,row:allocated[i],priority:0})
+        }
+    }
+    true
+}
+
+// Preserve physical cell positions when a non-monotone insertion stream
+// first promotes an index root. The first split balances only records
+// already seen. Later keys insert into the appropriate sibling and reuse
+// its exact free blocks. A second split still uses the general builder.
+fn growMixedPair(width:u64,mut dst:std.bytes.Bytes,base:u64,raw:[u8],cells:Vec<IndexCell>,
+                 sorted:Vec<u64>,order:Vec<u64>,offsets:Vec<u64>,count:u64,roots:[u8],
+                 mut events:Vec<IndexAllocation>,wipe:bool) -> bool fails {std.Malformed,std.NotFound} {
+    if count<2 || count>=order.len() || cells.len()>2*((width-8)/6)+1 {return false}
+    let left=blankIndexLeaf(width,0)
+    left.page.copy_from_slice(0,dst,base,width)
+    left.state.top=contentTop(left.page,0)
+    left.state.wipe=wipe
+    if inspect_leaf(left.page,0,mut left.state.entries,mut left.state.free)?!="" ||
+       !left.state.free.is_empty() || left.state.entries.len()!=count {return false}
+    let right=blankIndexLeaf(width,0)
+    right.state.wipe=wipe
+    let rank=Vec.with_capacity<u64>(order.len())
+    for i in order {rank.push(0)}
+    let slots=Vec.with_capacity<PageCell>(count+1)
+    let held:u64=0
+    for j in 0..sorted.len() {
+        let i=sorted[j]
+        rank[i]=j
+        if offsets[i]!=0 {
+            if held>=count || left.state.entries[held].pos!=offsets[i] {return false}
+            left.state.entries[held].key=j.to_i64()
+            held+=1
+        } else if i!=order[count] {continue}
+        slots.push(PageCell {key:j.to_i64(),pos:cells[i].pos,size:cells[i].size,spilled:false})
+    }
+    if held!=count || slots.len()!=count+1 {return false}
+    let cuts=indexCuts(width,slots,0,slots.len(),false)
+    if cuts.len()!=2 || cuts[0]==0 || cuts[0]+1>=slots.len() {return false}
+    let pivot=slots[cuts[0]]
+    if !releaseWindowCells(mut left,0,pivot.key-1)? {return false}
+    if !fillSchemaLeaf(mut left,raw,slots,0,cuts[0])? ||
+       !fillSchemaLeaf(mut right,raw,slots,cuts[0]+1,slots.len())? {return false}
+    left.state.rebalancing=false
+    for j in count+1..order.len() {
+        let i=order[j]
+        let slot=PageCell {key:rank[i].to_i64(),pos:cells[i].pos,size:cells[i].size,spilled:false}
+        if slot.key<pivot.key {
+            if !trySchemaInsert(mut left,raw,slot)? {return false}
+        } else if !trySchemaInsert(mut right,raw,slot)? {return false}
+    }
+    if pivot.size+18>width {return false}
+    let a=newPage(width,mut dst,roots)
+    let b=newPage(width,mut dst,roots)
+    dst.copy_from_slice(a,left.page,0,width)
+    dst.copy_from_slice(b,right.page,0,width)
+    if wipe {dst.copy_from_slice(base,std.bytes.Bytes.zeroed(width),0,width)}
+    let divider=IndexCell {pos:pivot.pos,size:pivot.size,child:a/width+1}
+    if writeIndexNode(width,mut dst,base,raw,[divider],0,1,b/width+1,false)!="" {return false}
+    events.push(IndexAllocation {slot:base+be(dst,base+12,2),page:a/width+1,row:count+1,priority:0})
+    events.push(IndexAllocation {slot:base+8,page:b/width+1,row:count+1,priority:0})
+    true
+}
+

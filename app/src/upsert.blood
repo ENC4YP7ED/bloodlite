@@ -1,0 +1,81 @@
+namespace bloodlite
+struct Upsert {
+    target:str="", changes:Vec<Assignment> = [], guard:Expr=Expr {val:Value {kind:1,num:1}}
+}
+fn readUpserts(mut c:Cursor,t:Table,objects:Vec<SchemaObject>) -> Vec<Upsert> fails {Problem} {
+    let rules:Vec<Upsert> = []
+    while eat(mut c,"ON") {
+        need(mut c,"CONFLICT")?
+        let rule=Upsert {}
+        if eat(mut c,"(") {
+            let fields:Vec<u64> = []
+            loop (k:u64=0) {
+                let position=c.ts[c.at].start
+                let field=ident(mut c)?
+                let j=targetIndex(t,field)
+                if j>t.cols.len() {fail Problem {message:"no such column: $field",pos:position.to_i64()}}
+                if eat(mut c,"COLLATE") {let _=ident(mut c)?}
+                let _=eat(mut c,"ASC") || eat(mut c,"DESC")
+                fields.push(j)
+                if !eat(mut c,",") {break}
+                continue(k+1)
+            }
+            need(mut c,")")?
+            if fields.len()==1 {
+                let k=fields[0]
+                if k==t.cols.len() {rule.target="${t.name}.rowid"}
+                else if t.cols[k].pk {rule.target="${t.name}.${t.cols[k].name}"}
+            }
+            if t.without && fields==t.primary.columns {rule.target=keyError(t.primary,t)}
+            let where=""
+            if eat(mut c,"WHERE") {
+                let start=c.at
+                let _=parseExpr(mut c,t,1,0)?
+                where=sliceSql(c,start,c.at)
+            }
+            for o in objects {
+                if o.kind!="index" || !o.unique || !same(o.tbl,t.name) || o.columns.len()!=fields.len() || !same(o.predicate,where) {continue}
+                let a=fields.clone()
+                let b=o.columns.clone()
+                a.sort();b.sort()
+                if a==b {rule.target=keyError(o,t);break}
+            }
+            if rule.target=="" {fail Problem {message:"ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint"}}
+        }
+        need(mut c,"DO")?
+        if !eat(mut c,"NOTHING") {
+            need(mut c,"UPDATE")?
+            let scope=Table {name:t.name.clone(),sql:"",cols:t.cols.clone(),rows:[]}
+            for col in t.cols {let z=col.clone();z.qualifier="excluded";z.hidden=true;scope.cols.push(z)}
+            rule.changes=parseSet(mut c,t,scope)?
+            rule.guard=predicate(mut c,scope)?
+        }
+        let last=rule.target==""
+        rules.push(rule)
+        if last {break}
+    }
+    rules
+}
+fn performUpsert(mut t:Table,r:Row,rules:Vec<Upsert>,session:Session,objects:Vec<SchemaObject>,terms:Vec<Expr>,mut events:Vec<Mutation>,mut output:ResultSet) -> bool fails {Problem} {
+    let (idx,err,_)=conflicting(t,r,objects,t.rows.len())?
+    if idx==t.rows.len() {return false}
+    for rule in rules {
+        if rule.target!="" && !same(err,rule.target) {continue}
+        if rule.changes.is_empty() {return true}
+        let old=t.rows[idx].clone()
+        let source=old.clone()
+        for cell in r.cells {source.cells.push(cell.clone())}
+        if !truth(evalExpr(rule.guard,source,session)?) {return true}
+        let fresh=emptyRow()
+        if !applySet(t,old,source,rule.changes,session,"ABORT",mut fresh)? {return true}
+        let skip=idx
+        let _=resolveConflict(mut t,fresh,objects,mut skip,"ABORT")?
+        projectRow(terms,fresh,session,mut output)?
+        let fields:Vec<u64> = []
+        for a in rule.changes {fields.push(a.idx)}
+        events.push(Mutation {op:"UPDATE",prior:old,after:fresh.clone(),fields})
+        t.rows[idx]=fresh
+        return true
+    }
+    false
+}

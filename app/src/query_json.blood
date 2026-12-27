@@ -1,0 +1,96 @@
+namespace bloodlite
+
+struct QJsonWalk {
+    binary:bool, tree:bool, input:Value, root:str, hiddenJson:bool=false, hiddenRoot:bool=false
+}
+struct QJsonLoc {
+    key:Value=Value {}, full:str="$", path:str="$"
+    id:u64=0, offset:u64=0, parent:Value=Value {}
+}
+fn qJsonLabel(key:str) -> str {
+    let quote=key.is_empty()
+    for i in 0..key.len() {
+        let c=key.byte(i)
+        if (c>=65 && c<=90) || (c>=97 && c<=122) || (i>0 && digit(c)) {continue}
+        quote=true
+        break
+    }
+    if quote {return std.json.encode(key)}
+    key.clone()
+}
+fn qJsonHeader(node:JsonTree) -> u64 {
+    let prefix=ch(encodeJsonBlob(node),0)
+    if prefix==67 {return 2}
+    if prefix==68 {return 3}
+    if prefix==69 {return 5}
+    if prefix==70 {return 9}
+    1
+}
+fn qJsonChild(node:JsonTree,at:QJsonLoc,idx:u64,offset:u64) -> QJsonLoc {
+    let pos=QJsonLoc {path:at.full.clone(),id:offset,offset,parent:intv(at.id.to_i64())}
+    if node.kind=="array" {
+        pos.key=intv(idx.to_i64())
+        pos.full="${at.full}[$idx]"
+    } else {
+        let child=node.children[idx]
+        pos.key=txt(child.key)
+        pos.full="${at.full}.${qJsonLabel(child.key)}"
+        pos.offset+=jsonBlobKey(child).len()/2
+    }
+    pos
+}
+fn qJsonVisit(node:JsonTree,at:QJsonLoc,w:QJsonWalk,mut t:Table,level:u64,mut size:u64) fails {Problem} {
+    let complex=node.kind=="object" || node.kind=="array"
+    if w.tree || level>0 || !complex {
+        let value=if complex {jsonResult(node,w.binary)} else {jsonValue(node)?}
+        let atom=if complex {Value {}} else {value.clone()}
+        let parent=if w.tree {at.parent.clone()} else {Value {}}
+        let key=if w.tree || level>0 {at.key.clone()} else {Value {}}
+        let path=if !w.tree && level==0 {at.full.clone()} else {at.path.clone()}
+        let row=Row {id:t.rows.len().to_i64(),cells:[key,value,txt(node.kind),atom,intv(at.id.to_i64()),parent,txt(at.full),txt(path)]}
+        if w.hiddenJson {row.cells.push(w.input.clone())}
+        if w.hiddenRoot {row.cells.push(txt(w.root))}
+        for v in row.cells {size+=v.text.len()+48}
+        if size>67108864 {fail Problem {message:"JSON result exceeds limit",runtime:true}}
+        t.rows.push(row)
+    }
+    if !complex || (!w.tree && level>0) {return}
+    let offset=at.offset+qJsonHeader(node)
+    for j in 0..node.children.len() {
+        let child=node.children[j]
+        let loc=qJsonChild(node,at,j,offset)
+        qJsonVisit(child,loc,w,mut t,level+1,mut size)?
+        offset=loc.offset+encodeJsonBlob(child).len()/2
+    }
+}
+fn qJsonSelect(node:JsonTree,steps:Vec<JsonStep>,loc:QJsonLoc,w:QJsonWalk,mut t:Table,level:u64) fails {Problem} {
+    if level>=steps.len() {
+        let start=loc.clone()
+        start.parent=Value {}
+        start.full=w.root.clone()
+        let bytes:u64=0
+        qJsonVisit(node,start,w,mut t,0,mut bytes)?
+        return
+    }
+    let idx=jsonIndex(node,steps[level])
+    if idx>=node.children.len() {return}
+    let offset=loc.offset+qJsonHeader(node)
+    for j in 0..idx {
+        let item=qJsonChild(node,loc,j,offset)
+        offset=item.offset+encodeJsonBlob(node.children[j]).len()/2
+    }
+    let child=qJsonChild(node,loc,idx,offset)
+    qJsonSelect(node.children[idx],steps,child,w,mut t,level+1)?
+}
+fn qJsonTable(spec:QFunction,vals:Vec<Value>,mut t:Table) fails {Problem} {
+    for name in ["key","value","type","atom","id","parent","fullkey","path"] {qFunctionCol(mut t,name,false)}
+    if spec.json {qFunctionCol(mut t,"json",true)}
+    if spec.root {qFunctionCol(mut t,"root",true)}
+    if vals.is_empty() || vals[0].kind==0 || (vals.len()>1 && vals[1].kind==0) {return}
+    let root=if vals.len()>1 {plain(vals[1])} else {"$"}
+    let specName=upper(spec.name)
+    let w=QJsonWalk {binary:specName.starts_with("JSONB_"),tree:specName.ends_with("_TREE"),input:vals[0].clone(),root,hiddenJson:spec.json,hiddenRoot:spec.root}
+    let node=jsonInput(vals[0])?
+    let steps=jsonPath(node,w.root,w.root,false,false)?
+    qJsonSelect(node,steps,QJsonLoc {},w,mut t,0)?
+}

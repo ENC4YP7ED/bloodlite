@@ -1,0 +1,45 @@
+namespace bloodlite
+
+// Resolve at a comparison site. Merely returning an expression marked
+// COLLATE does not require the comparator to exist.
+fn resolvedCollation(name:str) -> str fails {Problem} {
+    let k=upper(name)
+    if k=="" || k=="NOCASE" || k=="BINARY" || k=="RTRIM" || k=="UINT" || k=="DECIMAL" {return k}
+    fail Problem {message:"no such collation sequence: $name"}
+}
+
+// The same keys back sorting, hashing, uniqueness checks and index storage.
+// A digit run compares by significant length and then by its digits.
+// Using a digit marker leaves non-digits in their original bytewise order.
+fn unsignedRunsKey(v:Value) -> Value {
+    let b=valueBytes(v)
+    let out=std.bytes.Bytes.new()
+    let i:u64=0
+    while i<b.len() {
+        if !digit(b[i]) {out.push_byte(b[i]);i+=1;continue}
+        while i<b.len() && b[i]==48 {i+=1}
+        let start=i
+        while i<b.len() && digit(b[i]) {i+=1}
+        out.push_byte(48)
+        out.push_str(std.text.fmt_hex_u64_upper(i-start,16))
+        for j in start..i {out.push_byte(b[j])}
+    }
+    txt(std.enc.hex_str_in(out,.Upper))
+}
+fn decimalKey(v:Value) -> Value {
+    let n=exactParse(plain(v)) ?? ExactNumber {}
+    if n.digits.is_empty() {return txt("1")}
+    let out=std.bytes.Bytes.new()
+    let scale=exactPosition(n)
+    out.push_byte(if n.negative {48} else {50})
+    let rank=if n.negative {2147483648i64-scale} else {2147483648i64+scale}
+    out.push_str(std.text.fmt_hex_u64_upper(rank.to_u64(),16))
+    let i:u64=0
+    while i<n.digits.len() && n.digits[i]==0 {i+=1}
+    for j in 0..n.digits.len()-i {
+        let d=n.digits[n.digits.len()-1-j]
+        out.push_byte(if n.negative {57-d} else {48+d})
+    }
+    out.push_byte(if n.negative {58} else {47})
+    txt(out.to_str() ?? "")
+}

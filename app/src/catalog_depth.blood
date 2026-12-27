@@ -1,0 +1,143 @@
+namespace bloodlite
+
+// The schema branch shares its first page with the database header.
+// On its first overflow all existing dividers fit on an ordinary child.
+// Subsequent child splits use the normal integer-key branch balancer.
+fn schemaBranchRoot(width:u64,prior:[u8],right:u64) -> SchemaLeaf {
+    let node=blankSchemaLeaf(width,0,100)
+    node.page.copy_from_slice(0,prior,0,width)
+    page_start(width,mut node.page,100,5)
+    node.page.put_u32_be(108,right.to_u32())
+    node.state.extra=4
+    node
+}
+
+fn promoteSchemaBranch(mut tree:GrowthTree,mut dst:std.bytes.Bytes,roots:[u8]) -> bool fails {std.NotFound} {
+    let width=tree.width
+    let child=tree.levels[0].nodes[0].clone()
+    child.base=newPage(width,mut dst,roots)
+    let right=child.base/width+1
+    let parent=schemaBranchRoot(width,child.page,right)
+    let header=std.num.min(child.state.top,112+2*child.state.entries.len())
+    child.page.copy_within(0,100,header)
+    for i in header..child.state.top {child.page.set(i,0)}
+    child.state.h=0
+    let last=tree.levels[0].slots.len()-1
+    let slot=tree.levels[0].slots[last].clone()
+    if !trySchemaInsert(mut child,tree.levels[0].raw,slot)? {return false}
+    tree.levels[0].nodes[0]=child
+    tree.levels[0].ends[0]+=1
+    tree.levels.push(GrowthLevel {nodes:[parent],ends:[0],tag:5,right})
+    true
+}
+
+fn schemaSeparator(width:u64,leaf:SchemaLeaf,mut record:std.bytes.Bytes) -> bool {
+    if leaf.state.entries.is_empty() {return false}
+    record.clear()
+    record.push_u32_be((leaf.base/width+1).to_u32())
+    put_var(mut record,leaf.state.entries[leaf.state.entries.len()-1].key.to_u64())
+    true
+}
+
+// Allocate a new interior page immediately after the leaf that forces
+// the split, including when later statements reserve named root pages.
+fn advanceSchemaBranch(mut tree:GrowthTree,mut dst:std.bytes.Bytes,roots:[u8],leaves:Vec<SchemaLeaf>) -> bool fails {std.NotFound} {
+    let width=tree.width
+    let count=leaves.len()-1
+    if tree.levels.is_empty() {
+        // A divider occupies four page bytes, a varint and a pointer.
+        if 112+15*count<=width {return true}
+        let used:u64=112
+        for i in 0..count {
+            let entries=leaves[i].state.entries
+            if entries.is_empty() {return false}
+            used+=6+var_size(entries[entries.len()-1].key.to_u64())
+        }
+        if used<=width {return true}
+        let node=schemaBranchRoot(width,dst,leaves[0].base/width+1)
+        tree.levels.push(GrowthLevel {nodes:[node],ends:[0],tag:5})
+    }
+    let previous=tree.levels[0].slots.len()
+    if previous>count {return false}
+    let start=if previous>3 {previous-3} else {0u64}
+    let record=std.bytes.Bytes.new()
+    while start<previous {
+        if !schemaSeparator(width,leaves[start],mut record) {return false}
+        let slot=tree.levels[0].slots[start]
+        if !std.bytes.eq(record,tree.levels[0].raw.view_range(slot.pos,slot.pos+slot.size)) {break}
+        start+=1
+    }
+    if start<previous && !trimGrowthSuffix(mut tree.levels[0],previous-start)? {return false}
+    for i in start..count {
+        if !schemaSeparator(width,leaves[i],mut record) {return false}
+        let next=leaves[i+1].base/width+1
+        if tree.levels.len()==1 {
+            tree.levels[0].right=next
+            tree.levels[0].nodes[0].page.put_u32_be(108,next.to_u32())
+            if !addGrowthCell(mut tree.levels[0],record)? && !promoteSchemaBranch(mut tree,mut dst,roots)? {return false}
+        } else if !appendGrowth(mut tree,mut dst,roots,record,next)? {return false}
+    }
+    true
+}
+
+// Recover ranks from the stored pointer arrays. The promoted key
+// belongs in the lower stream, but is absent from both lower siblings.
+fn loadCatalogLevel(mut level:GrowthLevel,mut node:SchemaLeaf) {
+    for c in mut node.state.entries {
+        c.key=level.slots.len().to_i64()
+        level.slots.push(PageCell {key:c.key,pos:level.raw.len(),size:c.size,spilled:false})
+        level.raw.push_bytes(node.page.view_range(c.pos,c.pos+c.size))
+    }
+    level.nodes.push(node.clone())
+    level.ends.push(level.slots.len())
+    level.right=be(node.page,node.state.h+8,4)
+}
+
+fn appendDeepCatalog(mut image:std.bytes.Bytes,db:Database,row:Row,mut root:SchemaLeaf) -> bool fails {std.Malformed,std.NotFound} {
+    let width=db.pageSize
+    let tree=GrowthTree {width}
+    let children:Vec<SchemaLeaf> = []
+    let lower=GrowthLevel {tag:5}
+    let right=be(root.page,108,4)
+    if right<2 || right>image.len()/width {return false}
+    if image.byte((right-1)*width)==5 {
+        for j in 0..root.state.entries.len()+1 {
+            let at=if j==root.state.entries.len() {108u64} else {root.state.entries[j].pos}
+            let no=be(root.page,at,4)
+            let node=catalogNode(image,width,no,db.clearMode!=0)?
+            if node.page.byte(0)!=5 {return false}
+            let group=catalogChildren(image,width,node,db.clearMode!=0)?
+            for leaf in group {children.push(leaf.clone())}
+            loadCatalogLevel(mut lower,mut node)
+            if j<root.state.entries.len() {
+                let key=root.state.entries[j].key
+                let pos=lower.raw.len()
+                lower.raw.push_u32_be(lower.right.to_u32())
+                put_var(mut lower.raw,key.to_u64())
+                lower.slots.push(PageCell {key:lower.slots.len().to_i64(),pos,size:lower.raw.len()-pos,spilled:false})
+            }
+        }
+        tree.levels.push(lower)
+    } else {
+        children=catalogChildren(image,width,root,db.clearMode!=0)?
+    }
+    let top=GrowthLevel {tag:5}
+    loadCatalogLevel(mut top,mut root)
+    tree.levels.push(top)
+    let roots=std.bytes.Bytes.zeroed(1)
+    if db.autoVac!=0 {roots.set(0,2)}
+    let count=children.len()
+    let deep=tree.levels.len()>1
+    if addSchemaRecord(db.encoding,width,mut image,roots,mut children,row,deep)?!="" {return false}
+    if !deep && count!=children.len() {
+        let start=if count>3 {count-3} else {0u64}
+        let pages:Vec<u64> = []
+        for j in start..children.len() {pages.push(children[j].base)}
+        pages.sort_by {a,b=>a.cmp(b)}
+        for j in start..children.len() {children[j].base=pages[j-start]}
+    }
+    if !advanceSchemaBranch(mut tree,mut image,roots,children)? {return false}
+    for leaf in children {image.copy_from_slice(leaf.base,leaf.page,0,width)}
+    flushGrowth(tree,mut image)
+    true
+}

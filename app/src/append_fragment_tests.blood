@@ -1,0 +1,41 @@
+namespace bloodlite
+
+test "a bound insert reuses an interior hole before promoting a fragmented root" {
+    let c=Connection.new()
+    c.exec("PRAGMA page_size=512")?
+    c.exec("CREATE TABLE t(k INTEGER PRIMARY KEY,x BLOB)")?
+    let st=c.prepare("INSERT INTO t VALUES(?1,?2)")?
+    for k in 1..8 {
+        st.bind(1,intv(k.to_i64()))?
+        st.bind(2,Value.from_blob(std.bytes.Bytes.zeroed(55)))?
+        assert stepBound(mut st,mut c.engine)?
+    }
+    let old=c.snapshot()
+    let third=be(old,512+12,2)
+    c.exec("DELETE FROM t WHERE k=3")?
+    let before=c.snapshot()
+    assert be(before,512+1,2)==third
+    c.exec("BEGIN")?
+    st.bind(1,intv(8))?
+    st.bind(2,Value.from_blob(std.bytes.Bytes.zeroed(28)))?
+    assert stepBound(mut st,mut c.engine)?
+    assert be(c.engine.data,512+1,2)==third
+    assert be(c.engine.data,512+20,2)==third+27
+    assert c.engine.db.pages==2
+    c.exec("SAVEPOINT tail")?
+    st.bind(1,intv(9))?
+    st.bind(2,Value.from_blob(std.bytes.Bytes.zeroed(160)))?
+    assert stepBound(mut st,mut c.engine)?
+    assert c.engine.db.pages==4
+    assert be(c.engine.data,1024+1,2)==third
+    assert be(c.engine.data,1024+20,2)==third+27
+    assert std.bytes.eq(c.snapshot(),before)
+    c.exec("ROLLBACK TO tail")?
+    assert c.engine.db.pages==2
+    assert stepBound(mut st,mut c.engine)?
+    c.exec("RELEASE tail")?
+    c.exec("COMMIT")?
+    let db=Connection.open(c.snapshot())?
+    let q=db.prepare("SELECT count(*),sum(length(x)),max(k) FROM t")?
+    assert q.step(mut db)? && q.column(0)?.num==8 && q.column(1)?.num==518 && q.column(2)?.num==9
+}

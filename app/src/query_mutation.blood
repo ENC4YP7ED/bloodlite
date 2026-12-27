@@ -1,0 +1,89 @@
+namespace bloodlite
+
+// DML plans resolve names and expressions against the schema only. Do not
+// run a modification, evaluate an assignment, or invoke a trigger to plan it.
+fn qeMutation(c:Cursor,db:Database,s:Session,depth:u64,numeric:bool,mut out:ResultSet) -> Vec<QStep> fails {Problem} {
+    let cmd=c.clone()
+    let del=eat(mut cmd,"DELETE")
+    if del {need(mut cmd,"FROM")?} else {
+        need(mut cmd,"UPDATE")?
+        if eat(mut cmd,"OR") {let _=readPolicy(mut cmd)?}
+    }
+    let before=cmd.at
+    let name=dbName(mut cmd)?
+    let i=findTable(db,name)?
+    let t=db.tables[i].clone()
+    let label=if cmd.at==before+3 {"${cmd.ts[before].value}.$name"} else {name.clone()}
+    let scope=t.clone()
+    if eat(mut cmd,"AS") {
+        label=ident(mut cmd)?
+        scope.name=label.clone()
+    }
+    let p=QPlan {source:name.clone()}
+    if eat(mut cmd,"NOT") {need(mut cmd,"INDEXED")?;p.hint="-"}
+    else if peek(cmd)=="INDEXED" {
+        qIndexHint(mut cmd,mut t,db,name)?
+        p.hint=cmd.ts[cmd.at-1].value.clone()
+    }
+    // A subquery has its own scope. The outer modification still owns
+    // the table scan, with nested reads reported by qeSubqueries.
+    let nested=false
+    let from=false
+    let where=cmd.ts.len()-1
+    loop (j:u64=cmd.at) {
+        if j+1>=cmd.ts.len() {break}
+        if cmd.ts[j].key=="(" {
+            if cmd.ts[j+1].key=="SELECT" || cmd.ts[j+1].key=="VALUES" {nested=true}
+            continue(qClose(cmd,j)?+1)
+        }
+        if cmd.ts[j].key=="FROM" {from=true}
+        if cmd.ts[j].key=="WHERE" {where=j}
+        continue(j+1)
+    }
+    if nested || from {
+        if numeric {fail qnUnsupported()}
+        cmd.at=where
+        if where+1<cmd.ts.len() {
+            p.filters=try {predicate(mut cmd,scope)?} catch {_=>Expr {val:intv(1)}}
+        }
+    } else {
+        if !del {let _=parseSet(mut cmd,t,scope)?}
+        let clear=del && done(cmd)
+        p.filters=predicate(mut cmd,scope)?
+        let rs=ResultSet {}
+        let _=returning(mut cmd,t,mut rs)?
+        if clear {
+            for o in db.objects {if same(o.tbl,name) && triggerApplies(o,"DELETE",s.settings.recursive) {clear=false;break}}
+            if clear {return []}
+        }
+    }
+    for j in 0..t.cols.len() {p.terms.push(colExpr(t,j))}
+    qChooseScan(mut t,db,name,p.hint,mut p,s)?
+    t.name=label
+    for route in mut p.routes {route.cover=false}
+    let node=if p.routes.is_empty() {QStep {text:qeIndex(t,db,p.index,false,p.filters,false)}} else {qsExplain(t,db,p.routes)}
+    if numeric {
+        if p.routes.len()>1 {fail qnUnsupported()}
+        // A DELETE opens its target after the rowset and initial null,
+        // an UPDATE also reserves a return address for the write loop.
+        let pc=if del {3u64} else {4u64}
+        let stats=qsRead(db,name)
+        if stats.is_empty() {stats.push(QStatKey {name:"",counts:[200]})}
+        // The seek collects keys. Loading the row to write is outside the search cost.
+        let used=Set.new<u64>()
+        qNeeds(p.filters,mut used)
+        let path=if p.index<db.objects.len() {qsSingle(t,db,name,p.hint,p.filters,used,[],stats,false)} else {qsSingle(t,Database {tables:[]},name,"",p.filters,used,[],stats,false)}
+        let cost=path.cost
+        if p.index<db.objects.len() {pc+=1}
+        if t.without && p.index>=db.objects.len() {
+            if t.primary.columns.len()!=1 {fail qnUnsupported()}
+            let b=qeBounds(t,p.filters,t.primary.columns[0])
+            cost=if b.eq {39u64} else if b.low || b.high {qsRange(stats[0].counts[0],b,false)+14} else {stats[0].counts[0]+14}
+        }
+        if cost==std.u64.MAX {fail qnUnsupported()}
+        qnPut(mut out,pc,0,cost,node.text)
+    }
+    let steps=[node]
+    if nested {qeSubqueries(c,p,db,s,depth,mut steps)?}
+    steps
+}

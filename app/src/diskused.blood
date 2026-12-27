@@ -1,0 +1,89 @@
+namespace bloodlite
+
+// Disk analysis resolves names against the current connection. Update
+// the small namespace snapshot after any preceding ATTACH, DETACH or DDL.
+// This native shell profile has no dbstat virtual table provider.
+fn diskNamespace(eng:Engine) {
+    let names:Vec<str> = []
+    let shadow=tableIndex(eng.db,"dbstat")<eng.db.tables.len() || hasObject(eng.db,"view","dbstat")
+    for item in eng.aux {
+        names.push(item.name.clone())
+        if tableIndex(item.db,"dbstat")<item.db.tables.len() || hasObject(item.db,"view","dbstat") {shadow=true}
+    }
+    let _=std.hot.try_with_box_mut<ShellServices,bool>(eng.state.hostSource,|mut service|{
+        service.schemas=names.clone()
+        service.shadow=shadow
+        true
+    })
+}
+
+// The CLI includes the failing SQL in the diagnostic. Build the DDL
+// from the metric list and the analysis statement with two separately
+// escaped representations of the database name. Neither is run as SQL.
+fn diskCreateStatement(target:str) -> str {
+    let cols=["name text","tblname text","is_index boolean","is_without_rowid boolean","nentry int",
+        "leaf_entries int","depth int","payload int","ovfl_payload int","ovfl_cnt int","mx_payload int",
+        "int_pages int","leaf_pages int","ovfl_pages int","int_unused int","leaf_unused int","ovfl_unused int","int_entries int"]
+    let comments=["A table or index","Table that owns name","TRUE if it is an index","TRUE if WITHOUT ROWID table",
+        "Number of entries in the BTree","Number of leaf entries","Depth of the b-tree","Total data stored in this table/index",
+        "Total data stored on overflow pages","Number of entries that use overflow","Maximum payload size",
+        "Interior pages used","Leaf pages used","Overflow pages used","Unused bytes on interior pages",
+        "Unused bytes on primary pages","Unused bytes on overflow pages","Btree cells on internal pages"]
+    let sql="CREATE TABLE $target(\n"
+    for i in 0..cols.len() {
+        let field=cols[i].clone()
+        if i+1<cols.len() {field.push(",")}
+        sql.push("   ")
+        sql.push(field)
+        for k in field.len()..26 {sql.push(" ")}
+        sql.push("-- ")
+        sql.push(comments[i])
+        sql.push("\n")
+    }
+    sql.push(");")
+    sql
+}
+fn diskAnalysisStatement(target:str,name:str) -> str {
+    let base=quotedName(name)
+    let schema=sqlQuote(txt(name))
+    let sql="WITH\n  allidx(idxname) AS (\n    SELECT name FROM $base.sqlite_schema WHERE type='index'\n  ),\n"
+    sql.push("  allobj(allname,tblname,isidx,isworowid) AS (\n    SELECT 'sqlite_schema',\n           'sqlite_schema',\n           0,\n           0\n")
+    sql.push("    UNION ALL\n    SELECT name,\n           tbl_name,\n           type='index',\n           EXISTS(SELECT 1\n")
+    sql.push("                    FROM pragma_index_list(sqlite_schema.name,$schema)\n                   WHERE pragma_index_list.origin='pk'\n")
+    sql.push("                     AND pragma_index_list.name NOT IN allidx)\n      FROM $base.sqlite_schema\n  )\n")
+    sql.push("INSERT INTO $target\n  SELECT\n    allname,\n    tblname,\n    isidx,\n    isworowid,\n")
+    sql.push("    sum(ncell),\n    sum((pagetype='leaf')*ncell),\n    max((length(if(path GLOB '*+*','',path))+3)/4),\n")
+    sql.push("    sum(payload),\n    sum((pagetype='overflow')*payload),\n    sum(path GLOB '*+000000'),\n    max(mx_payload),\n")
+    for t in ["internal","leaf","overflow"] {sql.push("    sum(pagetype='$t'),\n")}
+    for t in ["internal","leaf","overflow"] {sql.push("    sum((pagetype='$t')*unused),\n")}
+    sql.push("    sum(if(pagetype='internal',ncell))\n  FROM allobj CROSS JOIN dbstat($schema) \n")
+    sql.push("  WHERE dbstat.name=allobj.allname\n  GROUP BY allname;\n")
+    sql
+}
+
+fn shellDiskUsed(s:Session,v:Value) -> Value fails {Problem} {
+    let name="main"
+    if v.kind!=0 {
+        let raw=valueBytes(v)
+        name=std.text.from_utf8_lossy(raw[0..rawEnd(raw)])
+    }
+    if same(name,"temp") {return txt("cannot analyze \"temp\"")}
+    let binding=std.hot.try_with_box_mut<ShellServices,i64>(s.hostSource,|mut service|{
+        let found=same(name,"main")
+        for db in service.schemas {if same(db,name) {found=true;break}}
+        if !found {return 0i64}
+        if service.shadow {return 2i64}
+        1i64
+    }) ?? 0i64
+    if binding==0 {return txt("no such database")}
+    let token=randomBytes(s.randomSource,16)?
+    let target="temp.diskused"
+    target.push(std.enc.hex_str_in(token.view_of(),.Lower))
+    if s.queryOnly {
+        let create=diskCreateStatement(target)
+        fail Problem {runtime:true,message:"SQL run-time error: attempt to write a readonly database\nOriginal SQL: $create"}
+    }
+    let reason=if binding==2 {"'dbstat' is not a function"} else {"no such table: dbstat"}
+    let query=diskAnalysisStatement(target,name)
+    fail Problem {runtime:true,message:"SQL parse error: $reason\nOriginal SQL: $query"}
+}

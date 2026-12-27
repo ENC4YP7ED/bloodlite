@@ -1,0 +1,317 @@
+namespace bloodlite
+fn triggerText(c:Cursor,start:u64,stop:u64,t:Table,event:Mutation) -> str fails {Problem} {
+    let sql=""
+    let first=start
+    let j=start
+    while j+2<stop {
+        let old=c.ts[j].key=="OLD"
+        if (!old && c.ts[j].key!="NEW") || c.ts[j+1].key!="." {j+=1;continue}
+        let field=c.ts[j+2].value
+        let k=targetIndex(t,field)
+        if k>t.cols.len() || (old && event.op=="INSERT") || (!old && event.op=="DELETE") {
+            fail Problem {message:"no such column: ${c.ts[j].value}.$field"}
+        }
+        let row=if old {event.prior.clone()} else {event.after.clone()}
+        let v=if k==t.cols.len() {intv(row.id)} else {row.cells[k].clone()}
+        sql.push(sliceSql(c,first,j))
+        sql.push(" (")
+        if v.kind==3 {sql.push("'");sql.push(v.text.replace("'","''"));sql.push("'")}
+        else {sql.push(quote(v))}
+        sql.push(") ")
+        first=j+3
+        j=first
+    }
+    sql.push(sliceSql(c,first,stop))
+    sql
+}
+fn triggerApplies(obj:SchemaObject,op:str,allow:bool) -> bool {
+    if obj.kind!="trigger" || (obj.active && !allow) {return false}
+    let c=cursorOf(obj.sql)
+    for j in 3..c.ts.len() {
+        if c.ts[j].key=="ON" {break}
+        if c.ts[j].key==op {return true}
+    }
+    false
+}
+
+// A suspended write retains its current row, trigger statement and connection
+// counters. Child statements never keep a snapshot of the database or a
+// native stack frame alive. Resumption is depth-first in SQL statement order.
+struct TriggerFrame {
+    ti:u64=0, events:Vec<Mutation> = [], state:Session=Session {}, depth:u64=0
+    policy:str="", individual:bool=false, view:bool=false, last:i64=0
+    pending:Problem=Problem {message:""}, notify:bool=false
+    pos:u64=0, after:bool=false, checked:u64=0, applied:i64=0, returned:Vec<u64> = []
+    active:u64=0, priorActive:bool=false, scratch:Session=Session {}
+    body:str="", off:u64=0, line:u64=1
+}
+fn openTrigger(mut db:Database,mut frame:TriggerFrame) -> bool fails {Problem} {
+    let ti=frame.ti
+    let state=frame.state
+    let event=frame.events[frame.pos].clone()
+    if event.generatedId && !frame.after {triggerRowId(db.tables[ti],mut event.after,-1)}
+    let phase=if frame.view {"INSTEAD"} else if frame.after {"AFTER"} else {"BEFORE"}
+    while frame.checked<db.objects.len() {
+        frame.checked+=1
+        let ix=db.objects.len()-frame.checked
+        let obj=db.objects[ix].clone()
+        if obj.kind!="trigger" || (obj.active && !state.settings.recursive) || !same(obj.tbl,db.tables[ti].name) {continue}
+        let c=cursorOf(obj.sql)
+        need(mut c,"CREATE")?;need(mut c,"TRIGGER")?
+        let _=dbName(mut c)?
+        let timing=if eat(mut c,"INSTEAD") {need(mut c,"OF")?;"INSTEAD"} else if eat(mut c,"AFTER") {"AFTER"} else {let _=eat(mut c,"BEFORE");"BEFORE"}
+        if timing!=phase {continue}
+        if !eat(mut c,event.op) {continue}
+        if eat(mut c,"OF") {
+            let yes=false
+            loop (j:u64=0) {
+                let col=colIndex(db.tables[ti],ident(mut c)?)
+                for f in event.fields {if f==col {yes=true}}
+                if !eat(mut c,",") {break}
+                continue(j+1)
+            }
+            if !yes {continue}
+        }
+        need(mut c,"ON")?
+        let _=dbName(mut c)?
+        if eat(mut c,"FOR") {need(mut c,"EACH")?;need(mut c,"ROW")?}
+        // The reference checks the call depth on entry, before running WHEN.
+        if frame.depth>=1000 {fail Problem {runtime:true,message:"triggers nested too deep"}}
+        // A trigger invocation owns a separate stream shared by WHEN and
+        // every statement in this activation. Never advance the caller's.
+        rejectStoredReads(c,c.at,c.ts.len())?
+        if !state.settings.trusted {checkSafeRandom(c)?}
+        let local=state
+        if state.statementSource!=0 {local.statementSource=openStatementRandom()}
+        let accepted=try {triggerWhen(mut c,db.tables[ti],event,local)?}
+            catch {p=>{closeStatementRandom(local.statementSource);fail p}}
+        if !accepted {closeStatementRandom(local.statementSource);continue}
+        frame.body=try {triggerText(c,c.at,c.ts.len()-2,db.tables[ti],event)?}
+            catch {p=>{closeStatementRandom(local.statementSource);fail p}}
+        frame.active=ix+1
+        frame.priorActive=obj.active
+        frame.scratch=local
+        frame.scratch.inTrigger=true
+        frame.off=0
+        frame.line=1
+        db.objects[ix].active=true
+        return true
+    }
+    false
+}
+fn triggerWhen(mut c:Cursor,t:Table,event:Mutation,state:Session) -> bool fails {Problem} {
+    if eat(mut c,"WHEN") {
+        let first=c.at
+        while !done(c) && peek(c)!="BEGIN" {c.at+=1}
+        let pred=cursorOf(triggerText(c,first,c.at,t,event)?)
+        let ex=parseExpr(mut pred,emptyTable(),1,0)?
+        finish(pred)?
+        if !truth(evalExpr(ex,emptyRow(),state)?) {return false}
+    }
+    need(mut c,"BEGIN")?
+    true
+}
+fn closeTrigger(mut db:Database,mut frame:TriggerFrame) {
+    if frame.active==0 {return}
+    db.objects[frame.active-1].active=frame.priorActive
+    closeStatementRandom(frame.scratch.statementSource)
+    frame.scratch.statementSource=0
+    frame.state.total=frame.scratch.total
+    frame.active=0
+    frame.body=""
+}
+fn nextTriggeredRow(mut frame:TriggerFrame) {
+    frame.after=false
+    frame.checked=0
+    frame.pos+=1
+}
+fn triggerRowId(t:Table,mut row:Row,id:i64) {
+    row.id=id
+    for i in 0..t.cols.len() {if t.cols[i].pk {row.cells[i]=intv(id)}}
+}
+// Retain the versions written by an UPDATE and its trigger bodies for
+// primary leaf replay. Skip tables too large to fit in one local leaf.
+fn recordPrimaryWrite(mut t:Table,row:Row,width:u64) {
+    if t.without && 8+6*t.rows.len()<=width && t.replacementRows.len()<width {
+        t.replacementRows.push(row.clone())
+    }
+}
+fn applyTriggeredRow(mut db:Database,mut frame:TriggerFrame) -> bool fails {Problem} {
+    let ti=frame.ti
+    // A BEFORE program or the preceding VALUES row may have inserted
+    // other rows. Allocate the implicit key only when this row is applied.
+    if !frame.view && !frame.notify && frame.events[frame.pos].generatedId {
+        let high=highRow(db.tables[ti])
+        if high==std.i64.MAX {fail Problem {message:"database or disk is full",runtime:true}}
+        let id=high+1
+        let reserved=frame.events[frame.pos].after.id
+        if db.tables[ti].auto && id<reserved {id=reserved}
+        if id!=reserved {
+            triggerRowId(db.tables[ti],mut frame.events[frame.pos].after,id)
+            computeRow(db.tables[ti],mut frame.events[frame.pos].after,frame.state)?
+            if db.tables[ti].auto {let name=db.tables[ti].name.clone();setSequence(mut db,name,id)?}
+        }
+    }
+    let effect=frame.events[frame.pos]
+    if !frame.view && !frame.notify {
+        let n=db.tables[ti].rows.len()
+        let j=n
+        if effect.op!="INSERT" {
+            for k in 0..n {if db.tables[ti].rows[k].id==effect.prior.id {j=k;break}}
+            if j==n {return false}
+        }
+        if effect.op=="DELETE" {let _=db.tables[ti].rows.remove(j) ?? emptyRow()}
+        else {
+            if !resolveConflict(mut db.tables[ti],effect.after,db.objects,mut j,frame.policy)? {return false}
+            if effect.op=="INSERT" {
+                db.tables[ti].rows.push(effect.after.clone())
+                if !db.tables[ti].without {
+                    frame.state.last=effect.after.id
+                    // A conditional AFTER statement can skip rows between
+                    // updates. Keep their insertions at the original position.
+                    if frame.events.len()>1 {
+                        db.tables[ti].replacementRows.push(effect.after.clone())
+                    }
+                }
+            } else {
+                db.tables[ti].rows[j]=effect.after.clone()
+                recordPrimaryWrite(mut db.tables[ti],effect.after,db.pageSize)
+            }
+        }
+    }
+    frame.applied+=1
+    if frame.depth==0 {frame.returned.push(frame.pos)}
+    if frame.state.fk && !frame.view && !frame.notify {cascade(mut db,ti,effect,mut frame.state,frame.depth)?}
+    true
+}
+fn finishNested(mut db:Database,mut frame:TriggerFrame) fails {Problem} {
+    let ti=frame.ti
+    if frame.view {
+        let _=db.tables.remove(ti) ?? emptyTable()
+        frame.state.last=frame.last
+        frame.state.changes=0
+    } else {
+        if frame.state.fk && !db.tables[ti].refs.is_empty() {touchReferences(mut db,ti,frame.events)?}
+        if frame.individual {db.tables[ti].individualDelete=true}
+        frame.state.changes=frame.applied
+        frame.state.total+=frame.applied
+    }
+}
+// A row created by this statement can be overwritten by an AFTER program
+// before the pager sees it. Preserve both versions in write order so a
+// resized record reuses or frees its original cell on the leaf page.
+fn rememberTriggerEdit(mut db:Database,frame:TriggerFrame) {
+    if !frame.after || frame.notify || frame.view || db.tables[frame.ti].without {return}
+    let event=frame.events[frame.pos]
+    if event.op!="INSERT" && event.op!="UPDATE" {return}
+    let ti=frame.ti
+    let n=db.tables[ti].rows.len()
+    for off in 0..n {
+        let row=db.tables[ti].rows[n-off-1]
+        if row.id!=event.after.id {continue}
+        let m=db.tables[ti].replacementRows.len()
+        let recorded=m!=0 && db.tables[ti].replacementRows[m-1].id==row.id
+        let prior=if recorded {db.tables[ti].replacementRows[m-1].clone()} else {event.after.clone()}
+        let changed=false
+        for j in 0..row.cells.len() {
+            let a=prior.cells[j]
+            let b=row.cells[j]
+            if a.kind!=b.kind || a.num!=b.num || a.real.to_bits()!=b.real.to_bits() || a.text!=b.text {changed=true;break}
+        }
+        if changed {
+            let copy=row.clone()
+            if !recorded {db.tables[ti].replacementRows.push(prior)}
+            db.tables[ti].replacementRows.push(copy)
+        }
+        return
+    }
+}
+fn triggerStep(mut db:Database,mut frame:TriggerFrame,mut nested:Vec<TriggerFrame>) fails {Problem} {
+    let q=scan(frame.body,mut frame.off,mut frame.line)
+    if done(q) {return}
+    if peek(q)=="SELECT" {
+        if frame.scratch.settings.trusted && !frame.scratch.describe && !frame.scratch.evalSnapshot && hasTryEval(q) {
+            evalTriggerSelect(mut q,mut db,mut frame)?
+        } else {let _=runQuery(mut q,db,frame.scratch,0)?}
+    } else {
+        if peek(q)!="INSERT" && peek(q)!="UPDATE" && peek(q)!="DELETE" && peek(q)!="REPLACE" {fail syntax(q)}
+        let discarded=ResultSet {}
+        let _=stageWrite(mut q,mut db,mut frame.scratch,mut discarded,frame.depth+1,mut nested)?
+        if nested.is_empty() {rememberTriggerEdit(mut db,frame)}
+        if !discarded.names.is_empty() {fail Problem {message:"cannot use RETURNING in a trigger"}}
+    }
+}
+fn runTriggerFrames(mut db:Database,mut frame:TriggerFrame) fails {Problem} {
+    let stack:Vec<TriggerFrame> = []
+    let nested:Vec<TriggerFrame> = []
+    try {
+        loop {
+            if frame.pos>=frame.events.len() {
+                if stack.is_empty() {break}
+                finishNested(mut db,mut frame)?
+                let state=frame.state
+                let pending=frame.pending.clone()
+                frame=stack.pop() ?? TriggerFrame {}
+                frame.scratch=state
+                rememberTriggerEdit(mut db,frame)
+                if !pending.message.is_empty() {fail pending}
+                continue
+            }
+            if frame.active!=0 {
+                if frame.off>=frame.body.len() {closeTrigger(mut db,mut frame);continue}
+                try {triggerStep(mut db,mut frame,mut nested)?}
+                catch {p=>{
+                    if !p.skipped {fail p}
+                    closeTrigger(mut db,mut frame)
+                    nextTriggeredRow(mut frame)
+                }}
+                if !nested.is_empty() {
+                    stack.push(frame.clone())
+                    frame=nested.pop() ?? TriggerFrame {}
+                }
+                continue
+            }
+            if openTrigger(mut db,mut frame)? {continue}
+            if !frame.after && applyTriggeredRow(mut db,mut frame)? && !frame.view {
+                frame.after=true
+                frame.checked=0
+            } else {nextTriggeredRow(mut frame)}
+        }
+    } catch {p=>{
+        closeTrigger(mut db,mut frame)
+        while !stack.is_empty() {
+            // FAIL can retain rows but only completed substatements advance total_changes().
+            if frame.view {let _=db.tables.remove(frame.ti) ?? emptyTable()}
+            let total=frame.state.total
+            frame=stack.pop() ?? TriggerFrame {}
+            frame.scratch.total=total
+            closeTrigger(mut db,mut frame)
+        }
+        fail p
+    }}
+}
+fn fireTriggers(mut db:Database,ti:u64,event:Mutation,mut state:Session,depth:u64) fails {Problem} {
+    let frame=TriggerFrame {ti,events:[event.clone()],state,depth,notify:true}
+    runTriggerFrames(mut db,mut frame)?
+    state=frame.state
+}
+fn replayEvents(mut db:Database,ti:u64,events:Vec<Mutation>,mut state:Session,depth:u64,isView:bool,policy:str,mut output:ResultSet,mut applied:i64) fails {Problem} {
+    let frame=TriggerFrame {ti,events:events.clone(),state,depth,view:isView,policy:policy.clone()}
+    try {runTriggerFrames(mut db,mut frame)?}
+    catch {p=>{state=frame.state;applied=frame.applied;fail p}}
+    state=frame.state
+    applied=frame.applied
+    if !output.rows.is_empty() {
+        let returningRows:Vec<Row> = []
+        for pos in frame.returned {
+            if pos>=output.rows.len() {continue}
+            let row=frame.events[pos].after
+            if !frame.events[0].projection.is_empty() && row.id!=output.rows[pos].id {
+                let fresh=ResultSet {}
+                projectRow(frame.events[0].projection,row,state,mut fresh)?
+                returningRows.push(fresh.rows[0].clone())
+            } else {returningRows.push(output.rows[pos].clone())}
+        }
+        output.rows=returningRows
+    }
+}

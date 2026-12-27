@@ -1,0 +1,363 @@
+namespace bloodlite
+
+// Reserve catalog pages as the schema grows. A split or overflow can take
+// the next page number between any two CREATEs. The scratch image contains
+// only catalog pages, so its growth offsets the dense root numbers below.
+struct CloneCatalog {
+    encoding:u64, width:u64, data:std.bytes.Bytes, leaves:Vec<SchemaLeaf>
+}
+// Recover fragments (one to three bytes) between adjacent released
+// records. The remaining free-list headers survive when the gap at the
+// front absorbs the resulting block.
+fn cloneTrim(mut node:SchemaLeaf,low:i64,high:i64) {
+    trimSibling(mut node,low,high,false,true)
+}
+
+fn trimSibling(mut node:SchemaLeaf,low:i64,high:i64,replacing:bool,preserveReleased:bool) {
+    let prior=node.state.clone()
+    trimSchemaLeaf(mut node,low,high)
+    let free:Vec<FreeBlock> = []
+    for gap in node.state.free {
+        let start=if free.is_empty() {node.state.top} else {free[free.len()-1].pos+free[free.len()-1].size}
+        let distance=gap.pos-start
+        if distance<=3 && distance<=node.state.fragments {
+            if free.is_empty() {node.state.top=gap.pos+gap.size}
+            else {free[free.len()-1].size+=distance+gap.size}
+            node.state.fragments-=distance
+        } else {free.push(gap.clone())}
+    }
+    // Track runs released from a directory whose physical offsets turn
+    // back upward. Each earlier free block keeps its former links in the
+    // released payload when the next lower run is joined to its front.
+    let seams:Vec<u64> = []
+    for gap in prior.free {
+        // A cloned directory is assembled by inserting temporary records
+        // before filling the final entries. Earlier free-block headers
+        // survive below the new top when those records coalesce.
+        if preserveReleased || prior.free.len()==1 || gap.pos>=node.state.top {seams.push(gap.pos)}
+    }
+    for j in 1..prior.entries.len() {
+        let c=prior.entries[j]
+        let prev=prior.entries[j-1]
+        // When an incoming run bridges two previously released ranges,
+        // its upper free-block header survives the merge with the lower.
+        if replacing && (c.key<low || c.key>high) && c.pos+c.size==prev.pos && (prev.key<low || prev.key>high) {
+            for earlier in prior.entries {
+                if earlier.key>=prev.key {break}
+                if earlier.pos+earlier.size!=c.pos || (earlier.key<low)!=(c.key<low) || (earlier.key>high)!=(c.key>high) {continue}
+                let head=j-1
+                while head>0 && prior.entries[head].pos+prior.entries[head].size==prior.entries[head-1].pos {
+                    head-=1
+                }
+                let after=prior.entries[head].pos+prior.entries[head].size
+                for upper in prior.entries {
+                    if upper.key>=prior.entries[head].key {break}
+                    if upper.pos==after && (upper.key<low)==(c.key<low) && (upper.key>high)==(c.key>high) {
+                        seams.push(c.pos);break
+                    }
+                }
+                break
+            }
+        }
+        if (c.key<low || c.key>high) && (prev.key<low || prev.key>high) && prev.pos+prev.size==c.pos {
+            for earlier in prior.entries {
+                if earlier.pos==c.pos+c.size && earlier.key<prev.key && (earlier.key<low || earlier.key>high) {
+                    seams.push(c.pos);break
+                }
+            }
+        }
+    }
+    for pos in seams {
+        let end=if pos<node.state.top {node.state.top} else {0u64}
+        let next:u64=0
+        for gap in free {
+            if gap.pos>pos {next=gap.pos;break}
+            if gap.pos+gap.size>pos {end=gap.pos+gap.size}
+        }
+        if end>=pos+4 {
+            node.page.put_u16_be(pos,next.to_u16())
+            node.page.put_u16_be(pos+2,(end-pos).to_u16())
+        }
+    }
+    node.state.free=free
+    sync_leaf(mut node.page,node.state)
+}
+// A sibling redistribution can rebuild a page without zeroing its old
+// pointer directory. Retry insertion with that page's original byte storage
+// when the remaining free bytes cannot hold incoming cells contiguously.
+fn cloneRedistribute(mut plan:CloneCatalog,target:u64,key:i64,cell:[u8]) -> str fails {std.NotFound} {
+    let roots=std.bytes.Bytes.new()
+    let pageSize=plan.width
+    let first=if target>1 { target-2 } else { 0u64 }
+    let limit=std.num.min(first+3,plan.leaves.len())
+    let raw=std.bytes.Bytes.new()
+    let slots:Vec<PageCell> = []
+    for i in first..limit {
+        let leaf=plan.leaves[i]
+        for c in leaf.state.entries {
+            slots.push(PageCell {key:c.key,pos:raw.len(),size:c.size,spilled:false})
+            raw.push_bytes(leaf.page.view_range(c.pos,c.pos+c.size))
+        }
+    }
+    slots.push(PageCell {key,pos:raw.len(),size:cell.len(),spilled:false})
+    raw.push_bytes(cell)
+    slots.sort_by { a,b => a.key.cmp(b.key) }
+    let cuts:Vec<u64> = [0]
+    let sizes:Vec<u64> = []
+    let used:u64=0
+    for i in 0..slots.len() {
+        let n=slots[i].size+2
+        if n>pageSize-8 { return "schema cell too large" }
+        if used+n>pageSize-8 { cuts.push(i);sizes.push(used);used=0 }
+        used+=n
+    }
+    cuts.push(slots.len())
+    sizes.push(used)
+    for k in 1..sizes.len() {
+        let j=sizes.len()-k
+        while cuts[j]>cuts[j-1]+1 {
+            let last=slots[cuts[j]-1].size+2
+            // Keep an existing divider when only its two-byte slot would
+            // break a tie. A new divider has no slot on its right yet.
+            let keep=j<limit-first && !plan.leaves[first+j-1].state.entries.is_empty() &&
+                plan.leaves[first+j-1].state.entries[plan.leaves[first+j-1].state.entries.len()-1].key==slots[cuts[j]-1].key
+            let cost=if keep {last} else {last-2}
+            if sizes[j]+cost>sizes[j-1]-last { break }
+            sizes[j]+=last
+            sizes[j-1]-=last
+            cuts[j]-=1
+        }
+    }
+    if sizes.len()<limit-first || (sizes.len()>limit-first && limit!=plan.leaves.len()) {
+        return "unsupported schema sibling relocation"
+    }
+    for i in 0..sizes.len() {
+        let at=first+i
+        if at==plan.leaves.len() { plan.leaves.push(blankSchemaLeaf(pageSize,newPage(pageSize,mut plan.data,roots),0)) }
+        let start=cuts[i]
+        let end=cuts[i+1]
+        cloneTrim(mut plan.leaves[at],slots[start].key,slots[end-1].key)
+        plan.leaves[at].state.rebalancing=true
+        if !fillSchemaLeaf(mut plan.leaves[at],raw,slots,start,end)? {
+            plan.leaves[at].state=PageEdit {entries:[],free:[],top:pageSize,fragments:0,h:0}
+            page_start(pageSize,mut plan.leaves[at].page,0,13)
+            if !fillSchemaLeaf(mut plan.leaves[at],raw,slots,start,end)? { return "schema page overflow" }
+        }
+        plan.leaves[at].state.rebalancing=false
+    }
+    ""
+}
+
+fn cloneCatalogInsert(mut plan:CloneCatalog,row:Row) -> str fails {std.NotFound} {
+    let cell=std.bytes.Bytes.new()
+    let roots=std.bytes.Bytes.new()
+    let status=pack_record(plan.encoding,plan.width,row,[],mut cell,mut plan.data,roots)
+    if status!="" {return status}
+    let slot=PageCell {key:row.id,pos:0,size:cell.len(),spilled:false}
+    let at=plan.leaves.len()-1
+    while at>0 {
+        let prior=plan.leaves[at-1].state.entries
+        if prior.is_empty() || prior[prior.len()-1].key<row.id {break}
+        at-=1
+    }
+    let old=locate_cell(plan.leaves[at].state.entries,row.id)
+    if old<plan.leaves[at].state.entries.len() {
+        if !free_cell(mut plan.leaves[at].page,mut plan.leaves[at].state,old)? {return "invalid schema reservation"}
+    }
+    if trySchemaInsert(mut plan.leaves[at],cell,slot)? {return ""}
+    if plan.leaves[at].base==0 {
+        // Moving the directory off page one also transfers the bytes
+        // following its pointer array across the old header displacement.
+        let base=newPage(plan.width,mut plan.data,roots)
+        let node=plan.leaves[at].clone()
+        node.base=base
+        node.state.h=0
+        let header=std.num.min(node.state.top,108+2*node.state.entries.len())
+        node.page.copy_within(0,100,header)
+        for i in header..node.state.top {node.page.set(i,0)}
+        plan.leaves[at]=node
+        // Splitting the original root is a redistribution, even if the
+        // additional header space lets every record fit in a single child.
+        // Rebuild fragmented cells in key order during this first split.
+    }
+    cloneRedistribute(mut plan,at,row.id,cell)?
+}
+fn cloneCatalogRecord(mut plan:CloneCatalog,row:Row) fails {Problem} {
+    let msg=cloneCatalogInsert(mut plan,row) ?? "invalid schema page state"
+    if msg!="" {fail Problem {message:msg,runtime:true}}
+}
+// Use the physical directory from the incremental construction when the
+// encoded tree has identical keys and payloads, including overflow links.
+fn cloneCatalogLayout(mut image:std.bytes.Bytes,plan:CloneCatalog) {
+    if image.byte(100)!=5 || be(image,103,2)+1!=plan.leaves.len() {return}
+    let width=plan.width
+    let offsets:Vec<u64> = []
+    let bases:Vec<u64> = []
+    for i in 0..plan.leaves.len() {
+        let pointer=if i+1==plan.leaves.len() {108u64} else {be(image,112+2*i,2)}
+        let no=be(image,pointer,4)
+        if no<2 || no>image.len()/width {return}
+        let base=(no-1)*width
+        if image.byte(base)!=13 {return}
+        bases.push(base)
+        for j in 0..be(image,base+3,2) {
+            offsets.push(base+be(image,base+8+2*j,2))
+        }
+    }
+    // Validate the full key and payload stream before moving sibling
+    // boundaries. A different overflow chain must retain its own links.
+    let at:u64=0
+    for i in 0..plan.leaves.len() {
+        let leaf=plan.leaves[i]
+        if leaf.state.entries.is_empty() {return}
+        for item in leaf.state.entries {
+            if at>=offsets.len() {return}
+            let pos=offsets[at]
+            if pos+item.size>image.len() || !std.bytes.eq(image.view_range(pos,pos+item.size),leaf.page.view_range(item.pos,item.pos+item.size)) {return}
+            at+=1
+        }
+        if i+1<plan.leaves.len() {
+            let divider=be(image,112+2*i,2)+4
+            let limit=if i==0 {width} else {be(image,110+2*i,2)}
+            let last=leaf.state.entries[leaf.state.entries.len()-1].key
+            if divider+var_size(last.to_u64())!=limit {return}
+        }
+    }
+    if at!=offsets.len() {return}
+    for i in 0..plan.leaves.len() {
+        let leaf=plan.leaves[i]
+        image.copy_from_slice(bases[i],leaf.page,0,width)
+        if i+1<plan.leaves.len() {
+            let divider=be(image,112+2*i,2)+4
+            let sep=std.bytes.Bytes.new()
+            put_var(mut sep,leaf.state.entries[leaf.state.entries.len()-1].key.to_u64())
+            image.copy_from_slice(divider,sep,0,sep.len())
+        }
+    }
+}
+fn cloneRoots(mut db:Database) -> CloneCatalog fails {Problem} {
+    let width=db.pageSize
+    let plan=CloneCatalog {encoding:db.encoding,width:width,data:std.bytes.Bytes.zeroed(width),
+        leaves:[blankSchemaLeaf(width,0,100)]}
+    // A pointer-map database keeps its root pages in a dense prefix.
+    // Growing the schema tree cannot displace subsequent named roots.
+    if db.autoVac!=0 {return plan}
+    let schema=catalog(db)
+    for entry in schema.rows {
+        if entry.cells[4].kind==0 {continue}
+        let kind=entry.cells[0].text
+        if kind!="table" && kind!="index" {continue}
+        let row=entry.clone()
+        let root=row.cells[3].num.to_u64()+plan.data.len()/width-1
+        row.cells[3]=intv(root.to_i64())
+        if kind=="table" {
+            let at=tableIndex(db,row.cells[1].text)
+            db.tables[at].root=root
+            if db.tables[at].without {db.tables[at].primary.root=root}
+            // A table first reserves a catalog slot. Its UNIQUE indexes
+            // are inserted before that slot receives the completed record.
+            let temp=Row {id:row.id,cells:[Value {},Value {},Value {},Value {},Value {}]}
+            cloneCatalogRecord(mut plan,temp)?
+            for obj in mut db.objects {
+                if obj.kind!="index" || obj.sql!="" || !same(obj.tbl,row.cells[1].text) {continue}
+                let idx=schema.rows[obj.seq-1].clone()
+                obj.root+=plan.data.len()/width-1
+                idx.cells[3]=intv(obj.root.to_i64())
+                cloneCatalogRecord(mut plan,idx)?
+            }
+        } else {
+            for obj in mut db.objects {if obj.seq==row.id.to_u64() {obj.root=root;break}}
+        }
+        cloneCatalogRecord(mut plan,row)?
+    }
+    db.pages=plan.data.len()/width
+    plan
+}
+
+// A clone is a logical rebuild. Keep the original row keys while assigning
+// fresh catalog rowids and root pages in the order objects are recreated.
+fn cloneDatabase(db:Database) -> Vec<u8> fails {Problem} {
+    let dst=Database {tables:[],pageSize:db.pageSize,encoding:db.encoding,changes:1,autoVac:db.autoVac,
+        cookie:(db.cookie+1)%4294967296,userver:db.userver,appid:db.appid}
+    let tables=db.tables.clone()
+    let objects=db.objects.clone()
+    tables.sort_by {a,b=>a.seq.cmp(b.seq)}
+    objects.sort_by {a,b=>a.seq.cmp(b.seq)}
+    for obj in mut objects {
+        // With no table the schema format stays zero, so rootpage zero uses
+        // the one-byte integer encoding rather than serial type 8.
+        obj.legacy=tables.is_empty()
+        obj.rebuild=false
+        obj.active=false
+        obj.physical=[]
+    }
+    let root:u64=1
+    let seq:u64=0
+    for t in mut tables {
+        root=if dst.autoVac==0 {root+1} else {nextVacuumRoot(dst.pageSize,root)}
+        seq+=1
+        t.root=root
+        t.seq=seq
+        // Keep stored column counts for records predating ADD COLUMN.
+        t.individualDelete=false
+        t.replacementRows=[]
+        if t.without {
+            t.primary.root=root
+            t.primary.physical=[]
+            t.primary.legacy=false
+            t.primary.rebuild=false
+            let key=t.primary.clone()
+            t.rows.sort_by {a,b=>indexCompare(key,a,b).cmp(0)}
+        } else {t.rows.sort_by {a,b=>a.id.cmp(b.id)}}
+        // Unnamed unique indexes are created with their owning table.
+        for o in mut objects {
+            if o.kind=="index" && o.sql=="" && same(o.tbl,t.name) {
+                root=if dst.autoVac==0 {root+1} else {nextVacuumRoot(dst.pageSize,root)}
+                seq+=1
+                o.root=root
+                o.seq=seq
+            }
+        }
+    }
+    for o in mut objects {
+        if o.kind=="index" && o.sql!="" {
+            root=if dst.autoVac==0 {root+1} else {nextVacuumRoot(dst.pageSize,root)}
+            seq+=1
+            o.root=root
+            o.seq=seq
+        }
+    }
+    // Each index is populated by a scan of its source index in key order.
+    // This also applies to the implicit indexes of UNIQUE constraints.
+    for o in mut objects {
+        if o.kind!="index" {continue}
+        for t in tables {
+            if !same(t.name,o.tbl) {continue}
+            if derivedIndex(o) {
+                let projected=indexTable(o,t)?
+                let sorted=storageSorted(db.encoding,storageKey(o,projected),projected)
+                for ix in sorted {o.physical.push(projected.rows[ix].id)}
+            } else {
+                let sorted=storageSorted(db.encoding,storageKey(o,t),t)
+                for ix in sorted {o.physical.push(t.rows[ix].id)}
+            }
+            break
+        }
+    }
+    for o in mut objects {
+        if o.kind!="index" {seq+=1; o.root=0; o.seq=seq}
+    }
+    dst.tables=tables
+    dst.objects=objects
+    let plan=cloneRoots(mut dst)?
+    let image=std.bytes.Bytes.new()
+    let msg=encode(dst,mut image)
+    if msg!="" {fail Problem {message:msg,runtime:true}}
+    cloneCatalogLayout(mut image,plan)
+    if dst.tables.is_empty() {
+        // Without any CREATE TABLE statements the schema format stays unset.
+        image.put_u32_be(44,0)
+        if db.cookie==0 && dst.objects.is_empty() {image.put_u32_be(56,0)}
+    }
+    image.into_vec()
+}

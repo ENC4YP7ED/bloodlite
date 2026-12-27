@@ -1,0 +1,47 @@
+namespace bloodlite
+
+test "decimal parser and formatter cover unsigned mantissas and subnormals" {
+    checkExpressionSql("SELECT 1e-309,1e165,3.8371611021699802244e112,cast(cast(1e309 as text) as real);",
+        "1.0000000000000019e-309|9.999999999999999e+164|3.83716110216998e+112|Inf\n")?
+    checkExpressionSql("SELECT round(1e-20,20),round(1e-20,19),round(1e-31,31),round(4.5e-30,30);",
+        "1.0e-20|0.0|0.0|4.0e-30\n")?
+}
+test "stored affinity preserves signed zero and numeric text boundaries" {
+    checkExpressionSql("CREATE TABLE t(v NUMERIC, d DOUBLE PRECISION); INSERT INTO t VALUES(-0.0,1.0),('-0.0',2.0),(-9223372036854775808.0,3.0),('-9223372036854775808.0',4.0); SELECT typeof(v),quote(v),typeof(d) FROM t ORDER BY rowid;",
+        "real|0.0|real\nreal|0.0|real\ninteger|-9223372036854775808|real\nreal|-9.2233720368547758e+18|real\n")?
+    assert affinity(realv(std.f64.from_bits(0x8000000000000000)),"integer").kind==2
+    assert affinity(realv(0.0),"integer").kind==1
+}
+test "numeric comparison, collations, and embedded zero bytes" {
+    checkExpressionSql("SELECT char(97,0,66)=char(65,0,99) COLLATE nocase, nullif(char(97,0,66),char(65,0,99) COLLATE nocase),sign(x'3132'),hex(replace(char(65,0,66),char(0),'x')),hex(char(55296));",
+        "1|||410042|EDA080\n")?
+}
+test "printf precision retains partial code points and raw text bytes" {
+    checkExpressionSql("SELECT hex(printf('%.1s','🩸')),hex(printf('%!.1s','🐸')),hex(printf('%s',x'FF80')),hex(printf('%c',null)),hex(printf('%c',x'D7B68FB59B8D98'));",
+        "F0|F09F90B8|FF80|00|D7B68FB5\n")?
+    checkExpressionSql("SELECT length(cast(x'7080a4' AS text)),hex(substr(cast(x'7080a4' AS text),-2)),instr(cast(x'418042' AS text),char(66)),cast(x'ffa6bb' AS text) LIKE '_';",
+        "2|80A4|2|1\n")?
+}
+
+test "whole scalar distinguishes exact values, adjacent fractions and special encodings" {
+    assert wholeScalar(0.0) && wholeScalar(std.f64.from_bits(0x8000000000000000))
+    assert !wholeScalar(std.f64.from_bits(1)) && !wholeScalar(std.f64.from_bits(0x8000000000000001))
+    assert wholeScalar(-6.0) && !wholeScalar(-5.999999999999999)
+    assert wholeScalar(2251799813685247.0) && !wholeScalar(2251799813685247.5)
+    assert wholeScalar(std.f64.from_bits(0x7fefffffffffffff))
+    assert !wholeScalar(std.f64.from_bits(0x7ff0000000000000))
+    assert !wholeScalar(std.f64.from_bits(0xfff8000000000001))
+}
+
+test "zero precision rounding avoids rounding a neighboring fraction twice" {
+    assert nearestScalar(0.49999999999999994)==0.0
+    assert nearestScalar(-0.49999999999999994).to_bits()==0x8000000000000000
+    assert nearestScalar(0.5)==1.0 && nearestScalar(-0.5)== -1.0
+    assert nearestScalar(7.5)==8.0 && nearestScalar(-7.5)== -8.0
+    assert nearestScalar(4503599627370495.5)==4503599627370496.0
+}
+
+test "round normalizes signed zero before storage at every precision" {
+    checkExpressionSql("SELECT hex(ieee754_to_blob(round(-0.49))),hex(ieee754_to_blob(round(-0.04,1))),hex(ieee754_to_blob(round(-5e-324,30)));",
+        "0000000000000000|0000000000000000|0000000000000000\n")?
+}

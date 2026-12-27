@@ -1,0 +1,197 @@
+namespace bloodlite
+
+// These SQL keywords cannot serve as bare insertion targets. Other
+// keywords, including BEGIN, VIEW and ABORT, are legal identifiers here.
+fn bareInsertForbidden(upperName:str) -> bool {
+    if upperName.len()<2 || upperName.len()>13 {return false}
+    let reserved=" ADD ALL ALTER AND AS AUTOINCREMENT BETWEEN CASE CHECK COLLATE COMMIT CONSTRAINT CREATE DEFAULT DEFERRABLE DELETE DISTINCT DROP ELSE ESCAPE EXCEPT EXISTS FOREIGN FROM GROUP HAVING IN INDEX INSERT INTERSECT INTO IS ISNULL JOIN LIMIT NOT NOTHING NOTNULL NULL ON OR ORDER PRIMARY REFERENCES RETURNING SELECT SET TABLE THEN TO TRANSACTION UNION UNIQUE UPDATE USING VALUES WHEN WHERE "
+    reserved.contains(" $upperName ")
+}
+fn checkInsertTarget(c:Cursor) fails {Problem} {
+    let i=c.at+1
+    if i<c.ts.len() && c.ts[i].key=="OR" {i+=2}
+    if i>=c.ts.len() || c.ts[i].key!="INTO" {return}
+    i+=1
+    for part in 0..2 {
+        if i>=c.ts.len() {return}
+        if c.ts[i].tag==1 && bareInsertForbidden(c.ts[i].key) {
+            let at=c.clone()
+            at.at=i
+            fail syntax(at)
+        }
+        if i+1>=c.ts.len() || c.ts[i+1].key!="." {return}
+        i+=2
+    }
+}
+
+// Scan an unquoted identifier without creating tokens. Delimiters, comments,
+// attached schemas and quoted names remain with the general SQL parser.
+fn literalWord(s:str,mut pos:u64) -> str {
+    let start=pos
+    if !letter(ch(s,pos)) || ch(s,pos)==36 {return ""}
+    while pos<s.len() && (letter(s.byte(pos)) || digit(s.byte(pos))) {pos+=1}
+    s[start..pos].clone()
+}
+
+// The plan lives only for consecutive literal appends. Any intervening SQL,
+// schema or shell command ends the run. Reuse prepared-INSERT validation,
+// storage and accounting, and advance the input only after storeAppend
+// succeeds. A miss resumes the regular parser at the original statement.
+fn appendLiterals(s:str,mut off:u64,mut line:u64,mut eng:Engine) {
+    appendLiteralPrefix(s,mut off,mut line,mut eng,false)
+}
+
+// The CLI can resume at a semicolon. Callback-free native exec may
+// consume only a complete statement, optionally terminated by a single
+// semicolon. Check the tail before allowing any change to the database.
+fn literalEnd(s:str,pos:u64,single:bool) -> bool {
+    if single {return pos==s.len() || (pos+1==s.len() && ch(s,pos)==59)}
+    ch(s,pos)==59
+}
+
+fn appendLiteralPrefix(s:str,mut off:u64,mut line:u64,mut eng:Engine,single:bool) {
+    let pos=off
+    let lines:u64=0
+    bulkSpace(s,mut pos,mut lines)
+    if ch(s,pos)!=73 && ch(s,pos)!=105 {return}
+    if eng.displayChanges || eng.outputMount!=0 || (eng.capture && !single) || !boundMain(eng) {return}
+    if eng.db.pages<2 || eng.db.pages*eng.db.pageSize!=eng.data.len() {return}
+    let plan=BoundPlan {}
+    // Cache only a lexically identical prefix of an already checked
+    // INSERT. A different target, whitespace or spelling goes back through
+    // the keyword and identifier checks. Each row still commits separately.
+    let prefixStart=pos
+    let prefixSize:u64=0
+    let prefixLines:u64=0
+    let cached:Option<AppendSlot> = .None
+    loop (step:u64=0) {
+        if prefixSize!=0 && ch(s,pos+prefixSize)==40 &&
+           s[pos..pos+prefixSize]==s[prefixStart..prefixStart+prefixSize] {
+            pos+=prefixSize
+            lines+=prefixLines
+        } else {
+            prefixStart=pos
+            let before=lines
+            if !literalKeyword(s,mut pos,"INSERT") {return}
+            bulkSpace(s,mut pos,mut lines)
+            if !literalKeyword(s,mut pos,"INTO") {return}
+            bulkSpace(s,mut pos,mut lines)
+            let name=literalWord(s,mut pos)
+            if name.is_empty() {return}
+            if step==0 {
+                let i=tableIndex(eng.db,name)
+                let key=upper(name)
+                if i>=eng.db.tables.len() || key.starts_with("SQLITE_") || bareInsertForbidden(key) {return}
+                if !boundAppendable(eng.db.tables[i],eng) || eng.db.tables[i].strict {return}
+                if eng.db.pages.to_i64()>eng.state.settings.maxPages {return}
+                plan.ti=i
+                plan.root=eng.db.tables[i].root
+                plan.name=name.clone()
+                literalTypes(eng.db.tables[i],mut plan)
+            } else if !same(name,plan.name) {return}
+            bulkSpace(s,mut pos,mut lines)
+            if !literalKeyword(s,mut pos,"VALUES") {return}
+            bulkSpace(s,mut pos,mut lines)
+            prefixSize=pos-prefixStart
+            prefixLines=lines-before
+        }
+        let tupleStart=pos
+        let row=Row {id:0,cells:Vec.with_capacity<Value>(plan.affinities.len())}
+        let width=literalTuple(s,mut pos,mut lines,mut row,true)
+        if width==0 || width!=plan.affinities.len() {return}
+        bulkSpace(s,mut pos,mut lines)
+        if ch(s,pos)==44 {
+            cached=.None
+            // Estimate a capacity from the first tuple. Only use the full
+            // input size for single statements. Bound the estimate so a
+            // short first row cannot force an excessive reservation.
+            let capacity:u64=4
+            if single {
+                let average=std.num.max(4u64,pos-tupleStart+1)
+                capacity=std.num.min(4096u64,std.num.max(4u64,2+(s.len()-pos)/average))
+            }
+            let rows=Vec.with_capacity<Row>(capacity)
+            rows.push(move row)
+            loop (item:u64=0) {
+                pos+=1
+                bulkSpace(s,mut pos,mut lines)
+                let next=Row {id:0,cells:Vec.with_capacity<Value>(width)}
+                if literalTuple(s,mut pos,mut lines,mut next,true)!=width {return}
+                rows.push(next)
+                bulkSpace(s,mut pos,mut lines)
+                if ch(s,pos)!=44 {break}
+                continue(item+1)
+            }
+            if !literalEnd(s,pos,single) || !stagePlannedRows(plan,mut eng,move rows) {return}
+        } else {
+            if !literalEnd(s,pos,single) {return}
+            let place=cached
+            if place is .None {place=appendSlot(eng.data.view_of(),eng.db.pageSize,plan.root) ?? .None}
+            let slot=place ?? {return}
+            let ti=plan.ti
+            if (slot.count==0)!=eng.db.tables[ti].rows.is_empty() {return}
+            if !exactBoundRow(eng.db.tables[ti],plan,mut row,slot.high) {return}
+            let id=row.id
+            let secure=eng.state.settings.secure
+            // The compact writer only changes this leaf. Splits, overflow
+            // and fragmented pages invalidate the hint before the next row.
+            if !single && (slot.count==0 || id>slot.high) &&
+               compactAppend(mut eng.data,slot,row,eng.db.tables[ti].cols,eng.db.encoding) {
+                slot.count+=1
+                slot.high=id
+                slot.top=contentTop(eng.data.view_range(slot.start,slot.start+eng.db.pageSize),0)
+                cached=.Some(slot)
+                publishAppend(mut eng,ti,move row,secure)
+            } else {
+                cached=.None
+                if !storeAppend(mut eng,ti,slot,move row,secure) {return}
+            }
+            eng.state.last=id
+            finishAppend(mut eng)
+        }
+        eng.opened=true
+        eng.state.encoding=eng.db.encoding
+        if single {off=s.len();line+=lines;return}
+        off=pos+1
+        line+=lines
+        lines=0
+        pos=off
+        bulkSpace(s,mut pos,mut lines)
+        continue(step+1)
+    }
+}
+
+test "consecutive literal appends stop before a conflicting row or trailing clause" {
+    let eng=Engine {data:std.bytes.Bytes.new(),snapshot:std.bytes.Bytes.new()}
+    assert executePart("CREATE TABLE sample(k INTEGER PRIMARY KEY,v TEXT);",mut eng)==0
+    let pos:u64=0
+    let line:u64=1
+    let prefix="\nINSERT INTO sample VALUES(-7,'a\nb');\ninsert into SAMPLE values (NULL,'ok');"
+    let script=prefix.clone()
+    script.push("\nINSERT INTO sample VALUES(-7,'conflict');")
+    appendLiterals(script,mut pos,mut line,mut eng)
+    assert pos==prefix.len() && line==4
+    assert eng.db.tables[0].rows.len()==2 && eng.state.last== -6
+    assert eng.state.total==2 && eng.state.changes==1
+    pos=0
+    appendLiterals("INSERT INTO sample VALUES(3,'a') RETURNING k;",mut pos,mut line,mut eng)
+    assert pos==0 && line==4 && eng.state.total==2
+}
+
+test "one-shot literal insertion validates all trailing text before publishing" {
+    let eng=Engine {data:std.bytes.Bytes.new(),snapshot:std.bytes.Bytes.new()}
+    assert executePart("CREATE TABLE sample(k INTEGER PRIMARY KEY,v TEXT);",mut eng)==0
+    let pos:u64=0
+    let line:u64=1
+    appendLiteralPrefix("INSERT INTO sample VALUES(1,'x');SELECT 1",mut pos,mut line,mut eng,true)
+    assert pos==0 && eng.db.tables[0].rows.is_empty()
+    appendLiteralPrefix("INSERT INTO sample VALUES(2,'a'),(3,'b') RETURNING k",mut pos,mut line,mut eng,true)
+    assert pos==0 && eng.db.tables[0].rows.is_empty()
+    let sql="INSERT INTO sample VALUES(1,'a;b')"
+    appendLiteralPrefix(sql,mut pos,mut line,mut eng,true)
+    assert pos==sql.len() && eng.state.total==1 && eng.state.last==1
+    pos=0
+    let pair="INSERT INTO sample VALUES(2,'ok'),(3,'done');"
+    appendLiteralPrefix(pair,mut pos,mut line,mut eng,true)
+    assert pos==pair.len() && eng.state.total==3 && eng.state.changes==2
+}

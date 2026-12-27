@@ -1,0 +1,101 @@
+namespace bloodlite
+
+// Exports are staged on the existing closed-file mount protocol. The
+// host still owns exclusive file creation, identity checks and sidecars.
+fn stageExport(mut eng:Engine,id:u64,image:std.bytes.Bytes) fails {Problem} {
+    if eng.opt.readonly!=0 {fail Problem {message:"attempt to write a readonly database",runtime:true}}
+    if eng.mounts[id].exists || eng.mounts[id].active || eng.mounts[id].dirty {
+        fail Problem {message:"output file already exists",runtime:true}
+    }
+    eng.mounts[id].image.push_bytes(image.view_of())
+    eng.mounts[id].exists=true
+    eng.mounts[id].dirty=true
+}
+
+// A backup copies the physical pages, preserving gaps, original rowids
+// and the freelist. Its destination is a newly created database, whose
+// change counter and schema cookie both start at one.
+fn backupImage(db:Database,raw:[u8]) -> std.bytes.Bytes fails {Problem} {
+    let image=std.bytes.Bytes.new()
+    if raw.len()==0 {
+        let copy=db.clone()
+        copy.changes=1
+        copy.memoryJournal=false
+        copy.blankFormat=copy.tables.is_empty() && copy.objects.is_empty()
+        let err=encode(copy,mut image)
+        if err!="" {fail Problem {message:err,runtime:true}}
+    } else {image.push_bytes(raw)}
+    if image.len()<100 {fail Problem {message:"invalid source database",runtime:true}}
+    image.put_u32_be(24,1)
+    image.put_u32_be(40,1)
+    image.put_u32_be(92,1)
+    image.put_u32_be(96,FORMAT_VERSION)
+    image
+}
+
+fn backupCommand(c:Cursor,mut eng:Engine) fails {Problem} {
+    let args=shellDotArgs(c.sql)
+    if args.is_empty() {shellDotError("missing FILENAME argument on .backup\n",mut eng);return}
+    if args.len()>2 {shellDotError("Usage: .backup ?DB? ?OPTIONS? FILENAME\n",mut eng);return}
+    for arg in args {
+        if arg.starts_with("-") {shellDotError("Usage: .backup ?DB? ?OPTIONS? FILENAME\n",mut eng);return}
+    }
+    let path=args[args.len()-1]
+    let name=if args.len()==1 {"main"} else {args[0].clone()}
+    let main=same(name,"main")
+    let at=attachmentIndex(eng.aux,name)
+    eng.opened=true
+    if path=="" || path==":memory:" {return}
+    let id=mountIndex(mut eng,path)?
+    if id==eng.mounts.len() {return}
+    if eng.mounts[id].exists || eng.opt.readonly!=0 {
+        shellDotError("Error: cannot backup into \"$path\"\n",mut eng)
+        return
+    }
+    // The shell opens an empty destination before checking the source.
+    if !main && at==eng.aux.len() {
+        stageExport(mut eng,id,std.bytes.Bytes.new())?
+        shellDotError("Error: unknown database $name\n",mut eng)
+        return
+    }
+    if eng.tx && (if main {eng.dirty} else {eng.aux[at].dirty}) {
+        stageExport(mut eng,id,std.bytes.Bytes.new())?
+        shellDotError("Error: database is locked\n",mut eng)
+        return
+    }
+    let image=if main {backupImage(eng.db,eng.data.view_of())?}
+              else {backupImage(eng.aux[at].db,eng.aux[at].image.view_of())?}
+    stageExport(mut eng,id,image)?
+}
+
+fn exportCompact(mut c:Cursor,mut eng:Engine) -> bool fails {Problem} {
+    if done(c) {return false}
+    let start=c.at
+    let name="main"
+    if peek(c)!="INTO" {name=ident(mut c)?}
+    if !eat(mut c,"INTO") {c.at=start;return false}
+    let main=same(name,"main")
+    let at=attachmentIndex(eng.aux,name)
+    if !main && at==eng.aux.len() {fail Problem {message:"unknown database $name"}}
+    let term=parseExpr(mut c,emptyTable(),1,0)?
+    finish(c)?
+    if eng.state.describe {return true}
+    let file=evalExpr(term,emptyRow(),eng.state)?
+    if eng.tx {fail Problem {message:"cannot VACUUM from within a transaction",runtime:true}}
+    if file.kind!=3 {fail Problem {message:"non-text filename",runtime:true}}
+    if eng.opt.readonly!=0 || eng.state.queryOnly {fail Problem {message:"attempt to write a readonly database",runtime:true}}
+    if file.text=="" || file.text==":memory:" {return true}
+    let id=mountIndex(mut eng,file.text)?
+    if id==eng.mounts.len() {return true}
+    if eng.mounts[id].exists {fail Problem {message:"output file already exists",runtime:true}}
+
+    // Compact a private copy. Neither the source schema cookie nor the
+    // connection's active pager should be changed by VACUUM INTO.
+    let copy=if main {eng.db.clone()} else {eng.aux[at].db.clone()}
+    if main && eng.state.settings.pendingVacuum>=0 {copy.autoVac=eng.state.settings.pendingVacuum.to_u64()}
+    let image=std.bytes.Bytes.new()
+    let bytes=cloneDatabase(copy)?
+    image.push_bytes(bytes)
+    stageExport(mut eng,id,image)?
+    true
+}

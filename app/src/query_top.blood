@@ -1,0 +1,202 @@
+namespace bloodlite
+
+// Non-indexed tables in increasing rowid order can be scanned in place.
+// Bind the same column metadata as qSource. Any query that would rewrite
+// rows (e.g. subqueries, windows or joins) keeps the materialized source.
+fn qBorrowSort(mut c:Cursor,db:Database,mut result:Table,mut plan:QPlan) -> bool fails {Problem} {
+    let group=false
+    let order=false
+    let limit=false
+    for i in 0..c.ts.len() {
+        let k=c.ts[i].key
+        if k=="GROUP" {group=true}
+        if k=="ORDER" {order=true}
+        if k=="LIMIT" {limit=true}
+        if k=="OVER" || k=="WINDOW" || (k=="HAVING" && !group) || k=="EXISTS" || k=="IN" ||
+           (k=="SELECT" && i!=0) || k=="VALUES" || k=="WITH" {return false}
+    }
+    if (!group && (!order || !limit)) || peek(c)=="(" {return false}
+    let look=c.clone()
+    let name=ident(mut look)?
+    if same(name,"main") && eat(mut look,".") {name=ident(mut look)?}
+    let alias=qAlias(mut look)?
+    if peek(look)!="WHERE" && peek(look)!="ORDER" && peek(look)!="GROUP" {return false}
+    let i=tableIndex(db,name)
+    if i>=db.tables.len() || db.tables[i].without || db.tables[i].sql=="" || upper(name).starts_with("SQLITE_") {return false}
+    for obj in db.objects {if obj.kind=="index" && same(obj.tbl,name) {return false}}
+    let rows=db.tables[i].rows
+    for j in 1..rows.len() {if rows[j-1].id>=rows[j].id {return false}}
+    let source=Table {name:db.tables[i].name.clone(),sql:db.tables[i].sql.clone(),cols:db.tables[i].cols.clone(),rows:[],root:db.tables[i].root}
+    if alias!="" {source.name=alias}
+    for col in mut source.cols {col.qualifier=source.name.clone()}
+    result=source
+    c.at=look.at
+    plan.borrowed=i
+    true
+}
+
+fn qTopEligible(t:Table,plan:QPlan,s:Session) -> bool {
+    !s.describe && !plan.combine && plan.windows.is_empty() && !plan.sorts.is_empty() &&
+    plan.limit>0 && plan.limit!=std.u64.MAX && !qePrimary(t,plan.sorts[0].expr)
+}
+
+// Compare the first differing sort key. Explicit NULL placement is
+// independent of direction and the scan ordinal is the last tie-breaker.
+fn qSortDelta(x:Value,y:Value,sort:QSort) -> i64 {
+    let d=compare(x,y)
+    if d==0 {return 0}
+    if sort.nulls!=0 && (x.kind==0 || y.kind==0) {return if sort.nulls==1 {d} else {-d}}
+    if sort.desc {-d} else {d}
+}
+fn qTopWeight(item:QItem)->u64 {
+    let n:u64=0
+    for v in item.keys {n+=48+v.text.len()}
+    for v in item.row.cells {n+=48+v.text.len()}
+    n
+}
+// The heap stores slot numbers. Moving a row never copies its payload.
+// Its root is the least desirable of the currently retained candidates.
+fn qTopSift(items:Vec<QItem>,mut heap:Vec<u64>,start:u64,sorts:Vec<QSort>) {
+    let slot=heap[start]
+    let pos=start
+    loop (j:u64=start*2+1) {
+        if j>=heap.len() {break}
+        let child=j
+        if j+1<heap.len() && qOrder(items[heap[j]],items[heap[j+1]],sorts)==std.Ordering.Less {child=j+1}
+        if qOrder(items[slot],items[heap[child]],sorts)!=std.Ordering.Less {break}
+        heap[pos]=heap[child]
+        pos=child
+        continue(pos*2+1)
+    }
+    heap[pos]=slot
+}
+fn qTopProject(mut item:QItem,terms:Vec<Expr>,r:Row,s:Session) fails {Problem} {
+    for e in terms {item.row.cells.push(evalExpr(e,r,s)?)}
+}
+// All keys in this path are direct, nonthrowing column reads. Reject
+// worse candidates without allocating a row or a temporary tuple.
+fn qTopBetter(r:Row,worst:QItem,sorts:Vec<QSort>)->bool {
+    for j in 0..sorts.len() {
+        let col=sorts[j].expr.index
+        let d=if col<r.cells.len() {qSortDelta(r.cells[col],worst.keys[j],sorts[j])}
+            else {qSortDelta(Value {},worst.keys[j],sorts[j])}
+        if d!=0 {return d<0}
+    }
+    false
+}
+// Precompute the accepted comparison results for integer column filters.
+// Other storage classes still go through full affinity and collation rules.
+struct QTopGuard {col:u64=std.u64.MAX,key:i64=0,lt:bool=false,eq:bool=false,gt:bool=false}
+fn qTopGuard(e:Expr)->QTopGuard {
+    if e.args.len()!=2 {return QTopGuard {}}
+    let col=e.args[0]
+    let rhs=e.args[1]
+    if col.op!="COL" || affinityKind(col.decl)!=1 || rhs.op!="" || rhs.val.kind!=1 {return QTopGuard {}}
+    let op=e.op
+    let ne=op=="!=" || op=="<>"
+    let lt=ne || op=="<" || op=="<="
+    let gt=ne || op==">" || op==">="
+    let eq=op=="=" || op=="==" || op=="<=" || op==">="
+    if !lt && !gt && !eq {return QTopGuard {}}
+    QTopGuard {col:col.index,key:rhs.val.num,lt,gt,eq}
+}
+fn qGuardMatches(guard:QTopGuard,v:i64) -> bool {
+    if v<guard.key {return guard.lt}
+    if v>guard.key {return guard.gt}
+    guard.eq
+}
+fn qTopSelect(t:Table,plan:QPlan,s:Session)->ResultSet fails {Problem} {
+    let names:Vec<str> = []
+    for e in plan.terms {names.push(e.label.clone())}
+    // LIMIT and OFFSET are nonnegative signed SQL integers, so their
+    // sum fits u64. Grow with actual hits rather than reserving the limit.
+    let cap=plan.limit+plan.skip
+    let items:Vec<QItem> = []
+    let heap:Vec<u64> = []
+    let seen=Set.new<str>()
+    let size:u64=0
+    let all=plan.filters.op=="" && truth(plan.filters.val)
+    let simple=true
+    for k in plan.sorts {
+        if k.expr.op!="COL" || (k.collate!="" && k.collate!="BINARY") {simple=false;break}
+    }
+    // For DISTINCT, early rejection is safe only when equal result tuples
+    // necessarily have equal keys, including their collation.
+    let early=simple
+    if early && plan.distinct {
+        for term in plan.terms {
+            if term.op!="COL" || (term.collate!="" && !same(term.collate,"BINARY")) {early=false;break}
+        }
+        for sort in plan.sorts {
+            let present=false
+            for term in plan.terms {if term.index==sort.expr.index {present=true;break}}
+            if !present {early=false;break}
+        }
+    }
+    // For non-column sort expressions, preserve the uncollated value
+    // of an alias or ordinal until a candidate enters the heap.
+    let reuse=false
+    for sort in plan.sorts {
+        if sort.projection<plan.terms.len() && sort.expr.op!="COL" && sort.expr.op!="ROWID" {reuse=true;break}
+    }
+    let guard=qTopGuard(plan.filters)
+    for i in 0..t.rows.len() {
+        let r=t.rows[i]
+        if !all {
+            if guard.col<r.cells.len() && r.cells[guard.col].kind==1 {
+                if !qGuardMatches(guard,r.cells[guard.col].num) {continue}
+            } else if !qPass(plan.filters,r,s,false)? {continue}
+        }
+        let full=items.len()==cap
+        if full && early && !qTopBetter(r,items[heap[0]],plan.sorts) {continue}
+        let item=QItem {row:Row {id:i.to_i64()+1,cells:[]}}
+        if plan.distinct {
+            qTopProject(mut item,plan.terms,r,s)?
+            let key=""
+            for j in 0..plan.terms.len() {key.push(qKey(qOrderVal(item.row.cells[j],plan.terms[j].collate)))}
+            let length=key.len()
+            if !seen.insert(key) {continue}
+            size+=length
+            if size>67108864 {fail Problem {message:"result exceeds limit",runtime:true}}
+        }
+        let ready:Vec<bool> = []
+        if reuse && !plan.distinct {
+            for e in plan.terms {ready.push(false);item.row.cells.push(Value {})}
+        }
+        for sort in plan.sorts {
+            let at=sort.projection
+            if at<item.row.cells.len() {
+                if !plan.distinct {
+                    item.row.cells[at]=evalExpr(sort.expr,r,s)?
+                    ready[at]=true
+                }
+                item.keys.push(qOrderVal(item.row.cells[at],sort.collate))
+            } else {item.keys.push(qOrderVal(evalExpr(sort.expr,r,s)?,sort.collate))}
+        }
+        if full && !early && qOrder(item,items[heap[0]],plan.sorts)!=std.Ordering.Less {continue}
+        // SQLite evaluates non-DISTINCT result expressions when a candidate
+        // enters the top set, including rows that will later be evicted.
+        if !plan.distinct {
+            if reuse {
+                for j in 0..plan.terms.len() {
+                    if !ready[j] {item.row.cells[j]=evalExpr(plan.terms[j],r,s)?}
+                }
+            } else {qTopProject(mut item,plan.terms,r,s)?}
+        }
+        if full {size-=qTopWeight(items[heap[0]])}
+        size+=qTopWeight(item)
+        if size>67108864 {fail Problem {message:"sort exceeds limit",runtime:true}}
+        if full {
+            items[heap[0]]=item
+            qTopSift(items,mut heap,0,plan.sorts)
+        } else {
+            items.push(item)
+            if items.len()==cap && i+1<t.rows.len() {
+                for j in 0..cap {heap.push(j)}
+                let j=cap/2
+                while j>0 {j-=1;qTopSift(items,mut heap,j,plan.sorts)}
+            }
+        }
+    }
+    qFinish(items,names,plan)
+}

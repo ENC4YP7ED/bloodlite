@@ -1,0 +1,151 @@
+namespace bloodlite
+
+// A comma join of several tables can have a tiny result even when none of
+// the leading table pairs are related. Bind predicates to their input masks,
+// then test each predicate as soon as its last column becomes available.
+struct QWideInput {
+    tab:Table,start:u64, ids:Vec<u64> = [], cost:u64=500, paths:Vec<QAccess> = []
+}
+struct QWideTest {
+    expr:Expr, mask:u64
+}
+struct QWideStep {
+    input:u64, checks:Vec<Expr> = []
+}
+fn qWideShape(c:Cursor) -> bool {
+    let count:u64=1
+    for i in c.at..c.ts.len() {
+        let k=c.ts[i].key
+        if k=="WHERE" {return count>=2}
+        if k=="(" || k==")" || k=="JOIN" || qReserved(k) {return false}
+        if k=="," {count=count+1}
+    }
+    false
+}
+fn qInputMask(e:Expr,owners:Vec<u64>) -> u64 {
+    let mask:u64=0
+    if e.op=="COL" && e.index<owners.len() {return owners[e.index]}
+    for part in e.args {mask=mask | qInputMask(part,owners)}
+    mask
+}
+fn qWideTests(e:Expr,owners:Vec<u64>,mut tests:Vec<QWideTest>) {
+    if e.op=="AND" {
+        for part in e.args {qWideTests(part,owners,mut tests)}
+    } else {
+        tests.push(QWideTest {expr:e.clone(),mask:qInputMask(e,owners)})
+    }
+}
+fn qBindInput(mut row:Row,src:Row,start:u64) {
+    for k in 0..src.cells.len() {row.cells[start+k]=src.cells[k].clone()}
+}
+fn qWideChecks(checks:Vec<Expr>,row:Row,s:Session) -> bool fails {Problem} {
+    for e in checks {if !truth(evalExpr(e,row,s)?) {return false}}
+    true
+}
+fn qExpandJoin(steps:Vec<QWideStep>,inputs:Vec<QWideInput>,level:u64,mut row:Row,s:Session,mut t:Table,mut size:u64) fails {Problem} {
+    let step=steps[level]
+    let part=inputs[step.input]
+    for k in part.ids {
+        qBindInput(mut row,part.tab.rows[k],part.start)
+        if !qWideChecks(step.checks,row,s)? {continue}
+        if level+1==steps.len() {qAddPair(mut t,row.clone(),mut size)?}
+        else {qExpandJoin(steps,inputs,level+1,mut row,s,mut t,mut size)?}
+    }
+}
+fn qWidePlan(mut inputs:Vec<QWideInput>,tests:Vec<QWideTest>,c:Cursor,db:Database) -> Vec<QWideStep> {
+    let steps:Vec<QWideStep> = []
+    let indexed=false
+    for part in inputs {if !part.paths.is_empty() && part.paths[0].seek<216 {indexed=true;break}}
+    let bestPath=if indexed && inputs.len()<=12 {qBestOrder(inputs)} else {QPath {}}
+    let done:u64=0
+    for level in 0..inputs.len() {
+        let which:u64=0
+        let best:u64=0
+        let found=false
+        for i in 0..inputs.len() {
+            let bit=1u64<<i
+            if (done & bit)!=0 {continue}
+            let available=done | bit
+            let score:u64=0
+            for cond in tests {
+                if cond.mask!=bit && (cond.mask & bit)!=0 && (cond.mask & available)==cond.mask {score=score+1}
+            }
+            if !found || score>best || (score==best && inputs[i].cost<inputs[which].cost) {
+                which=i;best=score;found=true
+            }
+        }
+        if level<bestPath.order.len() {
+            which=bestPath.order[level]
+            qApplyAccess(mut inputs[which],bestPath.picks[level],c,db)
+        } else if !inputs[which].paths.is_empty() {
+            let first=inputs[which].paths[0].clone()
+            qApplyAccess(mut inputs[which],first,c,db)
+        }
+        let step=QWideStep {input:which}
+        let bit=1u64<<which
+        done=done | bit
+        for cond in tests {
+            if cond.mask!=bit && (cond.mask & bit)!=0 && (cond.mask & done)==cond.mask {
+                step.checks.push(cond.expr.clone())
+            }
+        }
+        steps.push(step)
+    }
+    steps
+}
+fn qWide(mut c:Cursor,db:Database,s:Session,depth:u64) -> Table fails {Problem} {
+    let inputs:Vec<QWideInput> = []
+    let owners:Vec<u64> = []
+    let t=Table {name:"",sql:"",cols:[],rows:[]}
+    loop (i:u64=0) {
+        if i>=64 {fail Problem {message:"at most 64 tables in a join"}}
+        let tab=qSource(mut c,db,s,depth)?
+        qExposeRowid(mut tab)
+        let start=t.cols.len()
+        for col in tab.cols {
+            t.cols.push(col.clone())
+            owners.push(1u64<<i)
+        }
+        inputs.push(QWideInput {tab,start})
+        if !eat(mut c,",") {break}
+        continue(i+1)
+    }
+    if peek(c)!="WHERE" {return Table {name:"",sql:"",cols:[],rows:[]}}
+    let tail=qSlice(c,c.at+1,c.ts.len()-1)
+    let e=try {parseExpr(mut tail,t,1,0)?} catch {_=>Expr {op:"#defer"}}
+    // Projection aliases or correlated terms may require the later scope.
+    if e.op=="#defer" {return Table {name:"",sql:"",cols:[],rows:[]}}
+    let tests:Vec<QWideTest> = []
+    qWideTests(e,owners,mut tests)
+    if inputs.len()==2 {
+        let crossed=false
+        let search=false
+        for cond in tests {
+            if cond.mask==3 {crossed=true}
+            else if cond.expr.op=="IN" || cond.expr.op=="OR" {search=true}
+        }
+        if crossed && !search {return Table {name:"",sql:"",cols:[],rows:[]}}
+    }
+    let row=qNullRow(t)
+    for cond in tests {if cond.mask==0 && !truth(evalExpr(cond.expr,row,s)?) {return t}}
+    for i in 0..inputs.len() {
+        let bit=1u64<<i
+        let checks:Vec<Expr> = []
+        for cond in tests {if cond.mask==bit {checks.push(cond.expr.clone())}}
+        qWideAccess(mut inputs[i],c,db,tests,bit,s.settings.automatic)
+        let ids:Vec<u64> = []
+        for k in 0..inputs[i].tab.rows.len() {
+            if !checks.is_empty() {
+                qBindInput(mut row,inputs[i].tab.rows[k],inputs[i].start)
+                if !qWideChecks(checks,row,s)? {continue}
+            }
+            ids.push(k)
+        }
+        if ids.is_empty() {return t}
+        inputs[i].ids=ids
+    }
+    let steps=qWidePlan(mut inputs,tests,c,db)
+    let size:u64=0
+    qExpandJoin(steps,inputs,0,mut row,s,mut t,mut size)?
+    t
+}

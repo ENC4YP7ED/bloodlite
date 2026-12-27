@@ -1,0 +1,420 @@
+namespace bloodlite
+
+struct ShellConfig {
+    separator:str="", lineEnd:str="", nullValue:str="", insertTable:str="tab", customHeader:bool=false
+    customNull:bool=false, customSep:bool=false, customEnd:bool=false
+    widths:Vec<i64> = [],align:str="",wrap:u64=0,wordWrap:bool=true
+    rowCount:bool=false,border:bool=true
+}
+fn shellHeader(opt:Status,config:ShellConfig) -> bool {
+    if config.customHeader || opt.headers!=0 {return opt.headers!=0}
+    (opt.mode>=5 && opt.mode<=8) || opt.mode==10 || opt.mode==13
+}
+fn shellSafeText(v:Value) -> Value {
+    if v.kind==3 {
+        for j in 0..v.text.len() {
+            if v.text.byte(j)==0 {return txt(v.text[0..j].clone())}
+        }
+    }
+    v.clone()
+}
+fn shellBytes(v:Value) -> Vec<u8> {
+    if v.kind==4 {return std.text.from_hex(v.text) ?? []}
+    std.bytes.of_str(plain(v))
+}
+fn shellNull(mode:i64,cfg:ShellConfig) -> str {
+    if cfg.customNull || cfg.nullValue!="" {return cfg.nullValue.clone()}
+    if mode==3 || mode==13 {return "NULL"}
+    if mode==10 {return "null"}
+    if mode==14 {return "\"\""}
+    ""
+}
+fn shellTcl(v:Value,mut dst:std.bytes.Bytes) {
+    if numeric(v) {dst.push_str(plain(v));return}
+    dst.push_byte(34)
+    for b in shellBytes(v) {
+        if v.kind==4 || (b<32 && b!=8 && b!=9 && b!=10 && b!=12 && b!=13) {
+            dst.push_byte(92)
+            dst.push_byte(48+b/64)
+            dst.push_byte(48+(b/8)%8)
+            dst.push_byte(48+b%8)
+        } else if b==8 {dst.push_str("\\b")}
+        else if b==9 {dst.push_str("\\t")}
+        else if b==10 {dst.push_str("\\n")}
+        else if b==12 {dst.push_str("\\f")}
+        else if b==13 {dst.push_str("\\r")}
+        else {if b==34 || b==92 {dst.push_byte(92)};dst.push_byte(b)}
+    }
+    dst.push_byte(34)
+}
+fn shellCsv(v:Value,sep:str,mut dst:std.bytes.Bytes) {
+    let bs=shellBytes(v)
+    let protect=(bs.is_empty() && v.kind!=4) || (sep=="" && v.kind==3)
+    for i in 0..bs.len() {
+        let b=bs[i]
+        if b<=32 || b==34 || b==39 || b>=127 {protect=true;break}
+        if sep!="" && i+sep.len()<=bs.len() && b==sep.byte(0) {
+            let at=true
+            for j in 0..sep.len() {if bs[i+j]!=sep.byte(j) {at=false;break}}
+            if at {protect=true;break}
+        }
+    }
+    if protect {dst.push_byte(34)}
+    for b in bs {if b==34 {dst.push_byte(34)};dst.push_byte(b)}
+    if protect {dst.push_byte(34)}
+}
+fn shellHtml(v:Value,mut dst:std.bytes.Bytes) {
+    let bytes=std.bytes.Bytes.new()
+    bufferCell(v,0,mut bytes)
+    for b in bytes.view_of() {
+        if b==38 {dst.push_str("&amp;")}
+        else if b==60 {dst.push_str("&lt;")}
+        else if b==62 {dst.push_str("&gt;")}
+        else if b==34 {dst.push_str("&quot;")}
+        else if b==39 {dst.push_str("&#39;")}
+        else {dst.push_byte(b)}
+    }
+}
+fn shellIdent(name:str) -> str {
+    let reserved=" ABORT ACTION ADD AFTER ALL ALTER ALWAYS ANALYZE AND AS ASC ATTACH AUTOINCREMENT BEFORE BEGIN BETWEEN BY CASCADE CASE CAST CHECK COLLATE COLUMN COMMIT CONFLICT CONSTRAINT CREATE CROSS CURRENT CURRENT_DATE CURRENT_TIME CURRENT_TIMESTAMP DATABASE DEFAULT DEFERRABLE DEFERRED DELETE DESC DETACH DISTINCT DO DROP EACH ELSE END ESCAPE EXCEPT EXCLUDE EXCLUSIVE EXISTS EXPLAIN FAIL FILTER FIRST FOLLOWING FOR FOREIGN FROM FULL GENERATED GLOB GROUP GROUPS HAVING IF IGNORE IMMEDIATE IN INDEX INDEXED INITIALLY INNER INSERT INSTEAD INTERSECT INTO IS ISNULL JOIN KEY LAST LEFT LIKE LIMIT MATCH MATERIALIZED NATURAL NO NOT NOTHING NOTNULL NULL NULLS OF OFFSET ON OR ORDER OTHERS OUTER OVER PARTITION PLAN PRAGMA PRECEDING PRIMARY QUERY RAISE RANGE RECURSIVE REFERENCES REGEXP REINDEX RELEASE RENAME REPLACE RESTRICT RETURNING RIGHT ROLLBACK ROW ROWS SAVEPOINT SELECT SET TABLE TEMP TEMPORARY THEN TIES TO TRANSACTION TRIGGER UNBOUNDED UNION UNIQUE UPDATE USING VACUUM VALUES VIEW VIRTUAL WHEN WHERE WINDOW WITH WITHOUT "
+    let protect=name=="" || reserved.contains(" ${upper(name)} ")
+    for i in 0..name.len() {
+        let b=name.byte(i)
+        if b==95 || (b>=65 && b<=90) || (b>=97 && b<=122) || (i>0 && digit(b)) {continue}
+        protect=true
+        break
+    }
+    if !protect {return name.clone()}
+    let escaped=name.replace("\"","\"\"")
+    "\"$escaped\""
+}
+fn shellDelimited(r:ResultSet,opt:Status,mut dst:std.bytes.Bytes,cfg:ShellConfig) fails {Problem} {
+    let header=shellHeader(opt,cfg)
+    let m=opt.mode
+    let sep=if cfg.customSep || cfg.separator!="" {cfg.separator.clone()} else if m==0 {"|"} else if m==4 {"\t"} else if m==12 {"\u{1f}"} else if m==14 {" "} else {","}
+    let end=if cfg.customEnd || cfg.lineEnd!="" {cfg.lineEnd.clone()} else if m==1 {"\r\n"} else if m==12 {"\u{1e}"} else {"\n"}
+    let prefix=""
+    if m==11 {
+        prefix="INSERT INTO ${shellIdent(cfg.insertTable)}"
+        if header {
+            let names:Vec<str> = []
+            for n in r.names {names.push(shellIdent(n))}
+            prefix.push("(");prefix.push(std.text.join(names,","));prefix.push(")")
+        }
+        prefix.push(" VALUES(")
+    }
+    let off:u64=if header && m!=11 {1} else {0}
+    for i in 0..r.rows.len()+off {
+        if r.printSource!=0 && i>off {shellPrintDrain(r.printSource,i-off,mut dst)}
+        let titles=i<off
+        if m==10 {dst.push_str("<tr>\n")}
+        if m==11 {dst.push_str(prefix)}
+        for j in 0..r.names.len() {
+            let v=if titles {txt(r.names[j])} else {shellSafeText(r.rows[i-off].cells[j])}
+            if m==10 {
+                dst.push_str(if titles {"<th>"} else {"<td>"})
+                if v.kind==0 {shellHtml(txt(shellNull(m,cfg)),mut dst)}
+                else if v.kind==4 {
+                    let bytes=shellBytes(v)
+                    let part:Vec<u8> = []
+                    for b in bytes {if b==0 {break};part.push(b)}
+                    let hex=upper(std.text.to_hex(part))
+                    shellHtml(Value {kind:4,text:hex},mut dst)
+                } else {shellHtml(v,mut dst)}
+                dst.push_byte(10)
+                continue
+            }
+            if j>0 {dst.push_str(if m==11 {","} else {sep.clone()})}
+            if m==11 {dst.push_str(quote(v))}
+            else if v.kind==0 {dst.push_str(shellNull(m,cfg))}
+            else if m==14 {shellTcl(v,mut dst)}
+            else if m==1 || m==4 {shellCsv(v,sep,mut dst)}
+            else if m==3 {dst.push_str(quote(v))}
+            else {bufferCell(v,0,mut dst)}
+        }
+        if m==10 {dst.push_str("</tr>\n")}
+        else if m==11 {dst.push_str(");\n")}
+        else {dst.push_str(end)}
+        if dst.len()>67108864 {fail Problem {message:"output exceeds limit",runtime:true}}
+    }
+}
+// Terminal widths follow the CLI's Unicode cell rules. CJK ideographs take
+// two cells, combining marks take none, and supplementary emoji take one.
+fn shellWidth(cp:u32) -> u64 {
+    if (cp>=768 && cp<=879) || (cp>=6832 && cp<=6911) || (cp>=7616 && cp<=7679) ||
+        (cp>=8203 && cp<=8207) || (cp>=8400 && cp<=8447) || (cp>=65024 && cp<=65039) ||
+        (cp>=65056 && cp<=65071) {return 0}
+    if (cp>=4352 && cp<=4447) || (cp>=11904 && cp<=42191 && cp!=12351) ||
+        (cp>=44032 && cp<=55203) || (cp>=63744 && cp<=64255) ||
+        (cp>=65040 && cp<=65049) || (cp>=65072 && cp<=65135) ||
+        (cp>=65281 && cp<=65376) || (cp>=65504 && cp<=65510) ||
+        (cp>=131072 && cp<=262141) {return 2}
+    1
+}
+fn shellColumns(s:str) -> u64 {
+    let n:u64=0
+    for j in 0..s.len() {if s.is_char_boundary(j) {n+=shellWidth(std.text.scalar_at(s,j))}}
+    n
+}
+fn shellRepeat(mut dst:std.bytes.Bytes,unit:str,n:u64) {
+    for k in 0..n {dst.push_str(unit)}
+}
+fn shellLine(r:ResultSet,mut dst:std.bytes.Bytes,cfg:ShellConfig) fails {Problem} {
+    let width:u64=0
+    for name in r.names {width=std.num.max(width,shellColumns(name))}
+    let sep=if !cfg.customSep && cfg.separator=="" {": "} else {cfg.separator.clone()}
+    for i in 0..r.rows.len() {
+        if r.printSource!=0 && i>0 {shellPrintDrain(r.printSource,i,mut dst)}
+        if i>0 {dst.push_byte(10)}
+        for j in 0..r.names.len() {
+            shellRepeat(mut dst," ",width-shellColumns(r.names[j]))
+            dst.push_str(r.names[j]);dst.push_str(sep)
+            let value=shellSafeText(r.rows[i].cells[j])
+            let bytes=std.bytes.Bytes.new()
+            if value.kind==0 {bytes.push_str(cfg.nullValue)} else {bufferCell(value,0,mut bytes)}
+            let raw=bytes.view_of()
+            for k in 0..raw.len() {
+                if k+1==raw.len() && raw[k]==10 {break}
+                dst.push_byte(raw[k])
+                if raw[k]==10 {shellRepeat(mut dst," ",width+shellColumns(sep))}
+            }
+            dst.push_byte(10)
+            if dst.len()>67108864 {fail Problem {message:"output exceeds limit",runtime:true}}
+        }
+    }
+}
+struct ShellPiece {raw:std.bytes.Bytes=std.bytes.Bytes.new(),width:u64=0,tabs:bool=false}
+struct ShellField {parts:Vec<ShellPiece> = [],right:bool=false,center:bool=false}
+fn shellWordChar(b:u8) -> bool {
+    digit(b) || b==95 || (b>=65 && b<=90) || (b>=97 && b<=122)
+}
+fn shellGap(c:u8) -> bool {c==32 || c==9}
+// Tab stops restart on each output line. Expand them only after a break
+// has been chosen so the aligner measures the content that is displayed.
+fn shellDisplay(data:[u8]) -> ShellPiece {
+    let part=ShellPiece {}
+    let s=std.text.from_utf8_slice(data) ?? ""
+    for i in 0..data.len() {
+        let c=data[i]
+        if c==9 {
+            let count=8-part.width%8
+            shellRepeat(mut part.raw," ",count)
+            part.width+=count
+        } else {
+            part.raw.push_byte(c)
+            if s=="" {part.width+=1}
+            else if s.is_char_boundary(i) {part.width+=shellWidth(std.text.scalar_at(s,i))}
+        }
+    }
+    part
+}
+// The wrap limit counts terminal cells. Once a line is full, search
+// its final half in bytes for whitespace, then for a word boundary.
+fn shellWrap(mut field:ShellField,limit:u64,words:bool) {
+    let parts:Vec<ShellPiece> = []
+    for p in field.parts {
+        if limit==0 || p.width<=limit {
+            if p.tabs {parts.push(shellDisplay(p.raw.view_of()))}
+            else {parts.push(p.clone())}
+            continue
+        }
+        let data=p.raw.view_of()
+        let s=p.raw.to_str() ?? ""
+        let unicode=s!=""
+        let pos:u64=0
+        while pos<data.len() {
+            let stop=pos
+            let lastSpace=pos
+            let lastBoundary=pos
+            let width:u64=0
+            while stop<data.len() {
+                let b=data[stop]
+                if shellGap(b) {lastSpace=stop}
+                if stop>pos && shellWordChar(data[stop-1])!=shellWordChar(b) {lastBoundary=stop}
+                let w=if b==9 {8-width%8} else if unicode {shellWidth(std.text.scalar_at(s,stop))} else {1u64}
+                if width+w>limit && (stop>pos || b==9) {break}
+                width+=w
+                stop+=1
+                while unicode && stop<data.len() && !s.is_char_boundary(stop) {stop+=1}
+            }
+            if words && stop<data.len() && stop>pos {
+                let min=pos+(stop-pos)/2
+                if lastSpace>pos && lastSpace>=min {stop=lastSpace}
+                else if lastBoundary>pos && lastBoundary>=min {stop=lastBoundary}
+            }
+            parts.push(shellDisplay(data[pos..stop]))
+            pos=stop
+            while pos<data.len() && shellGap(data[pos]) {pos+=1}
+        }
+    }
+    field.parts=parts
+}
+fn shellField(v:Value,m:i64,title:bool,cfg:ShellConfig) -> ShellField {
+    let field=ShellField {right:numeric(v)}
+    let bytes=std.bytes.Bytes.new()
+    if v.kind==0 {bytes.push_str(shellNull(m,cfg))}
+    else if !title && m==13 {bufferCell(v,3,mut bytes)}
+    else {bufferCell(v,0,mut bytes)}
+    let raw=bytes.view_of()
+    let text=bytes.to_str() ?? ""
+    let piece=ShellPiece {}
+    for j in 0..raw.len() {
+        let b=raw[j]
+        if b==13 && j+1<raw.len() && raw[j+1]==10 {continue}
+        if b==10 {
+            field.parts.push(piece)
+            piece=ShellPiece {}
+        } else if b==9 {
+            piece.tabs=true
+            piece.raw.push_byte(9)
+            piece.width+=8-piece.width%8
+        } else {
+            piece.raw.push_byte(b)
+            if text=="" {piece.width+=1}
+            else if text.is_char_boundary(j) {piece.width+=shellWidth(std.text.scalar_at(text,j))}
+        }
+    }
+    if piece.width>0 || field.parts.is_empty() {field.parts.push(piece)}
+    field
+}
+fn shellRule(mut dst:std.bytes.Bytes,widths:Vec<u64>,m:i64,part:i64,empty:bool,border:bool) {
+    let head=""
+    let unit="-"
+    let mid=""
+    let tail=""
+    if m==5 {mid="  "}
+    else if m==6 || m==13 {
+        if part==0 {head="╭";unit="─";mid="┬";tail="╮"}
+        else if part==3 {head="├";unit="─";mid="┼";tail="┤"}
+        else if part==1 && empty {head="╘";unit="═";mid="╧";tail="╛"}
+        else if part==1 {head="╞";unit="═";mid="╪";tail="╡"}
+        else {head="╰";unit="─";mid="┴";tail="╯"}
+    } else if m==8 {head="+";mid="+";tail="+"}
+    else {head="|";mid="|";tail="|"}
+    if !border {head="";tail=""}
+    dst.push_str(head)
+    for k in 0..widths.len() {
+        if k>0 {dst.push_str(mid)}
+        let plus:u64=if m==5 {0} else {2}
+        shellRepeat(mut dst,unit,widths[k]+plus)
+    }
+    dst.push_str(tail);dst.push_byte(10)
+}
+fn shellGridRow(mut dst:std.bytes.Bytes,fields:Vec<ShellField>,widths:Vec<u64>,m:i64,title:bool,border:bool) {
+    let edge=if m==6 || m==13 {"│"} else {"|"}
+    let lines:u64=1
+    for f in fields {lines=std.num.max(lines,f.parts.len())}
+    for line in 0..lines {
+        let buf=std.bytes.Bytes.new()
+        for j in 0..fields.len() {
+            let field=fields[j]
+            if m==5 {if j>0 {buf.push_str("  ")}}
+            else {if border || m==7 || j>0 {buf.push_str(edge)};buf.push_byte(32)}
+            if line>=field.parts.len() {shellRepeat(mut buf," ",widths[j])}
+            else {
+                let piece=field.parts[line]
+                let space=widths[j]-piece.width
+                let before=if title || field.center {space/2} else if field.right {space} else {0u64}
+                shellRepeat(mut buf," ",before)
+                buf.push_bytes(piece.raw.view_of())
+                shellRepeat(mut buf," ",space-before)
+            }
+            if m!=5 {buf.push_byte(32)}
+        }
+        if m==5 || (!border && m!=7) {
+            let raw=buf.view_of()
+            let n=raw.len()
+            while n>0 && raw[n-1]==32 {n-=1}
+            dst.push_bytes(raw[0..n])
+        } else {dst.push_bytes(buf.view_of());dst.push_str(edge)}
+        dst.push_byte(10)
+    }
+}
+fn shellHasWide(s:str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i)>=128 && s.is_char_boundary(i) && shellWidth(std.text.scalar_at(s,i))==2 {return true}
+    }
+    false
+}
+fn shellGrid(r:ResultSet,opt:Status,mut dst:std.bytes.Bytes,cfg:ShellConfig) fails {Problem} {
+    let header=shellHeader(opt,cfg)
+    let off:u64=if header {1} else {0}
+    let widths:Vec<u64> = []
+    let m=opt.mode
+    let box=m==6 || m==8 || m==13
+    for name in r.names {widths.push(0)}
+    // A one-cell wrap cannot split a double-width glyph. Use a minimum
+    // of two cells for that column, including rows before the first glyph.
+    if cfg.wrap==1 {
+        for j in 0..r.names.len() {
+            if header && shellHasWide(r.names[j]) {widths[j]=2;continue}
+            for row in r.rows {
+                let v=shellSafeText(row.cells[j])
+                if numeric(v) {continue}
+                let text=if v.kind==0 {shellNull(m,cfg)} else if m==13 {quote(v)} else {plain(v)}
+                if shellHasWide(text) {widths[j]=2;break}
+            }
+        }
+    }
+    let rows:Vec<Vec<ShellField>> = []
+    let size:u64=0
+    let multiline=false
+    for i in 0..r.rows.len()+off {
+        let fields:Vec<ShellField> = []
+        for j in 0..widths.len() {
+            let v=if i<off {txt(r.names[j])} else {shellSafeText(r.rows[i-off].cells[j])}
+            let f=shellField(v,m,i<off,cfg)
+            let fixed=if j<cfg.widths.len() {cfg.widths[j]} else {0i64}
+            let amount=if fixed<0 {-fixed} else {fixed}
+            let limit=if amount>0 {std.num.max(2u64,amount.to_u64())} else if cfg.wrap==1 && widths[j]>=2 {2u64} else {cfg.wrap}
+            if limit>0 {
+                for part in f.parts {if part.width>=limit {widths[j]=std.num.max(widths[j],limit);break}}
+            }
+            shellWrap(mut f,limit,cfg.wordWrap)
+            if i>=off && f.parts.len()>1 {multiline=true}
+            if j<cfg.align.len() {f.center=cfg.align.byte(j)==67;f.right=cfg.align.byte(j)==82}
+            else if fixed<0 {f.right=true}
+            if amount!=0 {widths[j]=std.num.max(widths[j],limit)}
+            for p in f.parts {
+                widths[j]=std.num.max(widths[j],p.width)
+                size+=p.raw.len()+32
+                if size>67108864 {fail Problem {message:"output exceeds limit",runtime:true}}
+            }
+            fields.push(f)
+        }
+        rows.push(fields)
+    }
+    if box && cfg.border {shellRule(mut dst,widths,m,0,false,true)}
+    for j in 0..rows.len() {
+        if multiline && j>off && m!=7 {shellRule(mut dst,if m==5 {Vec.new<u64>()} else {widths.clone()},m,3,false,cfg.border)}
+        shellGridRow(mut dst,rows[j],widths,m,j<off,cfg.border)
+        if j<off {shellRule(mut dst,widths,m,1,r.rows.is_empty(),cfg.border)}
+        if dst.len()>67108864 {fail Problem {message:"output exceeds limit",runtime:true}}
+    }
+    if box && cfg.border && !r.rows.is_empty() {shellRule(mut dst,widths,m,2,false,true)}
+}
+fn shellRender(r:ResultSet,opt:Status,mut dst:std.bytes.Bytes,config:ShellConfig) fails {Problem} {
+    if opt.mode==15 {return}
+    shellRenderRows(r,opt,mut dst,config)?
+    if config.rowCount && opt.mode!=2 {
+        let n=r.rows.len()
+        let count=if n==1 {"1 row"} else {"$n rows"}
+        if opt.mode==10 {dst.push_str("<!-- $count -->\n")}
+        else if opt.mode==11 {dst.push_str("/* $count inserted */\n")}
+        else {
+            if opt.mode==9 && n>0 {dst.push_byte(10)}
+            dst.push_str("($count)\n")
+        }
+    }
+}
+fn shellRenderRows(r:ResultSet,opt:Status,mut dst:std.bytes.Bytes,config:ShellConfig) fails {Problem} {
+    if config.customHeader && opt.headers==1 && r.rows.is_empty() {return}
+    if opt.mode==2 || (opt.mode<5 && !config.customSep && !config.customEnd && !config.customNull && config.separator=="" && config.lineEnd=="" && config.nullValue=="") {
+        render(r,opt,mut dst)?
+        return
+    }
+    if r.rows.is_empty() && (!shellHeader(opt,config) || r.names.is_empty()) {return}
+    if opt.mode==9 {shellLine(r,mut dst,config)?}
+    else if (opt.mode>=5 && opt.mode<=8) || opt.mode==13 {shellGrid(r,opt,mut dst,config)?}
+    else {shellDelimited(r,opt,mut dst,config)?}
+}

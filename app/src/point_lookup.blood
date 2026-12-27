@@ -1,0 +1,63 @@
+namespace bloodlite
+
+// An INTEGER PRIMARY KEY is the record's rowid. A query on one such key
+// can bind the original column metadata without cloning the table first.
+// The normal WHERE and projection code still evaluates the candidate.
+fn qSeekIndex(t:Table,key:i64) -> u64 {
+    // Dense keys are common after ordered inserts. Probe a candidate
+    // offset, but always check the actual signed rowid before using it.
+    if !t.rows.is_empty() {
+        let base=t.rows[0].id
+        if key>=base && (base>=0 || key<=std.i64.MAX+base) {
+            let at=(key-base).to_u64()
+            if at<t.rows.len() && t.rows[at].id==key {return at}
+        }
+    }
+    let lo:u64=0
+    let hi=t.rows.len()
+    while lo<hi {
+        let mid=lo+(hi-lo)/2
+        let actual=t.rows[mid].id
+        if actual==key {return mid}
+        if actual<key {lo=mid+1} else {hi=mid}
+    }
+    // Decoded trees are ordered. In-memory edits and trigger work can
+    // leave records in insertion order. A miss must therefore be verified.
+    for i in 0..t.rows.len() {if t.rows[i].id==key {return i}}
+    t.rows.len()
+}
+fn qSeekOne(t:Table,key:i64,mut out:Table) {
+    let i=qSeekIndex(t,key)
+    if i<t.rows.len() {out.rows.push(t.rows[i].clone())}
+}
+struct PointSeek { slot:u64=0, key:i64=0, after:u64=0 }
+fn qPointSource(mut c:Cursor,db:Database,mut result:Table) -> bool fails {Problem} {
+    let point=PointSeek {}
+    if !qPointBinding(c,db,mut result,mut point)? {return false}
+    c.at=point.after
+    qSeekOne(db.tables[point.slot],point.key,mut result)
+    true
+}
+fn qPointBinding(c:Cursor,db:Database,mut result:Table,mut point:PointSeek) -> bool fails {Problem} {
+    if peek(c)=="(" {return false}
+    let look=c.clone()
+    let name=ident(mut look)?
+    if same(name,"main") && eat(mut look,".") {name=ident(mut look)?}
+    let alias=qAlias(mut look)?
+    let after=look.at
+    if !eat(mut look,"WHERE") {return false}
+    let i=tableIndex(db,name)
+    if i>=db.tables.len() || db.tables[i].without || db.tables[i].sql=="" || same(name,"sqlite_schema") || same(name,"sqlite_master") {return false}
+    let source=Table {name:db.tables[i].name.clone(),sql:db.tables[i].sql.clone(),cols:db.tables[i].cols.clone(),rows:[],root:db.tables[i].root}
+    if alias!="" {source.name=alias}
+    for col in mut source.cols {col.qualifier=source.name.clone()}
+    let e=parseExpr(mut look,source,1,0)?
+    if !done(look) && peek(look)!="LIMIT" && peek(look)!="ORDER" && peek(look)!="GROUP" {return false}
+    if e.args.len()!=2 || (e.op!="=" && e.op!="==" && e.op!="IS") {return false}
+    let k=if qePrimary(source,e.args[0]) {1u64} else if qePrimary(source,e.args[1]) {0u64} else {return false}
+    if e.op=="IS" && e.args[k].boolean {return false}
+    if e.args[k].op!="" || e.args[k].val.kind!=1 {return false}
+    point=PointSeek {slot:i,key:e.args[k].val.num,after}
+    result=source
+    true
+}

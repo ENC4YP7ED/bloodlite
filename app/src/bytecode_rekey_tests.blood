@@ -1,0 +1,43 @@
+namespace bloodlite
+
+test "explain rowid replacement rebuilds all dependent indexes" {
+    let c=Connection.new()
+    c.exec("CREATE TABLE t(k INTEGER PRIMARY KEY,a TEXT,b INT)")?
+    c.exec("CREATE INDEX ia ON t(a)")?
+    c.exec("CREATE INDEX ib ON t(b)")?
+    c.exec("INSERT INTO t VALUES(2,'blue',2),(5,'red',8)")?
+    let s=c.prepare("EXPLAIN UPDATE t SET rowid=rowid+1 WHERE k>1 RETURNING k,a")?
+    let removes:i64=0
+    let additions:i64=0
+    let checked=false
+    let staged=false
+    while s.step(mut c)? {
+        let op=s.column(1)?.text
+        if op=="IdxDelete" {removes+=1}
+        if op=="IdxInsert" {additions+=1}
+        if op=="MustBeInt" {checked=true}
+        if op=="OpenEphemeral" {staged=true}
+    }
+    assert staged && checked && removes==2 && additions==2
+    let count=c.prepare("SELECT sum(k) FROM t")?
+    assert count.step(mut c)? && count.column(0)?.num==7
+    assert c.total_changes()==2
+}
+
+test "computed returning expressions use saved row values" {
+    let c=Connection.new()
+    c.exec("CREATE TABLE t(k INTEGER PRIMARY KEY,a TEXT,b INT)")?
+    let s=c.prepare("EXPLAIN DELETE FROM t WHERE k=2 RETURNING k+1,upper(a),b*2")?
+    let deleted=false
+    let computed:i64=0
+    while s.step(mut c)? {
+        let op=s.column(1)?.text
+        if op=="Delete" {deleted=true}
+        if deleted {
+            if op=="Add" || op=="Function" || op=="Multiply" {computed+=1}
+            if op=="MakeRecord" {break}
+            assert op!="Column" && op!="Rowid"
+        }
+    }
+    assert deleted && computed==3
+}

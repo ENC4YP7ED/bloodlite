@@ -1,0 +1,182 @@
+namespace bloodlite
+
+// Expressions stored in a CREATE INDEX statement are bound to the base
+// table. An index key number after the last column selects one of these
+// expressions, not a rowid alias.
+fn bcIndexTerm(t:Table,sql:str) -> Expr fails {Problem} {
+    let c=cursorOf(sql)
+    let e=parseExpr(mut c,t,1,0)?
+    finish(c)?
+    e
+}
+fn bcReferencesChange(e:Expr,changed:Vec<bool>) -> bool {
+    if e.op=="COL" && e.index<changed.len() {return changed[e.index]}
+    for child in e.args {if bcReferencesChange(child,changed) {return true}}
+    false
+}
+fn bcIndexChanged(t:Table,obj:SchemaObject,changed:Vec<bool>) -> bool fails {Problem} {
+    for field in obj.columns {
+        if field<changed.len() && changed[field] {return true}
+    }
+    for sql in obj.expressions {
+        if bcReferencesChange(bcIndexTerm(t,sql)?,changed) {return true}
+    }
+    if obj.predicate!="" {return bcReferencesChange(bcIndexTerm(t,obj.predicate)?,changed)}
+    false
+}
+// Index expressions and predicates may only call deterministic functions.
+// Old rows are read from a table cursor. The prospective new row already
+// occupies consecutive registers, as it does in RETURNING.
+fn bcIndexExpr(mut b:BCProgram,t:Table,e:Expr,id:i64,cursor:i64,dest:i64,guard:bool) fails {Problem} {
+    if guard && e.op=="AND" {
+        for child in e.args {bcIndexExpr(mut b,t,child,id,cursor,dest,true)?}
+        return
+    }
+    let start=b.ops.len()
+    let base=b.returningBase
+    b.returningBase=id
+    if guard {bcFilter(mut b,e,t,-4)?}
+    else {bcExpr(mut b,e,t,dest,false,0)?}
+    b.returningBase=base
+    for i in start..b.ops.len() {
+        let op=b.ops[i].name
+        if op=="Function" {
+            b.ops[i].name="PureFunc"
+            b.ops[i].p5=if guard {2} else {32}
+        } else if op=="Column" || op=="Rowid" {b.ops[i].p1=cursor}
+    }
+}
+fn bcPartialStart(mut b:BCProgram,t:Table,obj:SchemaObject,id:i64,cursor:i64,reg:i64) -> u64 fails {Problem} {
+    let mark=b.ops.len()
+    if obj.predicate!="" {
+        if reg!=0 {bcEmit(mut b,"Null",0,reg,0)}
+        let e=bcIndexTerm(t,obj.predicate)?
+        bcIndexExpr(mut b,t,e,id,cursor,0,true)?
+    }
+    mark
+}
+fn bcPartialEnd(mut b:BCProgram,mark:u64) {
+    let end=bcHere(b)
+    for k in mark..b.ops.len() {if b.ops[k].p2== -4 {b.ops[k].p2=end}}
+}
+fn bcIndexField(mut b:BCProgram,t:Table,obj:SchemaObject,field:u64,id:i64,cursor:i64,dest:i64) fails {Problem} {
+    if field>=t.cols.len() {
+        let k=field-t.cols.len()
+        if k>=obj.expressions.len() {fail bcUnsupported()}
+        let term=bcIndexTerm(t,obj.expressions[k])?
+        bcIndexExpr(mut b,t,term,id,cursor,dest,false)?
+    } else if id==0 {
+        if t.cols[field].pk {bcEmit(mut b,"Rowid",cursor,dest,0)}
+        else {bcEmit(mut b,"Column",cursor,field.to_i64(),dest)}
+    } else if t.cols[field].pk {bcEmit(mut b,"IntCopy",id,dest,0)}
+    else {bcEmit(mut b,"SCopy",id+1+field.to_i64(),dest,0)}
+}
+fn bcIndexPut(mut b:BCProgram,writes:Vec<BCOp>) {
+    for op in writes {
+        if op.p2== -4 {
+            let end=bcHere(b)+2
+            bcEmit(mut b,"IsNull",op.p1,end,0)
+        } else {b.ops.push(op.clone())}
+    }
+}
+
+// Match the parsed expression tree. Names, quoting and whitespace need
+// not be textually identical, but operator and operand order matter.
+fn bcSameTerm(a:Expr,b:Expr) -> bool {
+    if a.op!=b.op || a.index!=b.index || a.args.len()!=b.args.len() || !same(a.collate,b.collate) {return false}
+    if a.op=="" {return bcSameConstant(a,b)}
+    for j in 0..a.args.len() {if !bcSameTerm(a.args[j],b.args[j]) {return false}}
+    true
+}
+fn bcReadWidth(e:Expr) -> i64 {
+    let n=if e.op=="COL" {e.index.to_i64()+1} else {0i64}
+    for arg in e.args {n=std.num.max(n,bcReadWidth(arg))}
+    n
+}
+fn bcCovered(t:Table,ix:SchemaObject,e:Expr) -> bool {
+    if e.op=="COL" && !qePrimary(t,e) {
+        for field in ix.columns {if field==e.index {return true}}
+        return false
+    }
+    for child in e.args {if !bcCovered(t,ix,child) {return false}}
+    true
+}
+fn bcSupportsPartial(t:Table,ix:SchemaObject,mut tests:Vec<Expr>,pred:Expr) -> bool {
+    if pred.op=="AND" {
+        for child in pred.args {if !bcSupportsPartial(t,ix,mut tests,child) {return false}}
+        return true
+    }
+    // A comparison with a non-null constant excludes NULL rows. It
+    // implies an IS NOT NULL predicate even when not explicitly written.
+    let implied=false
+    let terms:Vec<Expr> = []
+    for term in tests {
+        if bcSameTerm(term,pred) {implied=true;continue}
+        if (pred.op=="NOTNULL" || (pred.op=="IS NOT" && pred.args[1].op=="" && pred.args[1].val.kind==0)) &&
+            term.args.len()>=2 && bcSameTerm(term.args[0],pred.args[0]) &&
+            (term.op=="=" || term.op=="==" || term.op==">" || term.op==">=" || term.op=="<" || term.op=="<=" || term.op=="BETWEEN") {implied=true}
+        terms.push(term.clone())
+    }
+    tests=terms
+    implied
+}
+fn bcDerivedPath(t:Table,ix:SchemaObject,terms:Vec<Expr>,cursor:i64) -> BCPath fails {Problem} {
+    let tests=terms.clone()
+    if ix.predicate!="" {
+        let pred=bcIndexTerm(t,ix.predicate)?
+        if !bcSupportsPartial(t,ix,mut tests,pred) {return BCPath {}}
+    }
+    let schema=Table {name:t.name.clone(),sql:"",cols:t.cols.clone(),rows:[]}
+    let width:i64=0
+    let covered=true
+    for term in terms {
+        width=std.num.max(width,bcReadWidth(term))
+        if !bcCovered(t,ix,term) {covered=false}
+    }
+    // Distinct virtual positions let the ordinary index range builder
+    // consume matching expressions as keys without exposing them to SQL.
+    let fields:Vec<Expr> = []
+    for sql in ix.expressions {
+        let expr=bcIndexTerm(t,sql)?
+        let field=schema.cols.len()
+        for term in mut tests {
+            if !term.args.is_empty() && bcSameTerm(term.args[0],expr) {
+                term.args[0]=Expr {op:"COL",index:field,collate:expr.collate.clone()}
+            }
+        }
+        fields.push(expr)
+        schema.cols.push(Column {name:sql.clone(),decl:"",required:false,pk:false})
+    }
+    let path=bcIndexPath(schema,ix,tests,cursor)
+    if path.rank==0 && ix.predicate!="" {path.rank=1;path.full=true}
+    path.width=width
+    path.uncovered= !covered
+    for term in mut path.tests {
+        if !term.args.is_empty() && term.args[0].op=="COL" && term.args[0].index>=t.cols.len() {
+            let at=term.args[0].index-t.cols.len()
+            term.args[0]=fields[at].clone()
+        }
+    }
+    path
+}
+
+// A trigger only contributes a program for its own event. UPDATE OF is
+// controlled by the target list, even when a value is unchanged.
+fn bcNeedsTrigger(obj:SchemaObject,t:Table,event:str,changed:Vec<bool>,rekey:bool,policy:str) -> bool fails {Problem} {
+    let c=cursorOf(obj.sql)
+    need(mut c,"CREATE")?
+    need(mut c,"TRIGGER")?
+    let _=dbName(mut c)?
+    if !eat(mut c,"BEFORE") {let _=eat(mut c,"AFTER")}
+    if peek(c)=="INSTEAD" {return true}
+    if peek(c)=="DELETE" && policy=="REPLACE" {return true}
+    if !eat(mut c,event) {return false}
+    if event!="UPDATE" || !eat(mut c,"OF") {return true}
+    loop {
+        let field=targetIndex(t,ident(mut c)?)
+        if field<t.cols.len() && changed[field] {return true}
+        if rekey && (field==t.cols.len() || (field<t.cols.len() && t.cols[field].pk)) {return true}
+        if !eat(mut c,",") {break}
+    }
+    false
+}

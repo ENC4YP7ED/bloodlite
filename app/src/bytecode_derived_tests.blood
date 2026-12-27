@@ -1,0 +1,37 @@
+namespace bloodlite
+
+test "partial expression index guards old and new records separately" {
+    let c=Connection.new()
+    c.exec("CREATE TABLE t(k INTEGER PRIMARY KEY,a TEXT,b INT)")?
+    c.exec("CREATE UNIQUE INDEX ex ON t(lower(a)) WHERE b>0")?
+    c.exec("INSERT INTO t VALUES(2,'blue',2)")?
+    let st=c.prepare("EXPLAIN UPDATE t SET a='green' WHERE k=2")?
+    let guards:i64=0
+    let calls:i64=0
+    let remove=false
+    let add=false
+    while st.step(mut c)? {
+        let op=st.column(1)?.text
+        if op=="Le" {guards+=1}
+        if op=="PureFunc" {
+            calls+=1
+            assert st.column(6)?.num==32
+        }
+        if op=="IdxDelete" {remove=true}
+        if op=="IdxInsert" {add=true}
+    }
+    assert calls==2 && guards==2 && remove && add
+    let check=c.prepare("SELECT a FROM t WHERE k=2")?
+    assert check.step(mut c)? && check.column(0)?.text=="blue"
+}
+test "partial index lookup requires a predicate guaranteed by the query" {
+    let c=Connection.new()
+    c.exec("CREATE TABLE t(k INTEGER PRIMARY KEY,a TEXT,b INT)")?
+    c.exec("CREATE INDEX ex ON t(a) WHERE b>0")?
+    for suffix in [""," AND b>0"] {
+        let st=c.prepare("EXPLAIN DELETE FROM t WHERE a='red'$suffix")?
+        let seek=false
+        while st.step(mut c)? {if st.column(1)?.text=="SeekGE" {seek=true}}
+        assert seek==(suffix!="")
+    }
+}

@@ -1,0 +1,115 @@
+namespace bloodlite
+
+test "native typed parameters and returning survive snapshot reopen" {
+    let db=Connection.new()
+    db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, label TEXT, payload BLOB, n REAL)")?
+    let s=db.prepare("INSERT INTO t VALUES(?1,:tag,@data,?) RETURNING id,label,payload,n")?
+    assert s.parameter_count()==4 && s.parameter_index(":tag")==2
+    assert s.parameter_name(3)?=="@data" && s.parameter_name(4)?==""
+    let label="a\0b'; DROP TABLE t; --"
+    let data:Vec<u8> = [0,255,41,128]
+    let n=1.0000000000000002
+    s.bind(1,Value.from_int(42))?
+    s.bind_named(":tag",Value.from_text(label))?
+    s.bind(3,Value.from_blob(data))?
+    s.bind(4,Value.from_real(n))?
+    assert s.step(mut db)? && s.column_count()==4
+    let retained=s.column(1)?
+    assert s.column(0)?.num==42 && s.column_name(2)?=="payload"
+    assert std.bytes.eq(s.column(2)?.bytes(),data)
+    assert s.column(3)?.real.to_bits()==n.to_bits()
+    assert !s.step(mut db)? && !s.step(mut db)?
+    assert db.total_changes()==1 && db.last_insert_rowid()==42
+    s.reset()
+    assert retained.text==label
+    s.bind(1,Value {})?
+    assert s.step(mut db)? && s.column(0)?.num==43
+    assert db.changes()==1 && db.total_changes()==2
+    let bytes=db.snapshot()
+    let other=Connection.open(bytes)?
+    let q=other.prepare("SELECT * FROM t ORDER BY id")?
+    assert q.step(mut other)? && q.column(1)?.text==label
+    assert std.bytes.eq(q.column(2)?.bytes(),data)
+    assert q.step(mut other)? && q.column(3)?.real.to_bits()==n.to_bits()
+}
+
+test "native numbered parameters alias named slots and reset preserves bindings" {
+    let db=Connection.new()
+    let s=db.prepare("SELECT :n, :n, ?1, ?4, ?, '?', ?5; -- ?99")?
+    assert s.parameter_count()==5 && s.parameter_index("?4")==4
+    s.bind_named(":n",Value.from_int(std.i64.MIN))?
+    s.bind(5,Value.from_text("ok"))?
+    assert s.step(mut db)?
+    for i in 0..3 {assert s.column(i)?.num==std.i64.MIN}
+    assert s.column(3)?.kind==0 && s.column(4)?.text=="ok" && s.column(5)?.text=="?" && s.column(6)?.text=="ok"
+    s.reset()
+    assert s.step(mut db)? && s.column(4)?.text=="ok"
+    s.reset()
+    s.clear_bindings()?
+    assert s.step(mut db)? && s.column(4)?.kind==0 && s.column(0)?.kind==0
+}
+
+test "native committed snapshots isolate pending writes and savepoints" {
+    let db=Connection.new()
+    db.exec("CREATE TABLE t(a)")?
+    let old=db.snapshot()
+    db.exec("BEGIN")?
+    assert db.in_transaction()
+    db.exec("INSERT INTO t VALUES(1)")?
+    db.exec("SAVEPOINT s")?
+    db.exec("INSERT INTO t VALUES(2)")?
+    db.exec("ROLLBACK TO s")?
+    assert std.bytes.eq(db.snapshot(),old)
+    db.exec("COMMIT")?
+    assert !db.in_transaction() && db.total_changes()==2 && !std.bytes.eq(db.snapshot(),old)
+    let before=Connection.open(old)?
+    let s=db.prepare("SELECT count(*) AS n FROM t")?
+    assert s.step(mut before)? && s.column(0)?.num==0
+    s.reset()
+    assert s.step(mut db)? && s.column(0)?.num==1
+    db.exec("BEGIN")?
+    db.exec("DELETE FROM t")?
+    db.exec("ROLLBACK")?
+    s.reset()
+    assert s.step(mut db)? && s.column(0)?.num==1
+}
+
+test "native errors do not replay writes or discard a transaction" {
+    let db=Connection.new()
+    db.exec("CREATE TABLE t(v UNIQUE)")?
+    db.exec("BEGIN")?
+    db.exec("INSERT INTO t VALUES(1)")?
+    let st=db.prepare("INSERT INTO t VALUES(?)")?
+    st.bind(1,intv(1))?
+    let message=try {let _=st.step(mut db)?;""} catch {p=>p.message}
+    assert message.contains("UNIQUE") && db.in_transaction()
+    let failed=try {let _=st.step(mut db)?;false} catch {p=>p.message.contains("reset")}
+    assert failed
+    st.reset()
+    st.bind(1,intv(2))?
+    assert !st.step(mut db)? && !st.step(mut db)? && db.total_changes()==2
+    db.exec("COMMIT")?
+}
+
+test "native misuse, empty metadata, transient tables and SQL only" {
+    let db=Connection.new()
+    for sql in ["", "SELECT 1; SELECT 2", ".mode list", "SELECT ?0", "SELECT ?32767","SELECT 'oops"] {
+        let rejected=try {let _=db.prepare(sql)?;false} catch {_=>true}
+        assert rejected
+    }
+    let st=db.prepare("SELECT ? AS x WHERE 0")?
+    assert !st.step(mut db)? && st.column_count()==1 && st.column_name(0)?=="x"
+    let missing=try {let _=st.column(0)?;false} catch {_=>true}
+    assert missing
+    let busy=try {st.bind(1,intv(0))?;false} catch {_=>true}
+    assert busy
+    st.reset()
+    let bad=try {st.bind(2,intv(0))?;false} catch {_=>true}
+    assert bad
+    db.exec("CREATE TEMP TABLE t(a)")?
+    let insert=db.prepare("INSERT INTO t VALUES(9) RETURNING a")?
+    assert insert.step(mut db)? && insert.column(0)?.num==9
+    let q=db.prepare("SELECT * FROM t")?
+    assert q.step(mut db)? && q.column(0)?.num==9
+    assert db.snapshot().is_empty()
+}

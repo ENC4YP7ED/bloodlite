@@ -1,0 +1,113 @@
+namespace bloodlite
+
+test "trigger FAIL retains earlier mutations and unwinds the active flag" {
+    let c=Connection.new()
+    c.exec("CREATE TABLE t(id INTEGER PRIMARY KEY)")?
+    c.exec("CREATE TRIGGER stop BEFORE INSERT ON t WHEN NEW.id=2 BEGIN SELECT RAISE(FAIL,'blocked '||NEW.id); END")?
+    c.exec("BEGIN")?
+    for k in 0..2 {
+        let q=if k==0 {"INSERT INTO t VALUES(1),(2),(3)"} else {"INSERT INTO t VALUES(4),(2),(5)"}
+        let message=try {c.exec(q)?;""} catch {p=>p.message}
+        assert message=="blocked 2" && c.changes()==1
+    }
+    c.exec("COMMIT")?
+    let image=c.snapshot()
+    let other=Connection.open(image)?
+    let stmt=other.prepare("SELECT id FROM t ORDER BY 1")?
+    assert stmt.step(mut other)? && stmt.column(0)?.num==1
+    assert stmt.step(mut other)? && stmt.column(0)?.num==4
+    assert !stmt.step(mut other)?
+}
+
+test "trigger IGNORE filters RETURNING and preserves nested writes" {
+    let c=Connection.new()
+    c.exec("CREATE TABLE t(id INTEGER PRIMARY KEY)")?
+    c.exec("CREATE TABLE log(x)")?
+    c.exec("CREATE TRIGGER omit BEFORE INSERT ON t WHEN NEW.id=2 BEGIN INSERT INTO log VALUES(2); SELECT RAISE(IGNORE); END")?
+    let stmt=c.prepare("INSERT INTO t VALUES(1),(2),(3) RETURNING id")?
+    assert stmt.step(mut c)? && stmt.column(0)?.num==1
+    assert stmt.step(mut c)? && stmt.column(0)?.num==3
+    assert !stmt.step(mut c)? && c.total_changes()==3 && c.changes()==2
+}
+
+test "aborted statements leave no returned rows and keep last inserted id" {
+    let c=Connection.new()
+    c.exec("CREATE TABLE t(x UNIQUE)")?
+    c.exec("BEGIN TRANSACTION a")?
+    let msg=try {c.exec("INSERT INTO t VALUES(7),(8),(7) RETURNING x")?;""} catch {p=>p.message}
+    assert msg=="UNIQUE constraint failed: t.x"
+    assert c.changes()==0 && c.total_changes()==0 && c.last_insert_rowid()==2
+    c.exec("COMMIT TRANSACTION a")?
+    let stmt=c.prepare("SELECT count(*) FROM t")?
+    assert stmt.step(mut c)? && stmt.column(0)?.num==0
+}
+
+test "renaming columns updates stored expression index and predicate bindings" {
+    let c=Connection.new()
+    c.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, label TEXT)")?
+    c.exec("CREATE UNIQUE INDEX names ON t(lower(label)) WHERE label IS NOT NULL")?
+    c.exec("INSERT INTO t VALUES(1,'Blood')")?
+    c.exec("ALTER TABLE t RENAME COLUMN label TO title")?
+    let stored=c.snapshot()
+    let x=Connection.open(stored)?
+    let blocked=try {x.exec("INSERT INTO t VALUES(2,'BLOOD')")?;false} catch {_=>true}
+    assert blocked
+    x.exec("INSERT INTO t VALUES(3,'Lite')")?
+    assert x.changes()==1
+}
+
+test "sparse snapshots preserve stale free space and repeated rollback" {
+    let c=Connection.new()
+    c.exec("CREATE TABLE t(id INTEGER PRIMARY KEY,x TEXT)")?
+    let width=c.engine.db.pageSize
+    assert width>=2048 && c.engine.data.len()==2*width
+    // Junk in the unallocated gap must survive an exact rollback.
+    c.engine.data.set(width+128,165)
+    let original=c.snapshot()
+    c.exec("BEGIN")?
+    assert c.engine.snapshotGaps.len()==1
+    assert std.bytes.eq(c.snapshot(),original)
+    c.exec("INSERT INTO t VALUES(1,'first')")?
+    c.exec("SAVEPOINT s")?
+    c.exec("INSERT INTO t VALUES(2,'second')")?
+    c.exec("ROLLBACK TO s")?
+    c.exec("RELEASE s")?
+    c.exec("ROLLBACK")?
+    assert std.bytes.eq(c.engine.data.view_of(),original)
+    assert c.engine.snapshotGaps.is_empty()
+    c.exec("BEGIN IMMEDIATE")?
+    c.exec("INSERT INTO t VALUES(3,'kept')")?
+    c.exec("COMMIT")?
+    let saved=c.snapshot()
+    c.exec("BEGIN")?
+    c.exec("DELETE FROM t")?
+    c.exec("ROLLBACK")?
+    assert std.bytes.eq(c.engine.data.view_of(),saved)
+}
+
+test "successive transactions keep independent rollback images across page growth" {
+    let c=Connection.new()
+    c.exec("CREATE TABLE t(id INTEGER PRIMARY KEY,x BLOB)")?
+    for i in 0..12 {
+        let saved=c.snapshot()
+        c.exec("BEGIN")?
+        c.exec("INSERT INTO t(x) VALUES(zeroblob(600))")?
+        c.exec("SAVEPOINT inner")?
+        c.exec("INSERT INTO t(x) VALUES(zeroblob(900))")?
+        c.exec("ROLLBACK TO inner")?
+        c.exec("RELEASE inner")?
+        assert std.bytes.eq(c.snapshot(),saved)
+        if i%4==3 {
+            c.exec("ROLLBACK")?
+            assert std.bytes.eq(c.snapshot(),saved)
+        } else {
+            c.exec("COMMIT")?
+            assert !std.bytes.eq(c.snapshot(),saved)
+        }
+        assert c.engine.snapshotGaps.is_empty()
+        assert c.engine.snapshot.len()==0
+        assert c.engine.markers.is_empty()
+    }
+    let stmt=c.prepare("SELECT count(*) FROM t")?
+    assert stmt.step(mut c)? && stmt.column(0)?.num==9
+}

@@ -1,0 +1,500 @@
+namespace bloodlite
+
+// Public help protocol of the pinned 3.55.0 Linux shell. The topic index
+// describes that interface, including commands still on the compatibility
+// backlog. Command dispatch and permission checks are independent of it.
+fn shellHelpIndex() -> Vec<str> {
+    [
+        shellHelpLine("auth ON|OFF","Show authorizer callbacks"),
+        shellHelpLine("backup ?DB? FILE","Backup DB (default \"main\") to FILE"),
+        shellHelpLine("bail on|off","Stop after hitting an error.  Default OFF"),
+        shellHelpLine("cd DIRECTORY","Change the working directory to DIRECTORY"),
+        shellHelpLine("changes on|off","Show number of rows changed by SQL"),
+        shellHelpLine("check OPTIONS ...","Verify the results of a .testcase"),
+        shellHelpLine("clone NEWDB","Clone data into NEWDB from the existing database"),
+        shellHelpLine("connection [close] [#]","Open or close an auxiliary database connection"),
+        shellHelpLine("crlf ?on|off?","Whether or not to use \\r\\n line endings"),
+        shellHelpLine("databases","List names and files of attached databases"),
+        shellHelpLine("dbconfig ?op? ?val?","List or change sqlite3_db_config() options"),
+        shellHelpLine("dbtotxt","Hex dump of the database file"),
+        shellHelpLine("diskused ?SCHEMA?","Report database space and size stats"),
+        shellHelpLine("dump ?OBJECTS?","Render database content as SQL"),
+        shellHelpLine("echo on|off","Turn command echo on or off"),
+        shellHelpLine("eqp on|off|full|...","Enable or disable automatic EXPLAIN QUERY PLAN"),
+        shellHelpLine("excel","Display the output of next command in spreadsheet"),
+        shellHelpLine("exit ?CODE?","Exit this program with return-code CODE"),
+        shellHelpLine("expert","EXPERIMENTAL. Suggest indexes for queries"),
+        shellHelpLine("explain ?on|off|auto?","Change the EXPLAIN formatting mode.  Default: auto"),
+        shellHelpLine("filectrl CMD ...","Run various sqlite3_file_control() operations"),
+        shellHelpLine("fullschema ?--indent?","Show schema and the content of sqlite_stat tables"),
+        shellHelpLine("headers on|off","Turn display of headers on or off"),
+        shellHelpLine("help ?-all? ?PATTERN?","Show help text for PATTERN"),
+        shellHelpLine("import FILE TABLE","Import data from FILE into TABLE"),
+        shellHelpLine("imposter INDEX TABLE","Create imposter table TABLE on index INDEX"),
+        shellHelpLine("indexes ?PATTERN?","Show names of indexes matching PATTERN"),
+        shellHelpLine("intck ?STEPS?","Run an incremental integrity check on the db"),
+        shellHelpLine("limit ?LIMIT? ?VAL?","Display or change the value of an SQLITE_LIMIT"),
+        shellHelpLine("lint OPTIONS","Report potential schema issues."),
+        shellHelpLine("load FILE ?ENTRY?","Load an extension library"),
+        shellHelpLine("log FILE|on|off","Turn logging on or off.  FILE can be stderr/stdout"),
+        shellHelpLine("mode ?MODE? ?OPTIONS?","Set output mode"),
+        shellHelpLine("nonce STRING","Suspend safe mode for one command if nonce matches"),
+        shellHelpLine("nullvalue STRING","Use STRING in place of NULL values"),
+        shellHelpLine("once ?OPTIONS? ?FILE?","Output for the next SQL command only to FILE"),
+        shellHelpLine("open ?OPTIONS? ?FILE?","Close existing database and reopen FILE"),
+        shellHelpLine("output ?FILE?","Send output to FILE or stdout if FILE is omitted"),
+        shellHelpLine("parameter CMD ...","Manage SQL parameter bindings"),
+        shellHelpLine("print STRING...","Print literal STRING"),
+        shellHelpLine("progress N","Invoke progress handler after every N opcodes"),
+        shellHelpLine("prompt MAIN CONTINUE","Replace the standard prompts"),
+        shellHelpLine("quit","Stop interpreting input stream, exit if primary."),
+        shellHelpLine("read FILE","Read input from FILE or command output"),
+        shellHelpLine("restore ?DB? FILE","Restore content of DB (default \"main\") from FILE"),
+        shellHelpLine("safe","Put the CLI into \"safe mode\""),
+        shellHelpLine("save ?OPTIONS? FILE","Write database to FILE (an alias for .backup ...)"),
+        shellHelpLine("scanstats on|off|est","Turn sqlite3_stmt_scanstatus() metrics on or off"),
+        shellHelpLine("schema ?PATTERN?","Show the CREATE statements matching PATTERN"),
+        shellHelpLine("sha3sum ...","Compute a SHA3 hash of database content"),
+        shellHelpLine("shell CMD ARGS...","Run CMD ARGS... in a system shell"),
+        shellHelpLine("stats ?ARG?","Show stats or turn stats on or off"),
+        shellHelpLine("system CMD ARGS...","Run CMD ARGS... in a system shell"),
+        shellHelpLine("tables ?TABLE?","List names of tables matching LIKE pattern TABLE"),
+        shellHelpLine("testcase NAME","Begin a test case."),
+        shellHelpLine("timeout MS","Try opening locked tables for MS milliseconds"),
+        shellHelpLine("timer on|off|once","Turn SQL timer on or off."),
+        shellHelpLine("trace ?OPTIONS?","Output each SQL statement as it is run"),
+        shellHelpLine("version","Show source, library and compiler versions"),
+        shellHelpLine("vfsinfo ?AUX?","Information about the top-level VFS"),
+        shellHelpLine("vfslist","List all available VFSes"),
+        shellHelpLine("vfsname ?AUX?","Print the name of the VFS stack"),
+        shellHelpLine("www","Display output of the next command in web browser")
+    ]
+}
+
+fn shellHelpOptions(name:str) -> str {
+    if name=="auth" {return std.text.join([
+        "   Options:\n",
+        "     --deny GLOB           Return SQLITE_DENY if pattern matches\n",
+        "     --ignore GLOB         Return SQLITE_IGNORE if pattern matches\n"
+    ],"")}
+    if name=="backup" {return std.text.join([
+        "   Options:\n",
+        "       --append            Use the appendvfs\n",
+        "       --async             Write to FILE without journal and fsync()\n"
+    ],"")}
+    if name=="dump" {return std.text.join([
+        "   Options:\n",
+        "     --data-only            Output only INSERT statements\n",
+        "     --nosys                Omit system tables (ex: \"sqlite_stat1\")\n",
+        "     --preserve-rowids      Include ROWID values in the output\n",
+        "   OBJECTS is a LIKE pattern for tables, indexes, triggers or views to dump\n",
+        "   Additional LIKE patterns can be given in subsequent arguments\n"
+    ],"")}
+    if name=="eqp" {return std.text.join([
+        "   Other Modes:\n",
+        "      trigger               Like \"full\" but also show trigger bytecode\n"
+    ],"")}
+    if name=="excel" {return std.text.join([
+        "   --bom                   Put a UTF8 byte-order mark on intermediate file\n"
+    ],"")}
+    if name=="filectrl" {return std.text.join([
+        "   --schema SCHEMA         Use SCHEMA instead of \"main\"\n",
+        "   --help                  Show CMD details\n"
+    ],"")}
+    if name=="indexes" {return std.text.join([
+        "   -a|--all                Also show system-generated indexes\n",
+        "   --expr                  Show only expression indexes\n",
+        "   --sys                   Show only system-generated indexes\n"
+    ],"")}
+    if name=="lint" {return std.text.join([
+        "     Options:\n",
+        "        fkey-indexes     Find missing foreign key indexes\n"
+    ],"")}
+    if name=="open" {return std.text.join([
+        "     Options:\n",
+        "        --append        Use appendvfs to append database to the end of FILE\n",
+        "        --deserialize   Load into memory using sqlite3_deserialize()\n",
+        "        --hexdb         Load the output of \"dbtotxt\" as an in-memory db\n",
+        "        --ifexist       Only open if FILE already exists\n",
+        "        --maxsize N     Maximum size for --hexdb or --deserialized database\n",
+        "        --new           Initialize FILE to an empty database\n",
+        "        --normal        FILE is an ordinary SQLite database\n",
+        "        --nofollow      Do not follow symbolic links\n",
+        "        --readonly      Open FILE readonly\n",
+        "        --zip           FILE is a ZIP archive\n"
+    ],"")}
+    if name=="parameter" {return std.text.join([
+        "   clear                   Erase all bindings\n",
+        "   init                    Initialize the TEMP table that holds bindings\n",
+        "   list                    List the current parameter bindings\n",
+        "   set PARAMETER VALUE     Given SQL parameter PARAMETER a value of VALUE\n",
+        "                           PARAMETER should start with one of: $ : @ ?\n",
+        "   unset PARAMETER         Remove PARAMETER from the binding table\n"
+    ],"")}
+    if name=="progress" {return std.text.join([
+        "   --limit N                 Interrupt after N progress callbacks\n",
+        "   --once                    Do no more than one progress interrupt\n",
+        "   --quiet|-q                No output except at interrupts\n",
+        "   --reset                   Reset the count for each input and interrupt\n",
+        "   --timeout S               Halt after running for S seconds\n"
+    ],"")}
+    if name=="prompt" {return std.text.join([
+        "   --hard-reset              Unset SQLITE_PS1/2 and then --reset\n",
+        "   --no-color                Disable color prompts. Use --color to re-enable\n",
+        "   --reset                   Revert to default prompts\n",
+        "   --show                    Show the current prompt strings\n",
+        "   --                        No more options. Subsequent args are prompts\n"
+    ],"")}
+    if name=="read" {return std.text.join([
+        "    If FILE begins with \"|\", it is a command that generates the input.\n"
+    ],"")}
+    if name=="schema" {return std.text.join([
+        "   Options:\n",
+        "      --indent             Try to pretty-print the schema\n",
+        "      --nosys              Omit objects whose names start with \"sqlite_\"\n"
+    ],"")}
+    if name=="sha3sum" {return std.text.join([
+        "    Options:\n",
+        "      --schema              Also hash the sqlite_schema table\n",
+        "      --sha3-224            Use the sha3-224 algorithm (default)\n",
+        "      --sha3-256            Use the sha3-256 algorithm\n",
+        "      --sha3-384            Use the sha3-384 algorithm\n",
+        "      --sha3-512            Use the sha3-512 algorithm\n",
+        "    Any other argument is a LIKE pattern for tables to hash\n"
+    ],"")}
+    if name=="stats" {return std.text.join([
+        "   off                      Turn off automatic stat display\n",
+        "   on                       Turn on automatic stat display\n",
+        "   stmt                     Show statement stats\n",
+        "   vmstep                   Show the virtual machine step count only\n"
+    ],"")}
+    if name=="trace" {return std.text.join([
+        "    FILE                    Send output to FILE\n",
+        "    stdout                  Send output to stdout\n",
+        "    stderr                  Send output to stderr\n",
+        "    off                     Disable tracing\n",
+        "    --expanded              Expand query parameters\n",
+        "    --plain                 Show SQL as it is input\n",
+        "    --stmt                  Trace statement execution (SQLITE_TRACE_STMT)\n",
+        "    --profile               Profile statements (SQLITE_TRACE_PROFILE)\n",
+        "    --row                   Trace each row (SQLITE_TRACE_ROW)\n",
+        "    --close                 Trace connection close (SQLITE_TRACE_CLOSE)\n"
+    ],"")}
+    if name=="www" {return std.text.join([
+        "    --plain                 Show results as text/plain, not as HTML\n"
+    ],"")}
+    ""
+}
+
+fn shellHelpManual(name:str) -> str {
+    if name=="check" {return std.text.join([
+        "USAGE: .check [OPTIONS] PATTERN\n",
+        "\n",
+        "Verify the output of all commands since the most recent .testcase\n",
+        "command.  Both stdout and stderr are captured and compared, so error\n",
+        "messages are part of the text being compared, however output from\n",
+        "the \".echo on\" dot-command is not captured and is not part of the test\n",
+        "result.\n",
+        "\n",
+        "After checking the result, all captured output is discarded and\n",
+        "output starts going back to the console, unless --keep is used.\n",
+        "\n",
+        "The PATTERN is the concatenation (with a single space separator) of\n",
+        "all arguments that are not part of OPTIONS.\n",
+        "\n",
+        "If PATTERN is \"<<ENDMARK\" (for any ENDMARK) then the actual pattern is\n",
+        "taken from subsequent lines of text up to the first line that begins\n",
+        "with ENDMARK.\n",
+        "\n",
+        "The default comparison algorithm is to ignore all leading and trailing\n",
+        "whitespace and compare the pattern against the result byte-for-byte except\n",
+        "that whitespace characters are equal to other whitespace characters.\n",
+        "Thus if the pattern contains a space character and the result contains\n",
+        "a tab in the same spot, they would still compare equal.  The number of\n",
+        "whitespace characters must be the same in the pattern and the result.\n",
+        "\n",
+        "The --glob, --notglob, and --allglob comparisons are extended so that\n",
+        "\"#\" in the pattern matches a sequence of one or more digits with an\n",
+        "optional leading \"+\" or \"-\", and a space in the pattern matches a run\n",
+        "of one or more whitespace characters.\n",
+        "\n",
+        "Options:\n",
+        "  --allglob      PATTERN is a GLOB matching the entire test output except\n",
+        "                 leading and trailing whitespace.\n",
+        "  --any          PATTERN is any substring within the test output.\n",
+        "  --exact        PATTERN matches the entire test output, byte for byte.\n",
+        "  --glob         PATTERN is a GLOB matching any substring of the test\n",
+        "                 output.  Leading and trailing whitespace on the PATTERN\n",
+        "                 is ignored.\n",
+        "  --keep         Do not reset the test output.  One or more .check commands\n",
+        "                 will follow and do additional tests.\n",
+        "  --not          Pass if the test output does *not* match PATTERN.\n",
+        "  --notglob      Shorthand for \"--not --glob\".\n",
+        "  --nowhere      Shorthand for \"--not --any\".\n",
+        "  --regexp       PATTERN is a regular expression matching any substring\n",
+        "                 of the test output.\n",
+        "  --show         Write test output to the screen, for debugging.\n"
+    ],"")}
+    if name=="clone" {return std.text.join([
+        "USAGE: .clone FILE\n",
+        "\n",
+        "The original purpose of the \".clone\" command (when it was first introduced\n",
+        "in 2014) was to try to recover content for a corrupt database file and\n",
+        "write the recovered content into a new database named FILE.  However,\n",
+        "the command has always been experimental and undocumented.  Today, it\n",
+        "does nothing more than make a copy of the main database into a new\n",
+        "database named by its only argument, FILE.  No repair attempts are\n",
+        "made.  The command is retained for legacy only.\n"
+    ],"")}
+    if name=="eqp" {return std.text.join([
+        "USAGE: .eqp EQPMODE [>OUTPUTFILE]\n",
+        "\n",
+        "The .eqp command enables or disables the automatic display of EXPLAIN\n",
+        "output for each SQL statement evaluated.  The required EQPMODE argument\n",
+        "may be one of the following:\n",
+        "\n",
+        "  full          Show both EXPLAIN QUERY PLAN and EXPLAIN output.\n",
+        "\n",
+        "  off           Disable all explain output.\n",
+        "\n",
+        "  on            Show EXPLAIN QUERY PLAN output only.\n",
+        "\n",
+        "  trace         Like \"full\" but also enable VDBE tracing using\n",
+        "                PRAGMA vdbe_trace=ON.  This option only works if the\n",
+        "                CLI is compiled with -DSQLITE_DEBUG.  The trace output\n",
+        "                always appears on stdout and is not redirected to a file.\n",
+        "\n",
+        "  trigger       Like \"full\" but also show EXPLAIN output for trigger\n",
+        "                subprograms.\n",
+        "\n",
+        "The EQPMODE maybe be optionally followed by a filename.  If a file is\n",
+        "specified, with or without a single leading \">\", then the file is\n",
+        "deleted and all subsequent explain output is appended to that file.\n",
+        "If the filename begins with \">>\" then the content of the file is retained\n",
+        "and all output is appended.  If not redirection argument is provided,\n",
+        "output redirection is cancelled.  The ability to redirect is not available\n",
+        "for --safe mode.\n"
+    ],"")}
+    if name=="import" {return std.text.join([
+        "USAGE: .import [OPTIONS] FILE TABLE\n",
+        "\n",
+        "Import CSV or similar text from FILE into TABLE.  If TABLE does\n",
+        "not exist, it is created using the first row of FILE as the column\n",
+        "names.  If FILE begins with \"|\" then it is a command that is run\n",
+        "and the output from the command is used as the input data.  If\n",
+        "FILE begins with \"<<\" followed by a label, then content is read from\n",
+        "the script until the first line that matches the label.\n",
+        "\n",
+        "The content of FILE is interpreted using RFC-4180 (\"CSV\") quoting\n",
+        "rules unless the current mode is \"ascii\" or \"tabs\" or unless one\n",
+        "the --ascii option is used.\n",
+        "\n",
+        "The column and row separators must be single ASCII characters.  If\n",
+        "multiple characters or a Unicode character are specified for the\n",
+        "separators, then only the first byte of the separator is used.  Except,\n",
+        "if the row separator is \\n and the mode is not --ascii, then \\r\\n is\n",
+        "understood as a row separator too.\n",
+        "\n",
+        "Options:\n",
+        "  --ascii         Do not use RFC-4180 quoting.  Use \\037 and \\036\n",
+        "                  as column and row separators on input, unless other\n",
+        "                  delimiters are specified using --colsep and/or --rowsep\n",
+        "  --colsep CHAR   Use CHAR as the column separator.\n",
+        "  --csv           Input is standard RFC-4180 CSV.\n",
+        "  --esc CHAR      Use CHAR as an escape character in unquoted CSV inputs.\n",
+        "  --qesc CHAR     Use CHAR as an escape character in quoted CSV inputs.\n",
+        "  --rowsep CHAR   Use CHAR as the row separator.\n",
+        "  --schema S      When creating TABLE, put it in schema S\n",
+        "  --skip N        Ignore the first N rows of input\n",
+        "  -v              Verbose mode\n"
+    ],"")}
+    if name=="mode" {return std.text.join([
+        "USAGE: .mode [MODE] [OPTIONS]\n",
+        "\n",
+        "Change the output mode to MODE and/or apply OPTIONS to the output mode.\n",
+        "Arguments are processed from left to right.  If no arguments, show the\n",
+        "current output mode and relevant options.  Use the --list option to get\n",
+        "a list of available MODE values.  Use -v to show all the current output\n",
+        "mode settings.\n",
+        "\n",
+        "Options:\n",
+        "  --align STRING           Set the alignment of text in columnar modes\n",
+        "                           String consists of characters 'L', 'C', 'R'\n",
+        "                           meaning \"left\", \"centered\", and \"right\", with\n",
+        "                           one letter per column starting from the left.\n",
+        "                           Unspecified alignment defaults to 'L'.\n",
+        "  --blob-quote ARG         ARG can be \"auto\", \"text\", \"sql\", \"hex\", \"tcl\",\n",
+        "                           \"json\", or \"size\".  Default is \"auto\".\n",
+        "  --border on|off          Show outer border on \"box\" and \"table\" modes.\n",
+        "  --charlimit N            Set the maximum number of output characters to\n",
+        "                           show for any single SQL value to N. Longer values\n",
+        "                           truncated. Zero means \"no limit\".\n",
+        "  --colsep STRING          Use STRING as the column separator\n",
+        "  --escape ESC             Enable/disable escaping of control characters\n",
+        "                           found in the output. ESC can be \"auto\", \"off\",\n",
+        "                           \"ascii\", or \"symbol\".  Default is \"auto\"\n",
+        "  --fpfmt STRING           String is a printf-style format string used to\n",
+        "                           render floating-point values.\n",
+        "  --ifmt STRING            String is a printf-style format string used to\n",
+        "                           render integer values.\n",
+        "  --linelimit N            Set the maximum number of output lines to show for\n",
+        "                           any single SQL value to N. Longer values are\n",
+        "                           truncated. Zero means \"no limit\". Only works\n",
+        "                           in \"line\" mode and in columnar modes.\n",
+        "  --limits L,C,T           Shorthand for \"--linelimit L --charlimit C\n",
+        "                           --titlelimit T\". The \",T\" can be omitted in which\n",
+        "                           case the --titlelimit is unchanged.  The argument\n",
+        "                           can also be \"off\" to mean \"0,0,0\" or \"on\" to\n",
+        "                           mean \"5,300,20\".\n",
+        "  --list                   List available modes\n",
+        "  --multiinsert N          In \"insert\" mode, put multiple rows on a single\n",
+        "                           INSERT statement until the size exceeds N bytes.\n",
+        "  --null STRING            Render SQL NULL values as the given string\n",
+        "  --once                   Setting changes to the right are reverted after\n",
+        "                           the next SQL command.\n",
+        "  --quote ARG              Enable/disable quoting of text. ARG can be\n",
+        "                           \"off\", \"on\", \"sql\", \"relaxed\", \"csv\", \"html\",\n",
+        "                           \"tcl\", or \"json\". \"off\" means show the text as-is.\n",
+        "                           \"on\" is an alias for \"sql\".\n",
+        "  --reset                  Changes all mode settings back to their default.\n",
+        "  --rowcount BOOLEAN       Show \"(N rows)\" at the end of query results.\n",
+        "  --rowsep STRING          Use STRING as the row separator\n",
+        "  --sw|--screenwidth N     Declare the screen width of the output device\n",
+        "                           to be N characters.  An attempt may be made to\n",
+        "                           wrap output text to fit within this limit. Zero\n",
+        "                           means \"no limit\".  Or N can be \"auto\" to set the\n",
+        "                           width automatically.\n",
+        "  --tablename NAME         Set the name of the table for \"insert\" mode.\n",
+        "  --tag NAME               Save current settings as a new mode called NAME.\n",
+        "  --textjsonb BOOLEAN      If enabled, JSONB text is displayed as text JSON.\n",
+        "  --title ARG              Whether or not to show column headers, and if so\n",
+        "                           how to encode them.  ARG can be \"off\", \"on\",\n",
+        "                           \"always\", \"sql\", \"csv\", \"html\", \"tcl\", or \"json\".\n",
+        "  --titlelimit N           Limit the length of column titles to N characters.\n",
+        "  -v|--verbose             Verbose output\n",
+        "  --widths LIST            Set the columns widths for columnar modes. The\n",
+        "                           argument is a list of integers, one for each\n",
+        "                           column. A \"0\" width means use a dynamic width\n",
+        "                           based on the actual width of data. If there are\n",
+        "                           fewer entries in LIST than columns, \"0\" is used\n",
+        "                           for the unspecified widths.\n",
+        "  --wordwrap BOOLEAN       Enable/disable word wrapping\n",
+        "  --wrap N                 Wrap columns wider than N characters\n",
+        "  --ww                     Shorthand for \"--wordwrap on\"\n"
+    ],"")}
+    if name=="once" {return std.text.join([
+        "USAGE: .once [OPTIONS] FILE ...\n",
+        "\n",
+        "Write the output for the next line of SQL or the next dot-command into\n",
+        "FILE.  If FILE begins with \"|\" then it is a program into which output\n",
+        "is written. The FILE argument should be omitted if one of the -e, -w,\n",
+        "or -x options is used.\n",
+        "\n",
+        "Options:\n",
+        "  -e                Capture output into a temporary file then bring up\n",
+        "                    a text editor on that temporary file.\n",
+        "  --plain           Use plain text rather than HTML tables with -w\n",
+        "  -w                Capture output into an HTML file then bring up that\n",
+        "                    file in a web browser\n",
+        "  -x                Show the output in a spreadsheet.  Output is\n",
+        "                    written to a temp file as CSV then the spreadsheet\n",
+        "                    is launched when\n"
+    ],"")}
+    if name=="output" {return std.text.join([
+        "USAGE: .output [OPTIONS] [FILE]\n",
+        "\n",
+        "Begin redirecting output to FILE.  Or if FILE is omitted, revert\n",
+        "to sending output to the console.  If FILE begins with \"|\" then\n",
+        "the remainder of file is taken as a pipe and output is directed\n",
+        "into that pipe.  If FILE is \"memory\" then output is captured in an\n",
+        "internal memory buffer.  If FILE is \"off\" then output is redirected\n",
+        "into /dev/null or the equivalent.\n",
+        "\n",
+        "Options:\n",
+        "  --bom             Prepend a byte-order mark to the output\n",
+        "  -e                Accumulate output in a temporary text file then\n",
+        "                    launch a text editor when the redirection ends.\n",
+        "  --error-prefix X  Use X as the left-margin prefix for error messages.\n",
+        "                    Set to an empty string to restore the default.\n",
+        "  --keep            Keep redirecting output to its current destination.\n",
+        "                    Use this option in combination with --show or\n",
+        "                    with --error-prefix when you do not want to stop\n",
+        "                    a current redirection.\n",
+        "  --plain           Use plain text rather than HTML tables with -w\n",
+        "  --show            Show output text captured by .testcase or by\n",
+        "                    redirecting to \"memory\".\n",
+        "  -w                Show the output in a web browser.  Output is\n",
+        "                    written into a temporary HTML file until the\n",
+        "                    redirect ends, then the web browser is launched.\n",
+        "                    Query results  are shown as HTML tables, unless\n",
+        "                    the --plain is used too.\n",
+        "  -x                Show the output in a spreadsheet.  Output is\n",
+        "                    written to a temp file as CSV then the spreadsheet\n",
+        "                    is launched when\n"
+    ],"")}
+    if name=="safe" {return std.text.join([
+        "USAGE: .safe\n",
+        "\n",
+        "This command puts the CLI into \"safe mode\".  This command cannot be\n",
+        "undone.  The only way to restore full capabilities is to exit and\n",
+        "restart the CLI.\n",
+        "\n",
+        "Safe mode restricts SQL statements and dot-commands so that no\n",
+        "changes may be made to the filesystem other than writing to database\n",
+        "files that are already open.\n",
+        "\n",
+        "   *  The .open command is blocked unless the database is \":memory:\"\n",
+        "      or the --hexdb option is used.\n",
+        "   *  The ATTACH command of SQL may not be used\n",
+        "   *  SQL functions with side effects (ex: writefile()) are blocked.\n",
+        "   *  The \".shell\" and \".system\" dot-commands are blocked.\n",
+        "   *  Dot-command like \".archive\", \".backup\", \".load\", \".log\", \".save\"\n",
+        "      are blocked.\n",
+        "   *  Other commands with deleterious side effects are blocked.\n",
+        "\n",
+        "Unsafe actions might be simply blocked, or the CLI might issue an error\n",
+        "and exit immediately.\n",
+        "\n",
+        "Safe mode does not prevent harm to database files that are already open.\n",
+        "An attacker can still delete content and even use commands like\n",
+        "\"PRAGMA writable_schema=ON\" to corrupt a database file that is already\n",
+        "open.  Safe mode only blocks access to other previously unopened files.\n",
+        "\n",
+        "CAUTION: If third-party extensions with system side effects have been\n",
+        "loaded prior to the .safe command, the CLI has no knowledge of those\n",
+        "extensions and does not know to block them.  Unsafe actions might still\n",
+        "be possible using those third-party extension.\n"
+    ],"")}
+    if name=="stats" {return std.text.join([
+        "USAGE: .stats [OPTIONS] ...\n",
+        "\n",
+        "Show status information about the database and database connection.\n",
+        "The stats setting is persistent, unless the --once option is used.\n",
+        "Options are cumulative and are processed from left to right.\n",
+        "If no options are given, that is the same as \".stats all --once\".\n",
+        "\n",
+        "Options:\n",
+        "  all          Show all available stats.\n",
+        "  io           Show I/O stats (Linux only).\n",
+        "  mem          Show basic memory usage.\n",
+        "  off          Show nothing.  Turn off stat display.\n",
+        "  on           Shorthand for \"stmt xmem\".\n",
+        "  --once       Show the stats once. Do not change the default stats display.\n",
+        "  reset        Reset \"max\" values after next display of each that value.\n",
+        "  stmt         Show information about the last SQL statement.\n",
+        "  vmstep       Show the number of virtual machine steps taken.\n",
+        "  xmem         Show detailed memory status information\n",
+        "  xstmt        Show details about each SQL statement\n"
+    ],"")}
+    if name=="testcase" {return std.text.join([
+        "USAGE: .testcase [OPTIONS] NAME\n",
+        "\n",
+        "Start a new test case identified by NAME.  All output\n",
+        "through the next \".check\" command is captured for comparison. See the\n",
+        "\".check\" command for additional information.\n",
+        "\n",
+        "Options:\n",
+        "  --error-prefix TEXT       Change error message prefix text to TEXT\n"
+    ],"")}
+    ""
+}

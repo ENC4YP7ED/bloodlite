@@ -1,0 +1,362 @@
+namespace bloodlite
+
+fn fkMismatch(child:Table,rel:Reference) -> Problem {
+    Problem {message:"foreign key mismatch - \"${child.name}\" referencing \"${rel.parent}\""}
+}
+fn fkError() -> Problem { Problem {runtime:true,message:"FOREIGN KEY constraint failed"} }
+fn parentFields(parent:Table,child:Table,rel:Reference,db:Database) -> Vec<u64> fails { Problem } {
+    let keys:Vec<u64> = []
+    if rel.names.is_empty() {
+        for j in 0..parent.cols.len() {
+            for i in 0..parent.cols.len() { if parent.cols[i].ordinal==j+1 {keys.push(i)} }
+        }
+        if keys.len()!=rel.columns.len() {fail fkMismatch(child,rel)}
+    } else {
+        for n in rel.names {
+            let i=colIndex(parent,n)
+            if i>=parent.cols.len() {fail fkMismatch(child,rel)}
+            keys.push(i)
+        }
+        let valid=keys.len()==1 && parent.cols[keys[0]].pk
+        for obj in db.objects {
+            if obj.kind=="index" && same(obj.tbl,parent.name) && compatibleKey(obj,keys,parent) {valid=true}
+        }
+        if parent.without && compatibleKey(parent.primary,keys,parent) {valid=true}
+        if !valid {fail fkMismatch(child,rel)}
+    }
+    keys
+}
+fn matchesParent(row:Row,rel:Reference,p:Row,parent:Table,keys:Vec<u64>) -> bool {
+    for i in 0..keys.len() {
+        let v=row.cells[rel.columns[i]]
+        let c=parent.cols[keys[i]]
+        if v.kind==0 || compareCollated(affinity(v,c.decl),p.cells[keys[i]],c.collate)!=0 {return false}
+    }
+    true
+}
+fn compatibleKey(obj:SchemaObject,keys:Vec<u64>,parent:Table) -> bool {
+    if !obj.unique || obj.columns.len()!=keys.len() || !obj.predicate.is_empty() || !obj.expressions.is_empty() {return false}
+    for j in 0..obj.columns.len() {
+        let col=obj.columns[j]
+        if col>=parent.cols.len() {return false}
+        let found=false
+        for key in keys {if key==col {found=true;break}}
+        if !found {return false}
+        let coll=if parent.cols[col].collate=="" {"BINARY"} else {parent.cols[col].collate.clone()}
+        if j<obj.collations.len() && !same(coll,obj.collations[j]) {return false}
+    }
+    true
+}
+
+// Resolve both sides of constraints at statement preparation, even when
+// the predicate will visit no rows. UPDATE only examines assigned keys.
+fn changesParentField(parent:Table,rel:Reference,fields:Vec<u64>) -> bool {
+    for k in fields {
+        for j in 0..parent.cols.len() {
+            if k!=j && !(k==parent.cols.len() && parent.cols[j].pk) {continue}
+            if rel.names.is_empty() && parent.cols[j].ordinal>0 {return true}
+            for name in rel.names {if same(parent.cols[j].name,name) {return true}}
+        }
+    }
+    false
+}
+fn validateReferenceTargets(t:Table,db:Database,op:str,fields:Vec<u64>,multiple:bool) fails {Problem} {
+    for k in 0..t.refs.len() {
+        let rel=t.refs[t.refs.len()-1-k]
+        if op=="UPDATE" {
+            let touched=false
+            for field in fields {for col in rel.columns {if field==col {touched=true}}}
+            if !touched {continue}
+        }
+        let pi=tableIndex(db,rel.parent)
+        if pi==db.tables.len() {fail Problem {message:"no such table: main.${rel.parent}"}}
+        let _=parentFields(db.tables[pi],t,rel,db)?
+    }
+    for child in db.tables {
+        for rel in child.refs {
+            if !same(rel.parent,t.name) {continue}
+            if op=="UPDATE" && !changesParentField(t,rel,fields) {continue}
+            if op=="INSERT" && !multiple && !rel.deferred {continue}
+            let _=parentFields(t,child,rel,db)?
+        }
+    }
+}
+
+// Marks describe child keys changed by SQL and prior keys orphaned by a
+// parent edit. Unrelated orphans already present when enforcement was
+// enabled remain visible to foreign_key_check without blocking every write.
+fn touchReferences(mut db:Database,ti:u64,effects:Vec<Mutation>) fails {Problem} {
+    let child=db.tables[ti]
+    let marks:Vec<ForeignTouch> = []
+    for j in 0..child.refs.len() {
+        let rel=child.refs[j]
+        for effect in effects {
+            if effect.op=="DELETE" {continue}
+            if effect.op=="UPDATE" {
+                let changed=false
+                for field in effect.fields {for col in rel.columns {if field==col {changed=true}}}
+                if !changed {
+                    if effect.prior.id!=effect.after.id {
+                        for mark in mut db.fkChecks {
+                            if mark.root==child.root && mark.id==effect.prior.id && mark.relation==j {mark.id=effect.after.id}
+                        }
+                    }
+                    continue
+                }
+            }
+            let pi=tableIndex(db,rel.parent)
+            if pi==db.tables.len() {fail Problem {message:"no such table: main.${rel.parent}"}}
+            let _=parentFields(db.tables[pi],child,rel,db)?
+            marks.push(ForeignTouch {root:child.root,id:effect.after.id,relation:j})
+        }
+    }
+    for mark in marks {db.fkChecks.push(mark.clone())}
+}
+fn hasDependents(db:Database,n:str) -> bool {
+    for t in db.tables {for rel in t.refs {if same(rel.parent,n) {return true}}}
+    false
+}
+fn dropReferencedRows(c:Cursor,mut db:Database,mut state:Session,depth:u64) fails {Problem} {
+    let q=c.clone()
+    if !eat(mut q,"TABLE") {return}
+    if eat(mut q,"IF") {need(mut q,"EXISTS")?}
+    let name=dbName(mut q)?
+    finish(q)?
+    let ti=tableIndex(db,name)
+    if ti>=db.tables.len() {return}
+    if !hasDependents(db,name) {
+        let canDefer=false
+        for rel in db.tables[ti].refs {if rel.deferred || state.settings.deferFk {canDefer=true}}
+        if !canDefer {return}
+        // DROP clears a child table by implicit DELETE only while deferred
+        // counters are nonzero. Resolved violations no longer count.
+        let pending=try {let _=foreignViolations(db,true,"",true)?;false} catch {p=>p.runtime}
+        if !pending {state.changes=0;return}
+    }
+    db.implicitDrop=db.tables[ti].root
+    let removed=db.tables[ti].rows.clone()
+    db.tables[ti].rows=[]
+    for row in removed {
+        let event=Mutation {op:"DELETE",prior:row.clone(),after:emptyRow()}
+        cascade(mut db,ti,event,mut state,depth)?
+    }
+    state.changes=removed.len().to_i64()
+    state.total+=state.changes
+}
+
+fn foreignViolations(db:Database,includeDeferred:bool,filter:str,enforce:bool) -> ResultSet fails { Problem } {
+    let rs=ResultSet {names:["table","rowid","parent","fkid"]}
+    if enforce && db.fkChecks.is_empty() {return rs}
+    if filter!="" && tableIndex(db,filter)==db.tables.len() {fail Problem {message:"no such table: $filter"}}
+    for k in 0..db.tables.len() {
+        let child=db.tables[db.tables.len()-1-k]
+        if (filter!="" && !same(child.name,filter)) || child.refs.is_empty() {continue}
+        let bindings:Vec<Vec<u64>> = []
+        let parents:Vec<u64> = []
+        for j in 0..child.refs.len() {
+            let rel=child.refs[j]
+            let i=tableIndex(db,rel.parent)
+            parents.push(i)
+            let needed= !enforce
+            if enforce && (!rel.deferred || includeDeferred) {
+                for check in db.fkChecks {
+                    if check.root==child.root && check.relation==j {needed=true;break}
+                }
+            }
+            if !needed || i>=db.tables.len() {bindings.push([])}
+            else {
+                let keys=try {parentFields(db.tables[i],child,rel,db)?} catch {p=>{
+                    // Existing pending child rows are still unsatisfied after
+                    // a dropped parent is replaced with an incompatible table.
+                    if !enforce || !includeDeferred {fail p}
+                    Vec.with_capacity<u64>(0)
+                }}
+                bindings.push(keys)
+            }
+        }
+        let order:Vec<u64> = []
+        if child.without {order=storageSorted(db.encoding,child.primary,child)}
+        else {
+            for j in 0..child.rows.len() {order.push(j)}
+            order.sort_by {a,b=>child.rows[a].id.cmp(child.rows[b].id)}
+        }
+        for at in order {
+            let r=child.rows[at]
+            for j in 0..child.refs.len() {
+                let ix=child.refs.len()-1-j
+                let rel=child.refs[ix]
+                if rel.deferred && !includeDeferred {continue}
+                if enforce {
+                    let touched=false
+                    for check in db.fkChecks {
+                        if check.root==child.root && check.relation==ix && check.id==r.id {touched=true;break}
+                    }
+                    if !touched {continue}
+                }
+                let found=false
+                for field in rel.columns {if r.cells[field].kind==0 {found=true;break}}
+                let i=parents[ix]
+                if !found && i<db.tables.len() && !bindings[ix].is_empty() {
+                    let parent=db.tables[i]
+                    for p in parent.rows { if matchesParent(r,rel,p,parent,bindings[ix]) {found=true;break} }
+                }
+                if !found {
+                    if enforce {
+                        let p=fkError()
+                        p.deferredFk=rel.deferred
+                        fail p
+                    }
+                    let rowid=if child.without {Value {}} else {intv(r.id)}
+                    rs.rows.push(Row {id:r.id,cells:[txt(child.name),rowid,txt(rel.parent),intv(j.to_i64())]})
+                }
+            }
+        }
+    }
+    rs
+}
+fn cascade(mut db:Database,pi:u64,event:Mutation,mut state:Session,depth:u64) fails { Problem } {
+    if event.op=="INSERT" || !hasDependents(db,db.tables[pi].name) {return}
+    if depth>20 {fail Problem {runtime:true,message:"too many levels of trigger recursion"}}
+    let parent=Table {name:db.tables[pi].name.clone(),cols:db.tables[pi].cols.clone(),sql:"",rows:[],without:db.tables[pi].without,primary:db.tables[pi].primary.clone()}
+    for ci in 0..db.tables.len() {
+        let rels=db.tables[ci].refs.clone()
+        for fk in 0..rels.len() {
+            let rel=rels[fk]
+            if !same(rel.parent,parent.name) {continue}
+            let action=if event.op=="DELETE" {rel.ondelete.clone()} else {rel.onupdate.clone()}
+            let child=db.tables[ci].clone()
+            if event.op=="UPDATE" && !changesParentField(parent,rel,event.fields) {continue}
+            // An implicit DELETE issued by DROP ignores malformed references.
+            let keys=try {parentFields(parent,child,rel,db)?} catch {p=>{
+                if db.implicitDrop==0 || db.implicitDrop!=db.tables[pi].root {fail p}
+                Vec.with_capacity<u64>(0)
+            }}
+            if keys.is_empty() {continue}
+            if event.op=="UPDATE" {
+                let changed=false
+                for k in keys {if compare(event.prior.cells[k],event.after.cells[k])!=0 {changed=true}}
+                if !changed {continue}
+            }
+            let kept:Vec<Row> = []
+            let effects:Vec<Mutation> = []
+            for row in child.rows {
+                if !matchesParent(row,rel,event.prior,parent,keys) {kept.push(row.clone());continue}
+                if action=="RESTRICT" && !state.settings.deferFk {
+                    let p=fkError()
+                    p.touched=true
+                    fail p
+                }
+                db.fkChecks.push(ForeignTouch {root:child.root,id:row.id,relation:fk})
+                if action=="NO ACTION" || action=="RESTRICT" {kept.push(row.clone());continue}
+                if action=="CASCADE" && event.op=="DELETE" {
+                    effects.push(Mutation {op:"DELETE",prior:row.clone(),after:emptyRow()})
+                    continue
+                }
+                let fresh=row.clone()
+                fresh.stored=0
+                for k in 0..keys.len() {
+                    let j=rel.columns[k]
+                    if action=="SET NULL" {fresh.cells[j]=Value {}}
+                    else if action=="SET DEFAULT" {fresh.cells[j]=sqlDefault(child.cols[j],state)?}
+                    else {fresh.cells[j]=event.after.cells[keys[k]].clone()}
+                }
+                let high=highRow(child)
+                let _=validateRow(child,mut fresh,mut high,false,"ABORT",state)?
+                effects.push(Mutation {op:"UPDATE",prior:row.clone(),after:fresh.clone(),fields:rel.columns.clone()})
+                kept.push(fresh)
+            }
+            if !effects.is_empty() {
+                db.tables[ci].rows=kept
+                if action=="CASCADE" && event.op=="DELETE" {db.tables[ci].individualDelete=true}
+                state.total+=effects.len().to_i64()
+                for effect in effects {
+                    cascade(mut db,ci,effect,mut state,depth+1)?
+                    fireTriggers(mut db,ci,effect,mut state,depth+1)?
+                }
+            }
+        }
+    }
+}
+
+// Finishing an implicit read transaction clears defer_foreign_keys. A
+// constant SELECT or a connection-only PRAGMA never acquires that read.
+// Only inspect statement sources when the connection has enabled deferral.
+struct FkReadSpan {start:u64,end:u64,name:str="",queued:bool=false}
+fn fkReadQuery(c:Cursor,first:u64) -> bool fails {Problem} {
+    let at=first
+    let end=c.ts.len()-1
+    let definitions:Vec<FkReadSpan> = []
+    if at<end && c.ts[at].key=="WITH" {
+        at+=1
+        if at<end && c.ts[at].key=="RECURSIVE" {at+=1}
+        while at<end {
+            let name=c.ts[at].value
+            at+=1
+            if at<end && c.ts[at].key=="(" {at=qClose(c,at)?+1}
+            if at>=end || c.ts[at].key!="AS" {return false}
+            at+=1
+            if at<end && c.ts[at].key=="NOT" {at+=1}
+            if at<end && c.ts[at].key=="MATERIALIZED" {at+=1}
+            if at>=end || c.ts[at].key!="(" {return false}
+            let close=qClose(c,at)?
+            definitions.push(FkReadSpan {start:at+1,end:close,name:name.clone()})
+            at=close+1
+            if at>=end || c.ts[at].key!="," {break}
+            at+=1
+        }
+    }
+    // A CTE is not a storage read on its own. Visit only the subqueries
+    // reachable from the main query, marking each recursive edge once.
+    let pending:Vec<FkReadSpan> = [FkReadSpan {start:at,end}]
+    let pos:u64=0
+    while pos<pending.len() {
+        let span=pending[pos].clone()
+        pos+=1
+        for j in span.start..span.end {
+            let key=c.ts[j].key
+            if key!="FROM" && key!="JOIN" && key!="IN" {continue}
+            if key=="FROM" && j>0 && c.ts[j-1].key=="DISTINCT" {continue}
+            let next=j+1
+            if next>=span.end || c.ts[next].key=="(" {continue}
+            if c.ts[next+1].key=="." {return true}
+            let local=false
+            for d in mut definitions {
+                if same(c.ts[next].value,d.name) {
+                    if !d.queued {d.queued=true;pending.push(d.clone())}
+                    local=true
+                    break
+                }
+            }
+            if !local {return true}
+        }
+    }
+    false
+}
+fn fkReadTransaction(c:Cursor,db:Database) -> bool {
+    let key=peek(c)
+    if key=="SELECT" || key=="WITH" || key=="VALUES" {return fkReadQuery(c,c.at) ?? false}
+    if key=="EXPLAIN" {
+        let start=if c.ts[c.at+1].key=="QUERY" {c.at+3} else {c.at+1}
+        if start>=c.ts.len()-1 {return false}
+        let op=c.ts[start].key
+        if op=="INSERT" || op=="REPLACE" || op=="DELETE" || op=="UPDATE" {return true}
+        return fkReadQuery(c,start) ?? false
+    }
+    if key!="PRAGMA" {return false}
+    let at=c.at+1
+    if at+1<c.ts.len() && c.ts[at+1].key=="." {at+=2}
+    if at>=c.ts.len()-1 {return false}
+    let name=upper(c.ts[at].value)
+    if name=="SCHEMA_VERSION" || name=="USER_VERSION" || name=="APPLICATION_ID" || name=="DATA_VERSION" ||
+       name=="FOREIGN_KEY_CHECK" || name=="TABLE_LIST" || name=="PAGE_COUNT" || name=="FREELIST_COUNT" ||
+       name=="INTEGRITY_CHECK" || name=="QUICK_CHECK" || name=="JOURNAL_MODE" || name=="WAL_CHECKPOINT" ||
+       name=="INCREMENTAL_VACUUM" || name=="MAX_PAGE_COUNT" || name=="DEFAULT_CACHE_SIZE" || name=="OPTIMIZE" {return true}
+    if at+2>=c.ts.len()-1 {return false}
+    if name=="TABLE_INFO" || name=="TABLE_XINFO" {return true}
+    let arg=c.ts[at+2].value
+    let i=tableIndex(db,arg)
+    if name=="INDEX_LIST" {return i<db.tables.len()}
+    if name=="FOREIGN_KEY_LIST" {return i<db.tables.len() && !db.tables[i].refs.is_empty()}
+    if name=="INDEX_INFO" || name=="INDEX_XINFO" {return hasObject(db,"index",arg) || (i<db.tables.len() && db.tables[i].without)}
+    false
+}

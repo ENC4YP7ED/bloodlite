@@ -1,0 +1,14 @@
+namespace bloodlite
+
+test "attached INSERT SELECT isolates source and destination and preserves column order" {
+    let c=Connection.new()
+    c.exec("ATTACH ':memory:' AS aux")?
+    c.exec("CREATE TABLE t(k INTEGER PRIMARY KEY, label TEXT)")?
+    c.exec("INSERT INTO t VALUES(1,'first'),(2,'other'),(3,'first')")?
+    c.exec("CREATE TABLE aux.q(s TEXT, n INT)")?
+    c.exec("INSERT INTO aux.q(n,s) SELECT k,label FROM t")?
+    assert c.changes()==3
+    c.exec("INSERT OR IGNORE INTO main.t(k,label) SELECT n+10,s FROM aux.q")?
+    let stmt=c.prepare("SELECT count(*),sum(k) FROM main.t")?
+    assert stmt.step(mut c)? && stmt.column(0)?.num==6 && stmt.column(1)?.num==42
+}

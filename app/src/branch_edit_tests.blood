@@ -1,0 +1,78 @@
+namespace bloodlite
+
+fn fragmentedFixture() -> Database {
+    let source=Database {tables:[],changes:2,cookie:1,pageSize:512}
+    let _=schema("CREATE TABLE t(id INTEGER PRIMARY KEY,v TEXT UNIQUE,y INT)",mut source)
+    for k in 1..97 {
+        let v=if k<10 {"key-00000$k"} else {"key-0000$k"}
+        source.tables[0].rows.push(Row {id:k.to_i64(),cells:[intv(k.to_i64()),txt(v),intv((k%31).to_i64())]})
+    }
+    source
+}
+
+test "deleting and reusing a child slot preserves the table and index branch bytes" {
+    let source=fragmentedFixture()
+    let first=std.bytes.Bytes.new()
+    assert encode(source,mut first)==""
+    assert first.byte(512)==5 && first.byte(1024)==2
+    let row=source.tables[0].rows.remove(4)?
+    source.changes+=1
+    let second=std.bytes.Bytes.new()
+    assert encode_again(source,first,mut second)==""
+    assert std.bytes.eq(first.view_range(512,1536),second.view_range(512,1536))
+    let copy=Database {tables:[]}
+    assert decode(second,mut copy)=="" && copy.tables[0].rows.len()==95
+    copy.tables[0].rows.push(row)
+    copy.changes+=1
+    let last=std.bytes.Bytes.new()
+    assert encode_again(copy,second,mut last)==""
+    assert std.bytes.eq(first.view_range(100,first.len()),last.view_range(100,last.len()))
+}
+
+test "deleting an index divider promotes the surviving left predecessor" {
+    let source=fragmentedFixture()
+    let before=std.bytes.Bytes.new()
+    assert encode(source,mut before)==""
+    let pos=1024+be(before,1036,2)
+    assert be(before,pos+18,1)==27
+    let _=source.tables[0].rows.remove(26)?
+    source.changes+=1
+    let after=std.bytes.Bytes.new()
+    assert encode_again(source,before,mut after)==""
+    assert be(after,pos+18,1)==26
+    let reopened=Database {tables:[]}
+    assert decode(after,mut reopened)=="" && reopened.tables[0].rows.len()==95
+}
+
+test "a growing field compacts the leaf and appends the replacement last" {
+    let source=fragmentedFixture()
+    let before=std.bytes.Bytes.new()
+    assert encode(source,mut before)==""
+    source.tables[0].rows[6].cells[1]=txt("key-000007a")
+    source.changes+=1
+    let after=std.bytes.Bytes.new()
+    assert encode_again(source,before,mut after)==""
+    let branch=512+be(before,524,2)
+    let leaf=(be(before,branch,4)-1)*512
+    assert be(after,leaf+20,2)==be(after,leaf+5,2)
+    let reopened=Database {tables:[]}
+    assert decode(after,mut reopened)==""
+}
+
+test "a later split in an earlier table preserves the other table's allocated children" {
+    let source=Database {tables:[],changes:2,cookie:2,pageSize:512}
+    assert schema("CREATE TABLE a(v TEXT)",mut source)==""
+    assert schema("CREATE TABLE b(v TEXT)",mut source)==""
+    for k in 1..50 {source.tables[1].rows.push(Row {id:k.to_i64(),cells:[txt("abcdefghijkl")]})}
+    let first=std.bytes.Bytes.new()
+    assert encode(source,mut first)=="" && first.byte(1024)==5
+    let child=be(first,1032,4)
+    source.tables[0].rows=source.tables[1].rows.clone()
+    source.changes+=1
+    let second=std.bytes.Bytes.new()
+    assert encode_again(source,first,mut second)==""
+    assert second.byte(512)==5 && be(second,1032,4)==child
+    assert std.bytes.eq(first.view_range(1024,first.len()),second.view_range(1024,first.len()))
+    let reopened=Database {tables:[]}
+    assert decode(second,mut reopened)=="" && reopened.tables[0].rows.len()==49
+}

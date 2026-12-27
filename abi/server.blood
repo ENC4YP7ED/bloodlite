@@ -1,0 +1,1993 @@
+namespace bloodlite
+
+// Optional native ABI. Keep the owned connection and prepared statements
+// inside Blood, and send only copies to C. No engine pointers cross the ABI.
+@repr(C) @derive(Copy)
+pub struct CallFrame {
+    action:i64=0, handle:i64=0, slot:i64=0, kind:i64=0, n:i64=0, arg:i64=0, number:f64=0.0, now:i64=0
+    rc:i64=0, extended:i64=0, offset:i64= -1, used:i64=0
+    params:i64=0, cols:i64=0, readonly:i64=0, autocommit:i64=1, last:i64=0, changes:i64=0, total:i64=0
+}
+priv extern service Native {
+    fn nextBind(ctx:u64,mut frame:CallFrame) -> i64 = "bl_next_bind"
+    fn input(ctx:u64,mut dest:[u8]) = "bl_input"
+    fn send(ctx:u64,field:i64,slot:i64,kind:i64,n:i64,f:f64,data:[u8]) = "bl_send"
+}
+struct Prepared {handle:i64, st:Statement, error:Problem=Problem {message:""}, finished:bool=false, expired:bool=false, forced:bool=false, pending:i64= -1, appendCookie:u64=std.u64.MAX}
+// Only consecutive writes by the same plan may reuse the current right
+// edge. A split, any generic call or any different writer breaks the run.
+struct InsertIntegers {values:Vec<i64> = []}
+struct InsertTail {
+    packedWidth:u64=0
+    integers:Vec<InsertIntegers> = []
+    firstKey:i64=0, dense:bool=false
+    tableId:u64=0, pending:u64=0, first:u64=0, offset:u64=0, next:u64=0
+    handle:i64=0, slot:AppendSlot=AppendSlot {start:0,count:0,top:0,high:0,fragmented:false}
+}
+struct Driver {
+    // An open row-producing write can later be enclosed by BEGIN.
+    // Keep its pre-write image only until the last such cursor closes.
+    implicit:bool=false, prior:std.bytes.Bytes=std.bytes.Bytes.new()
+    priorAux:Vec<AttachedDb> = []
+    deferredImage:bool=false, emptyRoot:bool=false
+    diagnostic:bool=false
+    packedHandle:i64=0
+    tail:InsertTail=InsertTail {}
+    db:Connection, active:Vec<Prepared> = [], extended:bool=false
+    message:str="not an error", code:i64=0, offset:i64= -1
+}
+// Reuse the standard typed lease key. Each call still claims the
+// connection exclusively and restores it before returning to C.
+priv const DRIVER_KEY:std.hot.BoxKey<Vec<Driver>> = std.hot.box_key<Vec<Driver>>()
+fn abiStatus(mut d:Driver,mut frame:CallFrame,code:i64,msg:str,pos:i64) {
+    // Advancing an existing cursor changes the return code but does
+    // not clear a diagnostic set by another statement on this connection.
+    if d.diagnostic && (code==100 || code==101) {
+        d.code=code
+        frame.rc=code
+        return
+    }
+    d.diagnostic=code!=0 && code!=100 && code!=101
+    if d.message!=msg {d.message=msg.clone()}
+    d.code=code
+    d.offset=pos
+    frame.rc=if d.extended {code} else {code%256}
+}
+fn abiOK(mut d:Driver,mut f:CallFrame) {abiStatus(mut d,mut f,0,"not an error",-1)}
+fn abiText(ctx:u64,field:i64,slot:i64,s:str) needs {Native} {
+    Native.send(ctx,field,slot,0,0,0.0,std.bytes.of_str(s))
+}
+fn abiNames(ctx:u64,st:Statement,mut f:CallFrame) needs {Native} fails {Problem} {
+    f.cols=st.column_count().to_i64()
+    Native.send(ctx,8,f.cols,0,0,0.0,[])
+    for i in 0..st.column_count() {
+        abiText(ctx,1,i.to_i64(),st.column_name(i)?)
+        abiText(ctx,2,i.to_i64(),st.column_decltype(i)?)
+    }
+}
+// Keep the full original token stream for expanded SQL, schema reprepare
+// and exceptional binds. A simple positional append can resolve its plan,
+// slot ordinals and empty metadata directly from the validated tuple.
+fn abiPositional(ctx:u64,mut d:Driver,mut f:CallFrame,sql:str) -> bool needs {Native} {
+    if !boundMain(d.db.engine) || !sql.contains("?") {return false}
+    let end:u64=0
+    let rows:Vec<Row> = []
+    let c=scanLiteralInsert(sql,mut end,mut rows) ?? {return false}
+    if !rows.is_empty() || c.ts.len()<8 || c.ts.len()>128 || c.ts[5].tag!=6 {return false}
+    let n=(c.ts.len()-6)/2
+    let plan=prepareBoundInsert(d.db.engine,mut c,n) ?? .None
+    c.at=0
+    let compiled=plan ?? {return false}
+    let names=Vec.with_capacity<str>(n)
+    let values=Vec.with_capacity<Value>(n)
+    let slots=Vec.with_capacity<u64>(n)
+    for i in 0..n {
+        let v=c.ts[5+2*i].value
+        if v.len()>1 {
+            let at:u64=0
+            for j in 1..v.len() {at=10*at+(v.byte(j)-48).to_u64()}
+            if at!=i+1 {return false}
+            names.push(v.clone())
+        } else {names.push("")}
+        slots.push(i)
+        values.push(Value {})
+    }
+    let st=Statement {source:c,compiled,names,values,slots,original:sql[0..end].clone()}
+    f.used=end.to_i64()
+    f.arg=1
+    f.params=n.to_i64()
+    abiOK(mut d,mut f)
+    abiText(ctx,3,0,st.original)
+    for i in 0..n {if st.names[i]!="" {abiText(ctx,4,i.to_i64(),st.names[i])}}
+    let appendCookie=if st.compiled.kind==3 {st.compiled.cookie} else {std.u64.MAX}
+    d.active.push(Prepared {handle:f.handle,st,appendCookie})
+    true
+}
+
+// A bare point projection and an unfiltered scalar aggregate share
+// SELECT, FROM and the table token. Resolve both with the regular binders.
+// Preserve token spans for expanded SQL, metadata and schema reprepare.
+// Consume no input on a miss, including a rejected parameter number.
+fn abiReadPlan(eng:Engine,s:str,mut off:u64) -> Option<Statement> {
+    if !boundMain(eng) {return .None}
+    let pos:u64=0
+    let line:u64=0
+    if !literalKeyword(s,mut pos,"SELECT") {return .None}
+    bulkSpace(s,mut pos,mut line)
+    let field=pos
+    let name=literalWord(s,mut pos)
+    if name.is_empty() {return .None}
+    bulkSpace(s,mut pos,mut line)
+    let aggregate=ch(s,pos)==40
+    let id=foldToken(name)
+    if aggregate {
+        if id!="COUNT" && id!="SUM" && id!="MIN" && id!="MAX" {return .None}
+    } else if !s.contains("?") {return .None}
+    let ts=Vec.with_capacity<Token>(9)
+    ts.push(Token {key:"SELECT",value:s[0..6].clone(),start:0,end:6,tag:1})
+    ts.push(Token {key:id,start:field,end:field+name.len(),value:name,tag:1})
+    if aggregate {
+        ts.push(Token {key:"(",value:"(",start:pos,end:pos+1})
+        pos+=1
+        bulkSpace(s,mut pos,mut line)
+        if ch(s,pos)==42 {
+            ts.push(Token {key:"*",value:"*",start:pos,end:pos+1})
+            pos+=1
+        } else {
+            let at=pos
+            let arg=literalWord(s,mut pos)
+            if arg.is_empty() {return .None}
+            ts.push(Token {key:foldToken(arg),value:arg,start:at,end:pos,tag:1})
+        }
+        bulkSpace(s,mut pos,mut line)
+        if ch(s,pos)!=41 {return .None}
+        ts.push(Token {key:")",value:")",start:pos,end:pos+1})
+        pos+=1
+        bulkSpace(s,mut pos,mut line)
+    }
+    let sourceAt=pos
+    if !literalKeyword(s,mut pos,"FROM") {return .None}
+    ts.push(Token {key:"FROM",value:s[sourceAt..pos].clone(),start:sourceAt,end:pos,tag:1})
+    bulkSpace(s,mut pos,mut line)
+    let target=pos
+    let table=literalWord(s,mut pos)
+    if table.is_empty() {return .None}
+    ts.push(Token {key:foldToken(table),start:target,end:pos,value:table,tag:1})
+    bulkSpace(s,mut pos,mut line)
+    if !aggregate {
+        let filter=pos
+        if !literalKeyword(s,mut pos,"WHERE") {return .None}
+        bulkSpace(s,mut pos,mut line)
+        let pred=pos
+        let key=literalWord(s,mut pos)
+        if key.is_empty() {return .None}
+        bulkSpace(s,mut pos,mut line)
+        let op=pos
+        let tag:i64=0
+        if ch(s,pos)==61 {
+            pos+=1
+            if ch(s,pos)==61 {pos+=1}
+        } else if literalKeyword(s,mut pos,"IS") {tag=1}
+        else {return .None}
+        let relation=s[op..pos].clone()
+        bulkSpace(s,mut pos,mut line)
+        let param=pos
+        if ch(s,pos)!=63 {return .None}
+        pos+=1
+        while digit(ch(s,pos)) {pos+=1}
+        let value=s[param..pos].clone()
+        bulkSpace(s,mut pos,mut line)
+        ts.push(Token {key:"WHERE",value:s[filter..filter+5].clone(),start:filter,end:filter+5,tag:1})
+        ts.push(Token {key:foldToken(key),start:pred,end:pred+key.len(),value:key,tag:1})
+        ts.push(Token {key:foldToken(relation),start:op,end:op+relation.len(),value:relation,tag})
+        ts.push(Token {key:value.clone(),start:param,end:param+value.len(),value,tag:6})
+    }
+    if pos<s.len() && ch(s,pos)!=59 {return .None}
+    let end=if pos<s.len() {pos+1} else {pos}
+    let stop=if s.byte(end-1)==10 {end-1} else {end}
+    ts.push(Token {start:stop,end:stop})
+    let st=Statement {source:Cursor {sql:s[0..stop].clone(),ts},original:s[0..end].clone()}
+    if aggregate {
+        let ready=try {prepareAggregate(eng,mut st)?} catch {_=>false}
+        if !ready {return .None}
+    } else {
+        if !preparePointColumn(eng,mut st) {return .None}
+        let slot=st.source.ts[7].clone()
+        try {recordSlot(mut st,slot)?} catch {_=>{return .None}}
+    }
+    off=end
+    .Some(st)
+}
+
+// Track the schema actually read, independently of the shape of the
+// projection. A predicate, alias or nested SELECT can follow a table
+// reference. Quoted tokens and IS DISTINCT FROM are not source clauses.
+fn abiReadCookie(st:Statement,eng:Engine) -> u64 {
+    let c=st.source
+    let n=c.ts.len()
+    if n<5 || c.ts[0].key!="SELECT" {return std.u64.MAX}
+    for i in 1..n-2 {
+        if c.ts[i].tag!=1 {continue}
+        let op=c.ts[i].key
+        if op!="FROM" && op!="JOIN" {continue}
+        if op=="FROM" && c.ts[i-1].key=="DISTINCT" {continue}
+        let j=i+1
+        let scoped=c.ts[j+1].key=="."
+        if scoped {
+            if !same(c.ts[j].value,"main") || j+3>=n {continue}
+            j+=2
+        }
+        let src=c.ts[j]
+        if (src.tag!=1 && src.tag!=2 && src.tag!=3) || c.ts[j+1].key=="(" {continue}
+        let name=src.value
+        // Unqualified names bind to temp before main. A qualified main
+        // source still reads its schema when a temp object shadows it.
+        if !scoped && !eng.aux.is_empty() {
+            let tmp=eng.aux[0].db
+            if tableIndex(tmp,name)<tmp.tables.len() || hasObject(tmp,"view",name) {continue}
+        }
+        if tableIndex(eng.db,name)<eng.db.tables.len() || hasObject(eng.db,"view",name) || mainCatalog(name) {
+            return eng.db.cookie
+        }
+    }
+    std.u64.MAX
+}
+
+fn abiPrepare(ctx:u64,mut d:Driver,mut f:CallFrame,bytes:[u8]) needs {Native} fails {Problem} {
+    let sql=std.text.from_utf8_slice(bytes) ?? {fail Problem {message:"invalid UTF-8"}}
+    if bytes.len()>0 && bytes.len()<=1024 && (bytes[0]==73 || bytes[0]==105) && abiPositional(ctx,mut d,mut f,sql) {return}
+    let off:u64=0
+    let opt:Option<Statement> = .None
+    if bytes.len()>0 && bytes.len()<=1024 && (bytes[0]==83 || bytes[0]==115) {
+        opt=abiReadPlan(d.db.engine,sql,mut off)
+    }
+    if opt is .None {
+        opt=try {d.db.prepare_next(sql,mut off)?} catch {p=>{
+            f.used=off.to_i64()
+            if p.pos>=0 && p.message.starts_with("unrecognized token:") {f.used=p.pos}
+            else if p.pos>=0 && p.message.starts_with("near \"") {
+                let at:u64=0
+                let line:u64=1
+                while at<sql.len() {
+                    let cur=scan(sql,mut at,mut line)
+                    if done(cur) {continue}
+                    let base=at-cur.sql.len()
+                    for tok in cur.ts {if (base+tok.start).to_i64()==p.pos {f.used=(base+tok.end).to_i64();break}}
+                    break
+                }
+            }
+            fail p
+        }}
+    }
+    f.used=off.to_i64()
+    abiOK(mut d,mut f)
+    let st=opt ?? {f.handle=0;return}
+    f.kind=st.explain_kind()
+    if st.compiled.kind==2 && st.compiled.columns.len()==1 && st.slots.len()==1 {f.slot=st.slots[0].to_i64()+1}
+    if st.compiled.kind==3 {f.arg=1}
+    // An unfiltered scalar aggregate owns its result metadata at prepare.
+    // The host can request a live scalar through the same lease as a key.
+    if st.compiled.kind==4 && st.names.is_empty() && st.meta.names.len()==1 {f.arg=2}
+    f.params=st.parameter_count().to_i64()
+    f.readonly=if st.is_readonly() {1} else {0}
+    abiText(ctx,3,0,st.original)
+    for i in 0..st.names.len() {
+        if st.names[i]!="" {abiText(ctx,4,i.to_i64(),st.names[i])}
+    }
+    abiNames(ctx,st,mut f)?
+    // A pure projection has no cursor, schema or time dependency. Give
+    // the host the slot map so simple values can run on the calling thread.
+    if st.compiled.kind==1 && st.slots.len()==st.column_count() {
+        for j in 0..st.slots.len() {Native.send(ctx,9,j.to_i64(),0,st.slots[j].to_i64(),0.0,[])}
+    }
+    let appendCookie=if st.compiled.kind==2 || st.compiled.kind==3 || st.compiled.kind==4 {st.compiled.cookie} else if st.compiled.kind==0 {abiReadCookie(st,d.db.engine)} else {std.u64.MAX}
+    d.active.push(Prepared {handle:f.handle,st,appendCookie})
+}
+// RETURNING exposes the rowid immediately. Its direct change count is
+// published on completion, reset or finalization, even after an early stop.
+fn publishChanges(mut db:Connection,mut p:Prepared) {
+    if p.pending>=0 {
+        db.engine.state.changes=p.pending
+        db.engine.state.total+=p.pending
+        p.pending= -1
+    }
+}
+fn abiStep(ctx:u64,mut db:Connection,mut p:Prepared,mut f:CallFrame) -> bool needs {Native} fails {Problem} {
+    if p.finished {p.st.reset();p.finished=false;p.error=Problem {message:""}}
+    let start= !p.st.started
+    let before=db.changes()
+    let row=try {p.st.step(mut db)?} catch {err=>{
+        p.error=err.clone()
+        p.finished=true
+        fail err
+    }}
+    abiNames(ctx,p.st,mut f)?
+    if row {
+        if start && !p.st.is_readonly() && peek(p.st.source)!="PRAGMA" {
+            p.pending=db.changes()
+            db.engine.state.total-=p.pending
+            db.engine.state.changes=before
+        }
+        for j in 0..p.st.column_count() {
+            let v=p.st.column(j)?
+            let kind=v.storage_class()
+            let source=if kind==4 && db.engine.db.encoding==2 {10i64} else {5i64}
+            Native.send(ctx,source,j.to_i64(),kind,v.as_int64(),v.as_double(),v.bytes())
+        }
+    } else {p.finished=true;publishChanges(mut db,mut p)}
+    row
+}
+// Read the live table for an unambiguous key. Retaining only a slot
+// number lets the adapter avoid a second copy of this scalar binding.
+fn abiIntegerKey(st:Statement,eng:Engine,key:i64) -> DirectValue {
+    if st.compiled.kind!=2 || st.started || st.compiled.columns.len()!=1 || !boundSchema(st.compiled,eng) {return DirectValue {}}
+    let ti=st.compiled.ti
+    let j=qSeekIndex(eng.db.tables[ti],key)
+    if j==eng.db.tables[ti].rows.len() {return DirectValue {kind:9}}
+    let col=st.compiled.columns[0]
+    let value=eng.db.tables[ti].rows[j].id
+    if col!=std.u64.MAX {
+        if eng.db.tables[ti].rows[j].cells[col].kind!=1 {return DirectValue {}}
+        value=eng.db.tables[ti].rows[j].cells[col].num
+    }
+    DirectValue {kind:1,integer:value,number:value.to_f64()}
+}
+// The adapter retains the original bindings for reset and expansion.
+// Borrow the primitive descriptors for this invocation only. The table
+// receives a fresh owned row, never a pointer into native storage.
+// A single machine word can hold the serial types of a narrow record.
+// The writer can overwrite body bytes inside this cell because each
+// payload byte is then filled below. A zero return leaves the page
+// untouched for compactCell or compactSplit. The caller has validated
+// every value and proved the payload size fits a one-byte varint.
+fn abiCompactCell(mut data:std.bytes.Bytes,slot:AppendSlot,row:Row,tags:u64,size:u64) -> u64 {
+    let count=row.cells.len()
+    let id=row.id.to_u64()
+    if count==0 || count>8 || size<9 {return 0}
+    let n=if id<128 {1u64} else if id<16384 {2u64} else {var_size(id)}
+    if size+n+11+slot.count*2>slot.top {return 0}
+    let top=slot.top-(size+n+1)
+    let cell=slot.start+top
+    let base=cell+1+n
+    let header=count+1
+    if n==1 {
+        data.put_u32_be(cell,((size<<24)|(id<<16)|(header<<8)).to_u32())
+    } else if n==2 {
+        data.put_u32_be(cell,((size<<24)|8388608|((id>>7)<<16)|((id&127)<<8)|header).to_u32())
+    } else {
+        data.set(cell,size.to_u8())
+        putSizedVar(mut data,cell+1,id,n)
+        data.set(base,header.to_u8())
+    }
+    let codes=tags<<(8*(8-count))
+    data.put_u64_be(base+1,codes)
+    let dest=base+header
+    for v in row.cells {
+        let tag=codes>>56
+        codes=codes<<8
+        if tag>=13 {
+            data.copy_from_str(dest,v.text,0,v.text.len())
+            dest+=v.text.len()
+        } else if tag==1 {data.set(dest,v.num.to_u8());dest+=1}
+        else if tag==2 {data.put_u16_be(dest,v.num.to_u16());dest+=2}
+        else if tag==3 {
+            data.put_u16_be(dest,(v.num.to_u64()>>8).to_u16())
+            data.set(dest+2,v.num.to_u8())
+            dest+=3
+        } else if tag==4 {data.put_u32_be(dest,v.num.to_u32());dest+=4}
+        else if tag==5 {
+            data.put_u32_be(dest,(v.num.to_u64()>>16).to_u32())
+            data.put_u16_be(dest+4,v.num.to_u16())
+            dest+=6
+        } else if tag==6 {data.put_u64_be(dest,v.num.to_u64());dest+=8}
+    }
+    data.put_u16_be(slot.start+8+slot.count*2,top.to_u16())
+    data.put_u32_be(slot.start+3,(((slot.count+1)<<16)|top).to_u32())
+    top
+}
+
+// Compact, monotonic inserts can store the row directly in the b-tree.
+// The connection's decoded row vector is a read cache. Only the newly
+// written suffix can be absent, always for one table. Its first leaf may
+// move when the root becomes a branch. Further splits allocate sequential
+// leaves, or decline before mutation if that invariant cannot be met.
+// Integer projections can read compact records without allocating the
+// text fields. These cells were encoded by abiPageRow, with single-byte
+// header and serial types. Decline mixed storage and defer it to SQL.
+fn abiCellInteger(page:[u8],at:u64,id:i64,col:u64) -> DirectValue {
+    if col==std.u64.MAX {return DirectValue {kind:1,integer:id,number:id.to_f64()}}
+    if at>=page.len() || col+1>=page[at].to_u64() {return DirectValue {}}
+    let tag=page[at+1+col].to_u64()
+    if tag==0 {return DirectValue {kind:5}}
+    if tag==8 || tag==9 {
+        let v=tag.to_i64()-8
+        return DirectValue {kind:1,integer:v,number:v.to_f64()}
+    }
+    if tag>6 {return DirectValue {}}
+    let start=at+page[at].to_u64()
+    for j in 0..col {start+=serial_width(page[at+1+j].to_u64())}
+    let len=serial_width(tag)
+    if start+len>page.len() {return DirectValue {}}
+    let shift=(8-len)*8
+    let v=(be(page,start,len)<<shift).to_i64()>>shift.to_i64()
+    DirectValue {kind:1,integer:v,number:v.to_f64()}
+}
+
+fn abiPageKey(st:Statement,eng:Engine,tail:InsertTail,key:i64) -> DirectValue fails {std.Malformed} {
+    let q=st.compiled
+    if q.kind!=2 || st.started || q.columns.len()!=1 || !boundSchema(q,eng) {return DirectValue {}}
+    if q.ti!=tail.tableId {return abiIntegerKey(st,eng,key)}
+    if key>tail.slot.high {return DirectValue {kind:9}}
+    if tail.dense && key>=tail.firstKey {
+        let col=q.columns[0]
+        if col==std.u64.MAX || eng.db.tables[q.ti].cols[col].pk {return DirectValue {kind:1,integer:key,number:key.to_f64()}}
+        if col<tail.integers.len() && tail.integers[col].values.len()==tail.pending {
+            let v=tail.integers[col].values[(key-tail.firstKey).to_u64()]
+            return DirectValue {kind:1,integer:v,number:v.to_f64()}
+        }
+    }
+    let width=eng.db.pageSize
+    let data=eng.data.view_of()
+    // The highest key of an appended run is in the last directory entry.
+    // Only read a compact integer here. Full SQL handles every other type.
+    if key==tail.slot.high && tail.slot.count!=0 && tail.pending!=0 {
+        let leaf=data[tail.slot.start..tail.slot.start+width]
+        let pos=be(leaf,8+2*(tail.slot.count-1),2)+1
+        if read_var(leaf,mut pos)?.to_i64()!=key {return DirectValue {}}
+        let col=q.columns[0]
+        if col!=std.u64.MAX && eng.db.tables[q.ti].cols[col].pk {col=std.u64.MAX}
+        let last=abiCellInteger(leaf,pos,key,col)
+        if last.kind==1 {return last}
+        return DirectValue {}
+    }
+    let lo:u64=0
+    let hi=if tail.next==0 {1u64} else {2+(tail.slot.start-tail.next)/width}
+    while lo+1<hi {
+        let mid=lo+(hi-lo)/2
+        let pos=tail.next+(mid-1)*width
+        let leaf=data[pos..pos+width]
+        let hp=be(leaf,8,2)+1
+        if read_var(leaf,mut hp)?.to_i64()<=key {lo=mid}
+        else {hi=mid}
+    }
+    let base=if lo==0 {tail.first} else {tail.next+(lo-1)*width}
+    let page=data[base..base+width]
+    let low=if lo==0 {tail.offset} else {0u64}
+    let high=be(page,3,2)
+    while low<high {
+        let j=low+(high-low)/2
+        let at=be(page,8+2*j,2)+1
+        let id=read_var(page,mut at)?.to_i64()
+        if id==key {
+            let col=q.columns[0]
+            if col!=std.u64.MAX && eng.db.tables[q.ti].cols[col].pk {col=std.u64.MAX}
+            let v=abiCellInteger(page,at,id,col)
+            if v.kind==1 {return v}
+            return DirectValue {}
+        }
+        if key<id {high=j} else {low=j+1}
+    }
+    if lo==0 && low==tail.offset {return abiIntegerKey(st,eng,key)}
+    DirectValue {kind:9}
+}
+
+// Fold the cache prefix and the live page suffix in rowid order.
+// Existing expression binding, overflow checks and NULL handling apply.
+fn abiSuffixFold(eng:Engine,tail:InsertTail,e:Expr,guard:Expr) -> Option<Value> fails {std.Malformed} {
+    let t=eng.db.tables[tail.tableId]
+    let prefix=scanInteger(t,e,guard) ?? {return .None}
+    let count=e.op=="COUNT"
+    if count && e.args.is_empty() {return .Some(intv(prefix.num+tail.pending.to_i64()))}
+    abiFoldResult(abiSuffixValues(eng,tail,boundFoldCode(e.op),e.args[0].index,prefix.num,prefix.kind!=0,false)?)
+}
+
+// Preserve the distinction between an SQL NULL and a declined scan.
+// The native scalar path never materializes a Value or saves a result.
+fn abiFoldResult(v:DirectValue) -> Option<Value> {
+    if v.kind==1 {return .Some(intv(v.integer))}
+    if v.kind==5 {return .Some(Value {})}
+    .None
+}
+fn abiFoldInteger(x:i64) -> DirectValue {DirectValue {kind:1,integer:x,number:x.to_f64()}}
+fn abiSuffixValues(eng:Engine,tail:InsertTail,op:u8,column:u64,base:i64,hasBase:bool,knownNonReal:bool) -> DirectValue fails {std.Malformed} {
+    if op==0 || op>4 {return DirectValue {}}
+    let count=op==1
+    let minimum=op==3
+    let maximum=op==4
+    let col=column
+    let n=base
+    let seen=hasBase
+    if col<tail.integers.len() && tail.integers[col].values.len()==tail.pending {
+        // The entire suffix is integer-valued. Dispatch the operation once.
+        if count {return abiFoldInteger(n+tail.pending.to_i64())}
+        let values=tail.integers[col].values
+        // A complete, nonempty integer suffix needs no per-row NULL test.
+        if minimum {
+            if !seen {n=std.i64.MAX}
+            for v in values {if v<n {n=v}}
+        } else if maximum {
+            if !seen {n=std.i64.MIN}
+            for v in values {if v>n {n=v}}
+        } else {
+            for v in values {
+                if (v>0 && n>std.i64.MAX-v) || (v<0 && n<std.i64.MIN-v) {return DirectValue {}}
+                n+=v
+            }
+        }
+        return abiFoldInteger(n)
+    }
+    let t=eng.db.tables[tail.tableId]
+    if !knownNonReal && real_decl(t.cols[col].decl) {return DirectValue {}}
+    let rowid=t.cols[col].pk
+    let width=eng.db.pageSize
+    let start=tail.first
+    let i=tail.offset
+    while true {
+        let page=eng.data.view_range(start,start+width)
+        let end=be(page,3,2)
+        for j in i..end {
+            let at=be(page,8+2*j,2)+1
+            if at>=page.len() {return DirectValue {}}
+            let x:i64=0
+            // A compact record has a one-byte payload size. Decode the
+            // common short rowids locally, retaining the full nine-byte path.
+            if page[at]<128 {x=page[at].to_i64();at+=1}
+            else if at+1<page.len() && page[at+1]<128 {
+                x=((page[at].to_i64()&127)<<7)|page[at+1].to_i64()
+                at+=2
+            } else {x=read_var(page,mut at)?.to_i64()}
+            if !rowid {
+                if at>=page.len() || col+1>=page[at].to_u64() || at+page[at].to_u64()>page.len() {return DirectValue {}}
+                let tag=page[at+1+col].to_u64()
+                if tag==0 {continue}
+                if tag==8 || tag==9 {x=tag.to_i64()-8}
+                else if tag<=6 {
+                    let pos=at+page[at].to_u64()
+                    for k in 0..col {pos+=serial_width(page[at+1+k].to_u64())}
+                    let len=serial_width(tag)
+                    if pos+len>page.len() {return DirectValue {}}
+                    let shift=(8-len)*8
+                    x=(be(page,pos,len)<<shift).to_i64()>>shift.to_i64()
+                } else {return DirectValue {}}
+            }
+            if count {n+=1;continue}
+            if minimum || maximum {
+                if !seen || (minimum && x<n) || (maximum && x>n) {n=x}
+            } else {
+                if (x>0 && n>std.i64.MAX-x) || (x<0 && n<std.i64.MIN-x) {return DirectValue {}}
+                n+=x
+            }
+            seen=true
+        }
+        if start==tail.slot.start {break}
+        start=if start==tail.first {tail.next} else {start+width}
+        i=0
+    }
+    if !seen && !count {return DirectValue {kind:5}}
+    abiFoldInteger(n)
+}
+// A bound, unfiltered aggregate can read directly under the live lease.
+// No result or borrowed page survives reset, invalidation or a transaction.
+fn abiLiveInteger(eng:Engine,tail:InsertTail,st:Statement) -> DirectValue {
+    if st.started || st.failed || !st.slots.is_empty() || st.meta.names.len()!=1 {return DirectValue {}}
+    let q=st.compiled
+    if q.kind!=4 || q.ti!=tail.tableId || !plainAggregateSource(eng) || !boundSchema(q,eng) {return DirectValue {}}
+    let t=eng.db.tables[tail.tableId]
+    if q.columns.is_empty() {return abiFoldInteger((t.rows.len()+tail.pending).to_i64())}
+    if !t.rows.is_empty() || tail.pending==0 {return DirectValue {}}
+    let col=q.columns[0]
+    if col>=t.cols.len() {return DirectValue {}}
+    let op=q.aggregateOp
+    if t.cols[col].pk {
+        let first=tail.firstKey
+        let last=tail.slot.high
+        let n=tail.pending.to_i64()
+        if op==1 {return abiFoldInteger(n)}
+        if op==3 {return abiFoldInteger(first)}
+        if op==4 {return abiFoldInteger(last)}
+        if op==2 && first>=0 && last>=first && last-first==n-1 && last<=std.i64.MAX/n {
+            return abiFoldInteger(first*n+n*(n-1)/2)
+        }
+    }
+    abiSuffixValues(eng,tail,op,col,0,false,q.aggregateNonReal) ?? DirectValue {}
+}
+fn abiSuffixAggregate(eng:Engine,tail:InsertTail,st:Statement) -> Option<Value> fails {Problem} {
+    if st.started || st.failed || !st.slots.is_empty() || st.meta.names.len()!=1 || !boundMain(eng) {return .None}
+    if st.compiled.kind==4 {
+        if !plainAggregateSource(eng) || st.compiled.ti!=tail.tableId || !boundSchema(st.compiled,eng) {return .None}
+        if eng.db.tables[tail.tableId].rows.is_empty() || st.compiled.columns.is_empty() {
+            return abiFoldResult(abiLiveInteger(eng,tail,st))
+        }
+        return abiSuffixFold(eng,tail,boundAggregateExpr(st),Expr {val:intv(1)}) ?? .None
+    }
+    let c=st.source.clone()
+    if peek(c)!="SELECT" || c.ts.len()<8 || c.ts.len()>24 {return .None}
+    let op=c.ts[1].key
+    if op!="COUNT" && op!="SUM" && op!="MIN" && op!="MAX" {return .None}
+    let from:u64=2
+    while from<c.ts.len() && c.ts[from].key!="FROM" {from+=1}
+    if from+2>=c.ts.len() {return .None}
+    c.at=from+1
+    let name=dbName(mut c)?
+    if !done(c) || tableIndex(eng.db,name)!=tail.tableId {return .None}
+    let guard=predicate(mut c,eng.db.tables[tail.tableId])?
+    c.at=1
+    let plan=QPlan {}
+    qSelectTerms(mut c,eng.db.tables[tail.tableId],mut plan)?
+    if c.at!=from || plan.terms.len()!=1 || plan.terms[0].label!=st.meta.names[0] {return .None}
+    abiSuffixFold(eng,tail,plan.terms[0],guard) ?? .None
+}
+
+fn abiCacheSuffix(data:[u8],width:u64,tail:InsertTail,mut t:Table) fails {std.Malformed} {
+    let floats=Vec.with_capacity<bool>(t.cols.len())
+    for col in t.cols {floats.push(real_decl(col.decl))}
+    let left=tail.pending
+    if t.rows.is_empty() {t.rows=Vec.with_capacity<Row>(std.num.min(left,32768u64))}
+    let start=tail.first
+    let i=tail.offset
+    while left>0 {
+        if start+width>data.len() || data[start]!=13 {fail std.Malformed {at:start}}
+        let page=data[start..start+width]
+        let n=be(page,3,2)
+        if i>=n || 8+2*n>width || n-i>left {fail std.Malformed {at:start}}
+        for j in i..n {
+            let at=be(page,8+2*j,2)
+            let size=read_var(page,mut at)?
+            let id=read_var(page,mut at)?.to_i64()
+            if size>width-at {fail std.Malformed {at:start+at}}
+            t.rows.push(extractTypedRecord(1,page[at..at+size],id,t.cols,floats)?)
+        }
+        left-=n-i
+        if left==0 {break}
+        start=if start==tail.first {tail.next} else {start+width}
+        i=0
+    }
+}
+fn abiReadRows(mut d:Driver) fails {Problem} {
+    if d.tail.pending==0 {return}
+    let ti=d.tail.tableId
+    let prior=d.db.engine.db.tables[ti].rows.len()
+    try {abiCacheSuffix(d.db.engine.data.view_of(),d.db.engine.db.pageSize,d.tail,mut d.db.engine.db.tables[ti])?}
+    catch {_=>{
+        while d.db.engine.db.tables[ti].rows.len()>prior {let _=d.db.engine.db.tables[ti].rows.pop() ?? {break}}
+        fail Problem {message:"database disk image is malformed",code:11}
+    }}
+    d.tail=InsertTail {}
+}
+
+// A compact append needs either the current cell range or one fresh
+// rightmost leaf. Advance the shared cursor only after a successful split.
+fn abiLeafSpace(mut eng:Engine,mut tail:InsertTail,root:u64,span:u64) -> bool {
+    if span+10+tail.slot.count*2<=tail.slot.top {return true}
+    let width=eng.db.pageSize
+    let start=tail.slot.start
+    if !splitAppend(mut eng,root,tail.slot,eng.state.settings.secure) {return false}
+    tail.slot.start=eng.data.len()-width
+    tail.slot.count=0
+    tail.slot.top=width
+    if tail.pending!=0 && tail.next==0 {
+        if start==(root-1)*width {tail.first=eng.data.len()-2*width}
+        tail.next=tail.slot.start
+    }
+    true
+}
+
+fn abiPageRow(st:Statement,mut eng:Engine,mut tail:InsertTail,bindings:[i64],texts:[u8]) -> bool {
+    let count=st.slots.len()
+    if tail.slot.fragmented || count==0 || count>8 || eng.db.encoding!=1 {return false}
+    let plan=st.compiled
+    let ti=plan.ti
+    let size=count+1
+    let tags:u64=0
+    let key=tail.slot.high
+    let supplied=false
+    for j in 0..count {
+        let k=st.slots[j]
+        let kind=bindings[2*k]
+        let value=bindings[2*k+1]
+        let ty=plan.affinities[j]
+        tags=tags<<8
+        if kind!=5 && ty!=0 && ty!=4 && kind!=ty {return false}
+        if j==plan.pk {
+            if kind==1 {key=value; supplied=true}
+            else if kind!=5 {return false}
+        } else if kind==1 {
+            if value==0 || value==1 {tags=tags|(8+value.to_u64())}
+            else if value>= -128 && value<128 {tags=tags|1;size+=1}
+            else if value>= -32768 && value<32768 {tags=tags|2;size+=2}
+            else {
+                let tag=integer_tag(value)
+                size+=serial_width(tag)
+                tags=tags|tag
+            }
+        } else if kind==3 && value>=0 && value<=57 {
+            size+=value.to_u64()
+            tags=tags|(13+2*value.to_u64())
+        } else if kind!=5 || eng.db.tables[ti].cols[j].required {return false}
+    }
+    if !supplied {
+        if key==std.i64.MAX {return false}
+        key+=1
+    }
+    if size>127 || (tail.slot.count!=0 && key<=tail.slot.high) {return false}
+    let id=key.to_u64()
+    let n=if id<128 {1u64} else if id<16384 {2u64} else {var_size(id)}
+    if !abiLeafSpace(mut eng,mut tail,plan.root,size+n+1) {return false}
+    if tail.pending==0 {
+        tail.tableId=ti
+        tail.first=tail.slot.start
+        tail.offset=tail.slot.count
+        tail.next=0
+    }
+    let top=tail.slot.top-(size+n+1)
+    let cell=tail.slot.start+top
+    let base=cell+1+n
+    let header=count+1
+    if n==1 {
+        eng.data.put_u16_be(cell,((size<<8)|id).to_u16())
+        eng.data.set(base,header.to_u8())
+    } else if n==2 {
+        eng.data.put_u32_be(cell,((size<<24)|8388608|((id>>7)<<16)|((id&127)<<8)|header).to_u32())
+    } else {
+        eng.data.set(cell,size.to_u8())
+        putSizedVar(mut eng.data,cell+1,id,n)
+        eng.data.set(base,header.to_u8())
+    }
+    let codes=tags<<(8*(8-count))
+    if size>=9 {eng.data.put_u64_be(base+1,codes)}
+    let dest=base+header
+    for j in 0..count {
+        let tag=codes>>56
+        codes=codes<<8
+        if size<9 {eng.data.set(base+1+j,tag.to_u8())}
+        let k=st.slots[j]
+        if tag>=13 {
+            let bytes=(tag-13)/2
+            eng.data.copy_from_slice(dest,texts,k*64,bytes)
+            dest+=bytes
+        } else if tag>0 && tag<=6 {
+            let value=bindings[2*k+1]
+            if tag==1 {eng.data.set(dest,value.to_u8());dest+=1}
+            else if tag==2 {eng.data.put_u16_be(dest,value.to_u16());dest+=2}
+            else {
+                let len=serial_width(tag)
+                for b in 0..len {eng.data.set(dest+b,(value.to_u64()>>((len-1-b)*8)).to_u8())}
+                dest+=len
+            }
+        }
+    }
+    abiPublishCell(mut eng,mut tail,top,key,false)
+}
+
+// Directory, counters and transaction state become visible together once
+// the compact record is complete. Both encoders use this publication path.
+fn abiPublishCell(mut eng:Engine,mut tail:InsertTail,top:u64,key:i64,continuing:bool) -> bool {
+    eng.data.put_u16_be(tail.slot.start+8+tail.slot.count*2,top.to_u16())
+    eng.data.put_u32_be(tail.slot.start+3,(((tail.slot.count+1)<<16)|top).to_u32())
+    tail.slot.top=top
+    if tail.pending==0 {tail.firstKey=key}
+    tail.slot.high=key
+    tail.slot.count+=1
+    tail.pending+=1
+    // A direct append on the same live lease cannot change the journal,
+    // settings or statement status. Still expose the row and its counters
+    // immediately. A split or any general call returns to full publication.
+    if continuing && eng.tx && eng.dirty {
+        eng.state.last=key
+        eng.state.total+=1
+        return true
+    }
+    if !eng.tx || !eng.dirty {eng.db.changes=(eng.db.changes+1)%4294967296}
+    eng.db.memoryJournal=true
+    eng.db.clearMode=eng.state.settings.secure
+    eng.state.last=key
+    finishAppend(mut eng)
+    true
+}
+
+// A leading INTEGER PRIMARY KEY, integer fields and trailing text can
+// share one machine word for the serial tags and compact integer bytes.
+// Match once per uninterrupted append run. Other bindings and page growth
+// continue through the full compact writer without touching a page first.
+fn abiPackedWidth(st:Statement) -> u64 {
+    let count=st.slots.len()
+    if count<2 || count>8 || st.compiled.pk!=0 || st.values.len()!=count {return 0}
+    for i in 0..count {
+        if st.slots[i]!=i {return 0}
+        if st.compiled.affinities[i]!=(if i+1==count {3i64} else {1i64}) {return 0}
+    }
+    count
+}
+
+fn abiPackedAppend(direct:bool,ti:u64,mut eng:Engine,mut tail:InsertTail,bindings:[i64],texts:[u8]) -> bool {
+    let count=tail.packedWidth
+    let last=count-1
+    let key=bindings[1]
+    let length=bindings[2*last+1]
+    if bindings[0]!=1 || bindings[2*last]!=3 || length<0 || length>57 ||
+        key.to_u64()>=16384 || key<=tail.slot.high {return false}
+    let tags:u64=0
+    let body:u64=0
+    let used:u64=0
+    for i in 1..last {
+        if bindings[2*i]!=1 {return false}
+        let x=bindings[2*i+1]
+        tags=tags<<8
+        if x==0 || x==1 {tags=tags|(8+x.to_u64())}
+        else if x>= -128 && x<128 {
+            tags=tags|1
+            body=(body<<8)|(x.to_u64()&255)
+            used+=1
+        } else if x>= -32768 && x<32768 {
+            tags=tags|2
+            body=(body<<16)|(x.to_u64()&65535)
+            used+=2
+        } else {return false}
+    }
+    let bytes=length.to_u64()
+    let prefix=count+used
+    if prefix>8 || prefix+bytes<8 {return false}
+    let size=prefix+bytes+1
+    let id=key.to_u64()
+    let n=if id<128 {1u64} else {2u64}
+    let split=size+n+11+tail.slot.count*2>tail.slot.top
+    if split {
+        let root=eng.db.tables[ti].root
+        if !abiLeafSpace(mut eng,mut tail,root,size+n+1) {return false}
+    }
+    let offset=tail.slot.count
+    let top=tail.slot.top-size-n-1
+    let start=tail.slot.start
+    let cell=start+top
+    let header=count+1
+    if n==1 {
+        eng.data.put_u32_be(cell,((size<<24)|(id<<16)|(header<<8)).to_u32())
+    } else {
+        eng.data.put_u32_be(cell,((size<<24)|8388608|((id>>7)<<16)|((id&127)<<8)|header).to_u32())
+    }
+    // The full word fits inside this cell. The trailing text overwrites
+    // any zero padding past the integer payload.
+    let codes=((tags<<8)|(13+2*bytes))<<(8*(8-count))
+    eng.data.put_u64_be(cell+n+2,codes|(body<<(8*(8-prefix))))
+    eng.data.copy_from_slice(cell+n+2+prefix,texts,last*64,bytes)
+    if tail.pending==0 {
+        tail.tableId=ti
+        tail.first=start
+        tail.offset=offset
+        tail.next=0
+    }
+    abiPublishCell(mut eng,mut tail,top,key,direct && !split)
+}
+
+fn abiAppendRow(p:Prepared,mut eng:Engine,mut tail:InsertTail,bindings:[i64],texts:[u8]) -> bool {
+    let st=p.st
+    let plan=st.compiled
+    if plan.kind!=3 || st.started || p.finished || p.expired || p.pending>=0 || p.error.message!="" {return false}
+    if bindings.len()!=st.values.len()*2 || texts.len()!=st.values.len()*64 {return false}
+    let ti=plan.ti
+    if tail.handle!=p.handle {
+        if tail.pending!=0 {return false}
+        if !boundSchema(plan,eng) {return false}
+        if !boundAppendable(eng.db.tables[ti],eng) || eng.db.tables[ti].strict || eng.db.pages<2 || eng.db.pages.to_i64()>eng.state.settings.maxPages {return false}
+        if eng.db.pages*eng.db.pageSize!=eng.data.len() {return false}
+        let place=appendSlot(eng.data.view_of(),eng.db.pageSize,plan.root) ?? .None
+        tail.handle=0
+        tail.slot=place ?? {return false}
+        if (tail.slot.count==0)!=eng.db.tables[ti].rows.is_empty() {return false}
+        tail.packedWidth=if !tail.slot.fragmented && eng.db.encoding==1 {abiPackedWidth(st)} else {0}
+    }
+    if tail.packedWidth!=0 && abiPackedAppend(false,ti,mut eng,mut tail,bindings,texts) {tail.handle=p.handle;return true}
+    if abiPageRow(st,mut eng,mut tail,bindings,texts) {tail.handle=p.handle;return true}
+    if tail.pending!=0 {return false}
+    abiDecodedAppend(p,mut eng,mut tail,bindings,texts)
+}
+
+// The general writer allocates and converts owned Values. Keep it
+// separate from compact appends that finish in the checked leaf.
+fn abiDecodedAppend(p:Prepared,mut eng:Engine,mut tail:InsertTail,bindings:[i64],texts:[u8]) -> bool {
+    let st=p.st
+    let plan=st.compiled
+    let ti=plan.ti
+    let slot=tail.slot
+    let row=Row {id:0,cells:Vec.with_capacity<Value>(st.slots.len())}
+    let size=st.slots.len()+1
+    // Each tag occupies one byte. For more than eight columns the
+    // ordinary writer recomputes tags, ignoring this word.
+    let tags:u64=0
+    for j in 0..st.slots.len() {
+        tags=tags<<8
+        let k=st.slots[j]
+        let kind=bindings[2*k]
+        let n=bindings[2*k+1]
+        let ty=plan.affinities[j]
+        if kind!=5 && ty!=0 && ty!=4 && kind!=ty {return false}
+        if kind==1 {
+            if j!=plan.pk {
+                if n==0 || n==1 {tags=tags|(8+n.to_u64())}
+                else if n>= -128 && n<128 {tags=tags|1;size+=1}
+                else if n>= -32768 && n<32768 {tags=tags|2;size+=2}
+                else {
+                    let tag=integer_tag(n)
+                    size+=serial_width(tag)
+                    tags=tags|tag
+                }
+            }
+            row.cells.push(intv(n))
+        } else if kind==5 {
+            if j!=plan.pk && eng.db.tables[ti].cols[j].required {return false}
+            row.cells.push(Value {})
+        } else if kind==3 && n>=0 && n<=57 && j!=plan.pk && eng.db.encoding==1 {
+            let first=k*64
+            let text=std.text.from_utf8_slice(texts[first..first+n.to_u64()]) ?? {return false}
+            size+=n.to_u64()
+            tags=tags|(13+2*n.to_u64())
+            row.cells.push(Value {kind:3,text})
+        } else {return false}
+    }
+    if plan.pk<row.cells.len() && row.cells[plan.pk].kind==1 {row.id=row.cells[plan.pk].num}
+    else {
+        if slot.high==std.i64.MAX {return false}
+        row.id=slot.high+1
+        if plan.pk<row.cells.len() {row.cells[plan.pk]=intv(row.id)}
+    }
+    if slot.count!=0 && row.id<=slot.high {return false}
+    let last=row.id
+    let secure=eng.state.settings.secure
+    let pages=eng.db.pages
+    let top:u64=0
+    if !slot.fragmented && size<=127 {
+        top=abiCompactCell(mut eng.data,slot,row,tags,size)
+        if top==0 && !compactCell(mut eng.data,slot,row,eng.db.tables[ti].cols,size) && !compactSplit(mut eng,ti,slot,row,size,secure) {return false}
+        publishAppend(mut eng,ti,move row,secure)
+    } else if !storeAppend(mut eng,ti,slot,move row,secure) {return false}
+    if !slot.fragmented {
+        // A successful split appends exactly one row to a fresh right
+        // leaf. Retain the same validated plan and cursor ownership.
+        if pages!=eng.db.pages {
+            tail.slot.start=eng.data.len()-eng.db.pageSize
+            tail.slot.count=0
+        }
+        tail.handle=p.handle
+        tail.slot.top=if top!=0 {top} else {be(eng.data,tail.slot.start+5,2)}
+        tail.slot.high=last
+        tail.slot.count+=1
+    } else {tail.handle=0}
+    eng.state.last=last
+    finishAppend(mut eng)
+    true
+}
+@export("bl_append")
+pub fn bl_append(handle:u64,statement:i64,bindings:[i64],texts:[u8],mut f:CallFrame) -> i64 {
+    match std.hot.try_box_ticket<Vec<Driver>>(handle,DRIVER_KEY) {
+        .Claimed(ticket)=>{
+            let (lease,owner)=std.hot.box_open(move ticket)
+            let appended=false
+            if owner[0].code==0 {
+                // A successful packed write proves the statement, table
+                // and page layout. Only another append or a read-only key
+                // probe can reach this lease before bl_invoke revokes it.
+                let width=owner[0].tail.packedWidth
+                let direct=statement!=0 && owner[0].packedHandle==statement &&
+                    bindings.len()==2*width && texts.len()==64*width
+                if direct {
+                    let ti=owner[0].tail.tableId
+                    appended=abiPackedAppend(true,ti,mut owner[0].db.engine,mut owner[0].tail,bindings,texts)
+                }
+                if !appended {
+                    owner[0].packedHandle=0
+                    if owner[0].deferredImage {
+                        if !owner[0].emptyRoot {abiSnapshot(mut owner[0])}
+                    } else {owner[0].emptyRoot=false}
+                    for p in owner[0].active {
+                        if p.handle!=statement {continue}
+                        appended=abiAppendRow(p,mut owner[0].db.engine,mut owner[0].tail,bindings,texts)
+                        if appended && owner[0].tail.packedWidth!=0 && owner[0].tail.pending!=0 {
+                            owner[0].packedHandle=statement
+                        }
+                        break
+                    }
+                }
+                if appended {
+                    f.last=owner[0].db.engine.state.last
+                    f.changes=owner[0].db.engine.state.changes
+                    f.total=owner[0].db.engine.state.total
+                    f.autocommit=if owner[0].db.engine.tx {0} else {1}
+                }
+            }
+            std.hot.box_restore(move lease,move owner)
+            if appended {1} else {0}
+        },
+        .Busy=>0,
+        .Invalid=>0,
+    }
+}
+@export("bl_key")
+pub fn bl_key(handle:u64,statement:i64,key:i64,mut out:DirectValue) -> i64 {
+    match std.hot.try_box_ticket<Vec<Driver>>(handle,DRIVER_KEY) {
+        .Claimed(ticket)=>{
+            let (lease,owner)=std.hot.box_open(move ticket)
+            out=DirectValue {}
+            for p in owner[0].active {
+                if p.handle==statement && p.error.message.is_empty() {
+                    if p.st.compiled.kind==4 {
+                        // Only the unchanged, unfiltered plan may reuse the
+                        // metadata already returned at prepare. Do not copy
+                        // a result across resets. The checked suffix fold
+                        // reads the current connection on every invocation.
+                        if owner[0].tail.pending!=0 && owner[0].code==0 && !owner[0].diagnostic &&
+                           !owner[0].implicit && !owner[0].deferredImage && p.pending<0 && !p.finished {
+                            out=abiLiveInteger(owner[0].db.engine,owner[0].tail,p.st)
+                        }
+                    } else if owner[0].tail.pending==0 {out=abiIntegerKey(p.st,owner[0].db.engine,key)}
+                    else {out=abiPageKey(p.st,owner[0].db.engine,owner[0].tail,key) ?? DirectValue {}}
+                    break
+                }
+            }
+            std.hot.box_restore(move lease,move owner)
+            out.kind
+        },
+        .Busy=>0,
+        .Invalid=>0,
+    }
+}
+// Queued values are already owned by this invocation. Convert text to an
+// owned Blood string once and move it into the persistent slot. Reset keeps
+// the slot, so a later step can reuse it without another host-side bind.
+fn abiQueuedText(data:[u8]) -> Value {
+    let owned=std.text.from_utf8_slice(data) ?? {return Value {kind:3,num: -1,text:std.enc.hex_str_in(data,.Upper)}}
+    Value {kind:3,text:owned}
+}
+fn abiQueued(ctx:u64,mut st:Statement,direct:i64,bytes:[u8]) needs {Native} fails {Problem} {
+    let item=CallFrame {}
+    while Native.nextBind(ctx,mut item)!=0 {
+        if st.started {fail Problem {message:"bad parameter or other API misuse",code:21}}
+        if item.slot<1 || item.slot>st.values.len().to_i64() {fail Problem {message:"column index out of range",code:25}}
+        let k=item.slot.to_u64()-1
+        if k<st.zeroes.len() {st.zeroes[k]= -1}
+        if item.kind==3 {
+            if item.slot==direct {
+                st.values[k]=abiQueuedText(bytes)
+            } else {
+                let text:Vec<u8> = Vec.with_capacity<u8>(item.n.to_u64())
+                for j in 0..item.n.to_u64() {text.push(0)}
+                if item.n>0 {Native.input(ctx,mut text)}
+                st.values[k]=abiQueuedText(text)
+            }
+        } else if item.kind==1 {st.values[k]=intv(item.arg)}
+        else if item.kind==2 {st.values[k]=realv(item.number)}
+        else {st.values[k]=Value {}}
+    }
+}
+// Callback-free exec on an empty connection can parse a single CREATE
+// once. Simple column definitions have a short path here.  Only
+// install the candidate after both complete pages have been built. All
+// diagnostics, unsupported forms and multi-statement inputs take the
+// normal prepare/step route with the original connection unchanged.
+fn abiCanCreate(eng:Engine) -> bool {
+    if eng.tx || eng.db.pages!=0 || !eng.db.freepages.is_empty() || !eng.memoryOnly || eng.state.describe || eng.opt.readonly!=0 ||
+       eng.state.queryOnly || eng.state.settings.maxPages<2 ||
+       // The unopened temp slot belongs to every new connection.
+       eng.aux.len()!=1 || eng.tempOpened || !same(eng.aux[0].name,"temp") ||
+       !eng.aux[0].db.tables.is_empty() || !eng.aux[0].db.objects.is_empty() || eng.aux[0].db.cookie!=0 ||
+       !eng.data.is_empty() || eng.db.cookie!=0 || eng.db.wal || !eng.db.tables.is_empty() ||
+       !eng.db.objects.is_empty() || eng.db.autoVac!=0 || eng.db.encoding!=1 {return false}
+    true
+}
+// Plain column lists do not need a token vector. Keep this grammar small:
+// unqualified names, simple affinities, INTEGER PRIMARY KEY and NOT NULL.
+// Everything else, including comments and extra SQL, goes through createTable.
+// No connection state is changed until the entire input has been consumed.
+fn abiPlainTable(sql:str,mut eng:Engine) -> bool {
+    if !abiCanCreate(eng) {return false}
+    let pos:u64=0
+    let lines:u64=0
+    if !literalKeyword(sql,mut pos,"CREATE") {return false}
+    bulkSpace(sql,mut pos,mut lines)
+    if !literalKeyword(sql,mut pos,"TABLE") {return false}
+    bulkSpace(sql,mut pos,mut lines)
+    let off=pos
+    let name=literalWord(sql,mut pos)
+    if name=="" || (name.len()>=7 && upper(name).starts_with("SQLITE_")) || same(name,"IF") {return false}
+    bulkSpace(sql,mut pos,mut lines)
+    if ch(sql,pos)!=40 {return false}
+    pos+=1
+    let t=Table {name,sql:"",cols:Vec.with_capacity<Column>(4),rows:[],seq:1,root:2}
+    let primary=false
+    loop (j:u64=0) {
+        if j>=64 {return false}
+        bulkSpace(sql,mut pos,mut lines)
+        let col=literalWord(sql,mut pos)
+        if col=="" || colIndex(t,col)!=j {return false}
+        if col.len()>=5 && constraintWord(upper(col)) {return false}
+        bulkSpace(sql,mut pos,mut lines)
+        let decl=literalWord(sql,mut pos)
+        let integer=same(decl,"INTEGER")
+        if !integer && decl!="" && !same(decl,"TEXT") && !same(decl,"INT") &&
+           !same(decl,"REAL") && !same(decl,"BLOB") && !same(decl,"NUMERIC") {return false}
+        bulkSpace(sql,mut pos,mut lines)
+        let pk=false
+        if integer && !primary && literalKeyword(sql,mut pos,"PRIMARY") {
+            bulkSpace(sql,mut pos,mut lines)
+            if !literalKeyword(sql,mut pos,"KEY") {return false}
+            bulkSpace(sql,mut pos,mut lines)
+            primary=true
+            pk=true
+        }
+        let required=false
+        if literalKeyword(sql,mut pos,"NOT") {
+            bulkSpace(sql,mut pos,mut lines)
+            if !literalKeyword(sql,mut pos,"NULL") {return false}
+            bulkSpace(sql,mut pos,mut lines)
+            required=true
+        }
+        t.cols.push(Column {name:col,decl,pk,required,ordinal:if pk {1} else {0}})
+        if ch(sql,pos)==41 {break}
+        if ch(sql,pos)!=44 {return false}
+        pos+=1
+        continue(j+1)
+    }
+    pos+=1
+    let end=pos
+    bulkSpace(sql,mut pos,mut lines)
+    if ch(sql,pos)==59 {pos+=1}
+    if pos!=sql.len() {return false}
+    t.sql="CREATE TABLE "
+    t.sql.push(sql[off..end])
+    let candidate=eng.db.clone()
+    candidate.tables.push(move t)
+    abiInstallFirst(move candidate,mut eng)
+}
+fn abiFirstTable(mut c:Cursor,mut eng:Engine) -> bool fails {Problem} {
+    if !abiCanCreate(eng) {return false}
+    if c.ts.len()<5 || c.ts[1].key!="TABLE" {return false}
+    for t in c.ts {if t.tag>=5 {return false}}
+    c.at=1
+    let candidate=eng.db.clone()
+    if !createTable(mut c,mut candidate,false)? {return false}
+    if candidate.tables.len()!=1 || !candidate.tables[0].refs.is_empty() {return false}
+    abiInstallFirst(move candidate,mut eng)
+}
+fn abiInstallFirst(move incoming:Database,mut eng:Engine) -> bool {
+    let candidate=move incoming
+    candidate.cookie=1
+    candidate.changes=(candidate.changes+1)%4294967296
+    candidate.memoryJournal=true
+    candidate.clearMode=eng.state.settings.secure
+    let image=std.bytes.Bytes.with_capacity(2*candidate.pageSize)
+    if !firstTableImage(candidate,mut image) {return false}
+    candidate.pages=2
+    eng.db=candidate
+    eng.data=image
+    eng.state.encoding=eng.db.encoding
+    eng.state.settings.deferFk=false
+    eng.saved=true
+    eng.priorCheckpoint=0
+    true
+}
+// Bare transaction commands do not need an allocated copy of the input.
+// Their spelling is ASCII. Other bytes take the normal UTF-8 path.
+fn abiKeyword(bytes:[u8],word:str) -> bool {
+    if bytes.len()!=word.len() {return false}
+    for i in 0..word.len() {
+        let c=bytes[i]
+        if (c|32)!=word.byte(i) {return false}
+    }
+    true
+}
+fn abiSnapshot(mut d:Driver) {
+    if d.emptyRoot && d.db.engine.dirty {
+        // Only direct appends have run since the two-page database was
+        // created. They leave the catalog intact except for the page
+        // count. Reconstitute the empty leaf before general execution.
+        let width=d.db.engine.db.pageSize
+        let image=std.bytes.Bytes.zeroed(width*2)
+        image.copy_from_slice(0,d.db.engine.data,0,width)
+        image.put_u32_be(28,2)
+        image.set(width,13)
+        image.put_u16_be(width+5,width.to_u16())
+        d.db.engine.snapshot=image
+    } else {captureTx(mut d.db.engine)}
+    d.emptyRoot=false
+    d.deferredImage=false
+}
+// Encode a tightly bounded SQL literal into one reusable record buffer.
+// The checked parser still handles expressions, affinity conversion,
+// escaping and values that need wider size or serial-type varints.
+fn abiAppendLiteralRow(sql:str,mut pos:u64,plan:BoundPlan,mut body:std.bytes.Bytes,mut key:i64,mut integers:Vec<InsertIntegers>) -> u64 {
+    if ch(sql,pos)!=40 {return 0}
+    let at=pos+1
+    let end=sql.len()
+    let width=plan.affinities.len()
+    let size=width+1
+    body.set(0,size.to_u8())
+    for i in 0..width {
+        while at<end && sql.byte(at)==32 {at+=1}
+        if at>=end {return 0}
+        let b=sql.byte(at)
+        let affinity=plan.affinities[i]
+        let tag:u64=0
+        if digit(b) || b==43 || b==45 {
+            if affinity!=1 && affinity!=0 && affinity!=4 {return 0}
+            if b==43 || b==45 {at+=1}
+            let start=at
+            let value:i64=0
+            while at<end {
+                let x=sql.byte(at)
+                if !digit(x) {break}
+                if at-start==18 {return 0}
+                value=value*10+(x-48).to_i64()
+                at+=1
+            }
+            if at==start {return 0}
+            if b==45 {value= -value}
+            if affinity==1 && !integers.is_empty() {integers[i].values.push(value)}
+            if i==plan.pk {key=value}
+            else {
+                let n:u64=0
+                if value==0 || value==1 {tag=8+value.to_u64()}
+                else if value>= -128 && value<128 {tag=1;n=1}
+                else if value>= -32768 && value<32768 {tag=2;n=2}
+                else {tag=integer_tag(value);n=serial_width(tag)}
+                if size+n>127 {return 0}
+                if n==1 {body.set(size,value.to_u8())}
+                else if n==2 {body.put_u16_be(size,value.to_u16())}
+                else {for j in 0..n {body.set(size+j,(value.to_u64()>>((n-j-1)*8)).to_u8())}}
+                size+=n
+            }
+        } else if b==39 && i!=plan.pk && (affinity==3 || affinity==0 || affinity==4) {
+            at+=1
+            let start=at
+            while at<end && sql.byte(at)!=39 {at+=1}
+            let n=at-start
+            if at==end || n>57 || size+n>127 {return 0}
+            tag=13+2*n
+            body.copy_from_str(size,sql,start,n)
+            size+=n
+            at+=1
+        } else {return 0}
+        body.set(1+i,tag.to_u8())
+        while at<end && sql.byte(at)==32 {at+=1}
+        if at>=end || sql.byte(at)!=(if i+1==width {41u8} else {44u8}) {return 0}
+        at+=1
+    }
+    pos=at
+    size
+}
+
+// A short single VALUES term needs no retained row cache or page copy.
+// Keep the serial codes and integer prefix in words, and borrow a final
+// quoted string from this call. More fields, conversions, escaped text,
+// multiple terms and page growth keep using the normal staging path.
+fn abiAppendLiteralCell(sql:str,begin:u64,ti:u64,slot:AppendSlot,mut eng:Engine,mut tail:InsertTail) -> bool {
+    let width=eng.db.tables[ti].cols.len()
+    if width>8 || ch(sql,begin)!=40 || tail.pending!=0 || !tail.integers.is_empty() {return false}
+    let pos=begin+1
+    let end=sql.len()
+    let tags:u64=0
+    let bits:u64=0
+    let used:u64=0
+    let text:u64=0
+    let bytes:u64=0
+    let supplied=false
+    let key:i64=0
+    for i in 0..width {
+        while pos<end && sql.byte(pos)==32 {pos+=1}
+        if pos>=end {return false}
+        let b=sql.byte(pos)
+        let col=eng.db.tables[ti].cols[i]
+        let affinity=if same(col.decl,"INTEGER") || same(col.decl,"INT") {1i64}
+            else if same(col.decl,"TEXT") {3i64} else {affinityKind(col.decl)}
+        tags=tags<<8
+        if b==39 && !col.pk && i+1==width && (affinity==3 || affinity==0 || affinity==4) {
+            pos+=1
+            text=pos
+            while pos<end && sql.byte(pos)!=39 {pos+=1}
+            bytes=pos-text
+            if pos>=end || bytes>57 {return false}
+            tags=tags|(13+2*bytes)
+            pos+=1
+        } else {
+            if affinity!=1 && affinity!=0 && affinity!=4 {return false}
+            if b==43 || b==45 {pos+=1}
+            let start=pos
+            let v:i64=0
+            while pos<end {
+                let x=sql.byte(pos)
+                if x<48 || x>57 {break}
+                if pos-start==18 {return false}
+                v=v*10+(x-48).to_i64()
+                pos+=1
+            }
+            if pos==start {return false}
+            if b==45 {v= -v}
+            if col.pk {key=v;supplied=true}
+            else {
+                let tag=integer_tag(v)
+                tags=tags|tag
+                let n=if tag<=4 {tag} else if tag>=8 {0u64} else {serial_width(tag)}
+                if used+n>8 {return false}
+                if n==8 {bits=v.to_u64()}
+                else if n!=0 {bits=(bits<<(8*n))|(v.to_u64()&((1u64<<(8*n))-1))}
+                used+=n
+            }
+        }
+        while pos<end && sql.byte(pos)==32 {pos+=1}
+        if pos>=end || sql.byte(pos)!=(if i+1==width {41u8} else {44u8}) {return false}
+        pos+=1
+    }
+    let lines:u64=0
+    bulkSpace(sql,mut pos,mut lines)
+    if !literalEnd(sql,pos,true) {return false}
+    if !supplied {
+        if slot.high==std.i64.MAX {return false}
+        key=slot.high+1
+    }
+    let size=width+1+used+bytes
+    if (slot.count!=0 && key<=slot.high) || size+20+slot.count*2>slot.top {return false}
+    let id=key.to_u64()
+    let n=if id<128 {1u64} else if id<16384 {2u64} else {var_size(id)}
+    let top=slot.top-(1+n+size)
+    let cell=slot.start+top
+    let base=cell+1+n
+    // The full statement and record bounds have passed. Every byte of
+    // the cell is written, including the zero tag of a rowid alias.
+    if n==1 {eng.data.put_u16_be(cell,((size<<8)|id).to_u16())}
+    else {
+        eng.data.set(cell,size.to_u8())
+        putSizedVar(mut eng.data,cell+1,id,n)
+    }
+    eng.data.set(base,(width+1).to_u8())
+    if width+used<=8 && size>=9 {
+        let codes=tags<<(8*(8-width))
+        eng.data.put_u64_be(base+1,codes|(bits<<(8*(8-width-used))))
+    } else {
+        for j in 0..width {eng.data.set(base+1+j,(tags>>(8*(width-1-j))).to_u8())}
+        for j in 0..used {eng.data.set(base+1+width+j,(bits>>(8*(used-1-j))).to_u8())}
+    }
+    if bytes!=0 {eng.data.copy_from_str(base+1+width+used,sql,text,bytes)}
+    tail.slot=slot.clone()
+    tail.tableId=ti
+    tail.first=slot.start
+    tail.offset=slot.count
+    tail.next=0
+    tail.dense=true
+    tail.handle=0
+    tail.packedWidth=0
+    abiPublishCell(mut eng,mut tail,top,key,false)
+}
+
+// Stage an ordered literal VALUES list in a private right-edge image.
+// Nothing is published until the final token and all page splits pass.
+// Compact records can share the same lazy row cache as prepared appends.
+fn abiAppendLiterals(sql:str,mut eng:Engine,mut tail:InsertTail) -> bool fails {Problem} {
+    if !eng.memoryOnly || eng.db.encoding!=1 || !eng.db.freepages.is_empty() || eng.displayChanges ||
+       eng.outputMount!=0 || !boundMain(eng) || eng.db.pages<2 || eng.db.pages.to_i64()>eng.state.settings.maxPages {return false}
+    let width=eng.db.pageSize
+    if eng.db.pages*width!=eng.data.len() {return false}
+    let pos:u64=0
+    let lines:u64=0
+    if !literalKeyword(sql,mut pos,"INSERT") {return false}
+    bulkSpace(sql,mut pos,mut lines)
+    if !literalKeyword(sql,mut pos,"INTO") {return false}
+    bulkSpace(sql,mut pos,mut lines)
+    let name=literalWord(sql,mut pos)
+    if name.is_empty() {return false}
+    let ti=tableIndex(eng.db,name)
+    if ti>=eng.db.tables.len() {return false}
+    if name.len()>=2 {
+        let target=upper(name)
+        if target.starts_with("SQLITE_") || bareInsertForbidden(target) {return false}
+    }
+    bulkSpace(sql,mut pos,mut lines)
+    if !literalKeyword(sql,mut pos,"VALUES") {return false}
+    bulkSpace(sql,mut pos,mut lines)
+    let t=eng.db.tables[ti]
+    if t.strict || !boundAppendable(t,eng) || t.cols.is_empty() || t.cols.len()>=127 {return false}
+    let place=appendSlot(eng.data.view_of(),width,t.root) ?? .None
+    let slot=place ?? {return false}
+    if slot.fragmented || (slot.count==0)!=t.rows.is_empty() {return false}
+    // An obvious tuple separator can bypass the speculative one-row
+    // parser. A match in a quoted value simply uses the full list path.
+    if sql.len()-pos<=128 && !sql.contains("),") && abiAppendLiteralCell(sql,pos,ti,slot,mut eng,mut tail) {return true}
+    abiStageLiteralList(sql,pos,ti,move slot,mut eng,mut tail)?
+}
+
+fn abiStageLiteralList(sql:str,begin:u64,ti:u64,move entry:AppendSlot,mut eng:Engine,mut tail:InsertTail) -> bool fails {Problem} {
+    let pos=begin
+    let lines:u64=0
+    let width=eng.db.pageSize
+    let slot=move entry
+    let t=eng.db.tables[ti]
+    let plan=BoundPlan {ti,root:t.root,affinities:Vec.with_capacity<i64>(t.cols.len())}
+    literalTypes(t,mut plan)
+    let next=InsertTail {tableId:ti,first:slot.start,offset:slot.count}
+    // Keep typed integers in contiguous columns for subsequent reads.
+    // The page remains authoritative for mixed and text storage.
+    // A compact VALUES run already fits in a couple of cache lines.
+    // Read it from the leaf rather than allocating per-column caches.
+    if sql.len()-pos>128 {
+        let capacity=std.num.min(4096u64,sql.len()/(2+4*t.cols.len()))
+        next.integers=Vec.with_capacity<InsertIntegers>(plan.affinities.len())
+        for i in 0..plan.affinities.len() {
+            if plan.affinities[i]==1 {next.integers.push(InsertIntegers {values:Vec.with_capacity<i64>(capacity)})}
+            else {next.integers.push(InsertIntegers {})}
+        }
+    }
+    let first=slot.start
+    let pages=eng.db.pages
+    let data=std.bytes.Bytes.new()
+    let body=std.bytes.Bytes.zeroed(127)
+    // A compact list can stage only the two ranges that change on a
+    // leaf, leaving the untouched middle and any older cells in place.
+    let oldTop=slot.top
+    let spool:u64=0
+    loop (item:u64=0) {
+        let key:i64=0
+        if plan.pk==std.u64.MAX {
+            if slot.high==std.i64.MAX {return false}
+            key=slot.high+1
+        }
+        let size=abiAppendLiteralRow(sql,mut pos,plan,mut body,mut key,mut next.integers)
+        if size==0 || (slot.count!=0 && key<=slot.high) {return false}
+        if item==0 {next.firstKey=key;next.dense=true}
+        else if key!=slot.high+1 {next.dense=false}
+        bulkSpace(sql,mut pos,mut lines)
+        let more=ch(sql,pos)==44
+        if item==0 {
+            // A lone tuple must fit without growing the tree, even for a
+            // nine-byte rowid. Leave split and transaction failure handling
+            // to the normal path when space is tight.
+            if !more {
+                // Commit directly to this leaf only after validating the full
+                // input. Before this point the fallback needs the original
+                // page, including every unused byte. No allocation, parse
+                // failure or tree growth can intervene after the first store.
+                if size+20+slot.count*2>slot.top || !literalEnd(sql,pos,true) {return false}
+                let id=key.to_u64()
+                let n=if id<128 {1u64} else if id<16384 {2u64} else {var_size(id)}
+                let top=slot.top-(1+n+size)
+                let cell=first+top
+                if n==1 {eng.data.put_u16_be(cell,((size<<8)|id).to_u16())}
+                else {
+                    eng.data.set(cell,size.to_u8())
+                    putSizedVar(mut eng.data,cell+1,id,n)
+                }
+                eng.data.copy_from_slice(cell+1+n,body,0,size)
+                next.slot=slot
+                tail=next
+                return abiPublishCell(mut eng,mut tail,top,key,false)
+            }
+            if sql.len()-pos<=128 && oldTop>=8+slot.count*2+512 {
+                spool=512
+                data=std.bytes.Bytes.zeroed(spool)
+            } else {
+                data=std.bytes.Bytes.with_capacity(width)
+                data.push_bytes(eng.data.view_range(first,first+width))
+                slot.start=0
+            }
+        }
+        let id=key.to_u64()
+        let n=if id<128 {1u64} else if id<16384 {2u64} else {var_size(id)}
+        if spool!=0 {
+            let span=size+n+1
+            if oldTop-slot.top+span+(item+1)*2>spool {return false}
+            slot.top-=span
+            let cell=spool-(oldTop-slot.top)
+            if n==1 {data.put_u16_be(cell,((size<<8)|id).to_u16())}
+            else {
+                data.set(cell,size.to_u8())
+                putSizedVar(mut data,cell+1,id,n)
+            }
+            data.copy_from_slice(cell+1+n,body,0,size)
+            data.put_u16_be(item*2,slot.top.to_u16())
+            slot.count+=1
+            slot.high=key
+            next.pending+=1
+            if !more {break}
+            pos+=1
+            bulkSpace(sql,mut pos,mut lines)
+            continue(item+1)
+        }
+        if size+n+11+slot.count*2>slot.top {
+            // A multi-row insert rolls back this statement on SQLITE_FULL.
+            // Report the attempted rowid, but only after checking that the
+            // entire SQL input compiles as one literal list. Earlier writes
+            // in the outer transaction and its change total survive.
+            let pageStart=if data.len()==width {first} else {slot.start}
+            let extra=if pageStart==(plan.root-1)*width {2u64} else {1u64}
+            if (pages+extra).to_i64()>eng.state.settings.maxPages {
+                let unused=Row {id:0,cells:[]}
+                while ch(sql,pos)==44 {
+                    pos+=1
+                    bulkSpace(sql,mut pos,mut lines)
+                    if literalTuple(sql,mut pos,mut lines,mut unused,false)!=plan.affinities.len() {return false}
+                    bulkSpace(sql,mut pos,mut lines)
+                }
+                if !literalEnd(sql,pos,true) {return false}
+                eng.state.changes=0
+                eng.state.last=key
+                fail Problem {code:13,message:"database or disk is full",runtime:true}
+            }
+            // The private rightmost leaf needs a header only when
+            // another leaf takes over, or when the batch is published.
+            data.put_u32_be(slot.start+3,((slot.count<<16)|slot.top).to_u32())
+            if !growBatch(eng,first,plan.root,mut slot,mut pages,mut data) {return false}
+            slot.start=data.len()-width
+            slot.count=0
+            slot.top=width
+            if next.next==0 {
+                if first==(plan.root-1)*width {next.first=data.len()-2*width}
+                next.next=slot.start
+            }
+        }
+        let top=slot.top-(1+n+size)
+        let cell=slot.start+top
+        if n==1 {data.put_u16_be(cell,((size<<8)|id).to_u16())}
+        else {
+            data.set(cell,size.to_u8())
+            putSizedVar(mut data,cell+1,id,n)
+        }
+        data.copy_from_slice(cell+1+n,body,0,size)
+        data.put_u16_be(slot.start+8+slot.count*2,top.to_u16())
+        slot.count+=1
+        slot.high=key
+        slot.top=top
+        next.pending+=1
+        if !more {
+            data.put_u32_be(slot.start+3,((slot.count<<16)|top).to_u32())
+            break
+        }
+        pos+=1
+        bulkSpace(sql,mut pos,mut lines)
+        continue(item+1)
+    }
+    if !literalEnd(sql,pos,true) {return false}
+    if spool!=0 {
+        let span=oldTop-slot.top
+        eng.data.copy_from_slice(first+slot.top,data,spool-span,span)
+        eng.data.copy_from_slice(first+8+next.offset*2,data,0,next.pending*2)
+        eng.data.put_u32_be(first+3,((slot.count<<16)|slot.top).to_u32())
+    } else if data.len()==width {
+        eng.data.copy_from_slice(first,data,0,width)
+        slot.start=first
+    } else {
+        eng.data=data
+        eng.db.pages=pages
+    }
+    next.slot=slot
+    tail=next
+    if !eng.tx || !eng.dirty {eng.db.changes=(eng.db.changes+1)%4294967296}
+    eng.db.memoryJournal=true
+    eng.db.clearMode=eng.state.settings.secure
+    eng.state.last=tail.slot.high
+    finishAppend(mut eng)
+    eng.state.changes=tail.pending.to_i64()
+    eng.state.total+=eng.state.changes-1
+    true
+}
+
+fn abiDispatch(ctx:u64,mut d:Driver,mut f:CallFrame,bytes:[u8]) needs {Native} fails {Problem} {
+    d.db.set_now_ms(f.now)
+    // A validated ordered batch changes only the leaf tree and page
+    // count. A pristine two-page database can use its implicit journal
+    // exactly like a run of prepared appends. Other transactions capture
+    // their rollback image before publishing any literal rows.
+    if f.action==15 && !d.implicit && bytes.len()>0 && (bytes[0]==73 || bytes[0]==105) {
+        for entry in d.active {if entry.pending>=0 || entry.forced {return}}
+        if d.tail.pending!=0 {abiReadRows(mut d)?}
+        if d.deferredImage && !d.emptyRoot {abiSnapshot(mut d)}
+        let sql=std.text.from_utf8_slice(bytes) ?? {return}
+        if abiAppendLiterals(sql,mut d.db.engine,mut d.tail)? {
+            if !d.deferredImage {d.emptyRoot=false}
+            f.used=1
+            abiOK(mut d,mut f)
+            return
+        }
+    }
+    // After direct first-table creation the empty leaf is known exactly.
+    // Only prepare and bare BEGIN may preserve that fact. A direct append
+    // inside a deferred transaction can use it for an implicit journal.
+    // Materialize the rollback image before any other operation.
+    if d.deferredImage {
+        if f.action==15 && (bytes.len()==6 || bytes.len()==3) {
+            if abiKeyword(bytes,"commit") || abiKeyword(bytes,"end") {
+                f.used=1
+                finishTx(mut d.db.engine,false)?
+                d.deferredImage=false
+                d.emptyRoot=false
+                abiOK(mut d,mut f)
+                return
+            }
+        }
+        abiSnapshot(mut d)
+    }
+    if f.action!=1 && !(f.action==15 && abiKeyword(bytes,"begin")) {d.emptyRoot=false}
+    if d.tail.pending!=0 && f.action==1 && !(bytes.len()>6 && (bytes[0]==83 || bytes[0]==115)) {abiReadRows(mut d)?}
+    if f.action==1 {abiPrepare(ctx,mut d,mut f,bytes)?;return}
+    if f.action==15 {
+        // Callback-free exec may skip a statement handle only if the
+        // complete input and connection state rule out a result stream.
+        for entry in d.active {if entry.pending>=0 || entry.forced {return}}
+        if abiKeyword(bytes,"begin") {
+            f.used=1
+            let delay=d.db.engine.memoryOnly && !d.db.engine.db.wal && !d.implicit &&
+                !d.db.engine.state.fk && d.db.engine.db.autoVac==0
+            openTx(mut d.db.engine,delay)?
+            d.deferredImage=delay
+            if !delay {d.emptyRoot=false}
+            abiOK(mut d,mut f)
+            return
+        }
+        let roll=abiKeyword(bytes,"rollback")
+        if roll || abiKeyword(bytes,"commit") || abiKeyword(bytes,"end") {
+            f.used=1
+            if roll {abiReadRows(mut d)?}
+            finishTx(mut d.db.engine,roll)?
+            abiOK(mut d,mut f)
+            return
+        }
+        if d.tail.pending!=0 {abiReadRows(mut d)?}
+        let sql=std.text.from_utf8_slice(bytes) ?? {return}
+        if ch(sql,0)==73 || ch(sql,0)==105 {
+            let end:u64=0
+            let row:u64=1
+            appendLiteralPrefix(sql,mut end,mut row,mut d.db.engine,true)
+            if end!=0 {
+                f.used=1
+                abiOK(mut d,mut f)
+            }
+            return
+        }
+        if (ch(sql,0)==67 || ch(sql,0)==99) && d.active.is_empty() && !d.implicit && abiPlainTable(sql,mut d.db.engine) {
+            d.emptyRoot=true
+            f.used=1
+            abiOK(mut d,mut f)
+            return
+        }
+        let pos:u64=0
+        let line:u64=1
+        let c=scan(sql,mut pos,mut line)
+        if pos<sql.len() {return}
+        if peek(c)=="CREATE" && d.active.is_empty() && !d.implicit && (abiFirstTable(mut c,mut d.db.engine) ?? false) {
+            d.emptyRoot=true
+            f.used=1
+            abiOK(mut d,mut f)
+            return
+        }
+        let op=peek(c)
+        if op!="BEGIN" && op!="END" && op!="COMMIT" && op!="ROLLBACK" && op!="SAVEPOINT" && op!="RELEASE" {return}
+        f.used=1
+        let _=transactions(mut c,mut d.db.engine)?
+        abiOK(mut d,mut f)
+        return
+    }
+    if f.action==8 {
+        if !bytes.is_empty() && !same(std.text.from_utf8_lossy(bytes),"main") {f.used= -1;return}
+        let image=d.db.engine.data.view_of()
+        f.used=image.len().to_i64()
+        Native.send(ctx,7,0,0,0,0.0,image)
+        return
+    }
+    if f.action==9 {d.db.engine.state.last=f.arg;return}
+    if f.action==10 {d.extended=f.arg!=0;return}
+    if f.action==11 {fail Problem {message:"unable to close due to unfinalized statements or unfinished backups",code:5}}
+    if f.action==12 {fail Problem {message:"query aborted",code:4}}
+    if f.action==14 {fail Problem {message:"bad parameter or other API misuse",code:21}}
+    if f.action==13 {fail Problem {message:"unable to open database file",code:14}}
+    abiStatement(ctx,mut d,mut f,bytes)?
+}
+
+// Some schema operations expire retained plans before their next step.
+// A valid append then recompiles directly. Otherwise a changed schema
+// cookie is discovered only at step time, leaving a transient diagnostic
+// even when the ordinary planner successfully executes the new statement.
+fn abiExpireAppends(mut d:Driver,idx:u64,op:str,before:u64,tempBefore:u64) {
+    if d.active.len()<2 {return}
+    let eager=op=="ANALYZE" || op=="VACUUM" || (op=="ALTER" && before!=d.db.engine.db.cookie)
+    if op=="CREATE" {
+        let c=d.active[idx].st.source
+        if c.ts.len()<3 {return}
+        let kind=c.ts[1].key
+        eager=kind=="TEMP" || kind=="TEMPORARY" ||
+            (d.db.engine.db.cookie!=before && (kind=="INDEX" || (kind=="UNIQUE" && c.ts[2].key=="INDEX")))
+    }
+    if op=="PRAGMA" {
+        let c=d.active[idx].st.source
+        let at=if c.ts.len()>3 && c.ts[2].key=="." {3u64} else {1u64}
+        if at+1>=c.ts.len() || (c.ts[at+1].key!="=" && c.ts[at+1].key!="(") {return}
+        let k=c.ts[at].key
+        // A manual cookie edit leaves the loaded schema out of date. The
+        // next statement using that schema reloads it and expires peers.
+        if k=="SCHEMA_VERSION" && before!=d.db.engine.db.cookie {
+            for other in mut d.active {
+                if other.appendCookie!=std.u64.MAX {other.forced=other.appendCookie!=d.db.engine.db.cookie}
+            }
+            return
+        }
+        // Boolean connection options expire existing bytecode even when
+        // the assigned value matches the old value. Read-only queries do not.
+        eager=k=="FOREIGN_KEYS" || k=="QUERY_ONLY" || k=="AUTOMATIC_INDEX" ||
+            k=="EMPTY_RESULT_CALLBACKS" || k=="WRITABLE_SCHEMA" || k=="DEFER_FOREIGN_KEYS" ||
+            k=="IGNORE_CHECK_CONSTRAINTS" || k=="RECURSIVE_TRIGGERS" || k=="COUNT_CHANGES" ||
+            k=="REVERSE_UNORDERED_SELECTS" || k=="SHORT_COLUMN_NAMES" || k=="FULL_COLUMN_NAMES" ||
+            k=="LEGACY_ALTER_TABLE" || k=="TRUSTED_SCHEMA" || k=="READ_UNCOMMITTED" ||
+            k=="FULLFSYNC" || k=="CHECKPOINT_FULLFSYNC" || k=="CELL_SIZE_CHECK" || k=="CASE_SENSITIVE_LIKE"
+    }
+    let access=op=="CREATE" || op=="DROP" || op=="INSERT" || op=="UPDATE" || op=="DELETE" || op=="REPLACE"
+    if op=="SELECT" {
+        for t in d.active[idx].st.source.ts {if t.key=="FROM" {access=true;break}}
+    }
+    let tempChanged= !d.db.engine.aux.is_empty() && d.db.engine.aux[0].db.cookie!=tempBefore
+    if !eager && !access && !tempChanged {return}
+    for other in mut d.active {
+        // A temporary table can mask a main source or expose it again on
+        // DROP. Re-resolve the dependency without discarding an existing
+        // main-cookie change unrelated to the temporary object.
+        if tempChanged && other.st.source.ts[0].key=="SELECT" {
+            let current=abiReadCookie(other.st,d.db.engine)
+            if (other.appendCookie==std.u64.MAX)!=(current==std.u64.MAX) {
+                other.appendCookie=current
+                other.expired=false
+                other.forced=false
+            }
+        }
+        if other.appendCookie!=std.u64.MAX && (eager || other.forced) {other.expired=true;other.forced=false}
+    }
+}
+
+// Keep statement execution and its temporary state out of connection
+// setup, parsing and transaction control.
+fn abiStatement(ctx:u64,mut d:Driver,mut f:CallFrame,bytes:[u8]) needs {Native} fails {Problem} {
+    let idx=d.active.len()
+    for i in 0..d.active.len() {if d.active[i].handle==f.handle {idx=i;break}}
+    if idx==d.active.len() {fail Problem {message:"bad parameter or other API misuse",code:21}}
+    if f.params!=0 && (f.action==2 || f.action==7) {
+        abiQueued(ctx,mut d.active[idx].st,f.used,bytes)?
+    }
+    if f.action==2 {
+        if d.tail.pending!=0 {
+            // A successful fast fold bypasses the schema-change diagnostic.
+            // Revalidate retained statements before consuming a new suffix.
+            let cookie=d.active[idx].appendCookie
+            if !d.diagnostic && !d.active[idx].expired && (cookie==std.u64.MAX || cookie==d.db.engine.db.cookie) &&
+               d.active[idx].pending<0 && !d.active[idx].finished && d.active[idx].error.message.is_empty() {
+                let v=try {abiSuffixAggregate(d.db.engine,d.tail,d.active[idx].st)?} catch {_=>.None}
+                if v is .Some(value) {
+                    abiNames(ctx,d.active[idx].st,mut f)?
+                    // Return the single integer or NULL in the frame. The
+                    // caller uses the existing lazy integer formatter.
+                    f.slot=value.storage_class()
+                    f.arg=value.num
+                    f.number=value.num.to_f64()
+                    abiOK(mut d,mut f)
+                    f.rc=100
+                    f.kind=2
+                    return
+                }
+            }
+            abiReadRows(mut d)?
+        }
+        // A successful bound INSERT produces no rows, metadata or pending
+        // changes. The host can complete and reset this statement locally.
+        // On any miss, retain normal error and schema reprepare behavior.
+        if !d.diagnostic && !d.active[idx].expired && d.active[idx].st.compiled.kind==3 && !d.active[idx].st.started && !d.active[idx].finished &&
+            d.active[idx].pending<0 && d.active[idx].error.message.is_empty() && d.active[idx].st.meta.names.is_empty() {
+            d.db.engine.state.encoding=d.db.engine.db.encoding
+            let hit=try {stepBound(mut d.active[idx].st,mut d.db.engine)?} catch {_=>false}
+            if hit {
+                abiOK(mut d,mut f)
+                f.rc=101
+                f.kind=1
+                return
+            }
+        }
+        let op=d.active[idx].st.source.ts[0].key.clone()
+        if op=="COMMIT" || op=="END" || op=="RELEASE" || op=="SAVEPOINT" {
+            for st in d.active {
+                if st.pending>=0 {
+                    let what=if op=="RELEASE" {"release savepoint"} else if op=="SAVEPOINT" {"open savepoint"} else {"commit transaction"}
+                    let reason=Problem {message:"cannot $what - SQL statements in progress",code:5}
+                    d.active[idx].error=reason.clone()
+                    fail reason
+                }
+            }
+        }
+        d.active[idx].error=Problem {message:""}
+        if !d.implicit && !d.db.engine.tx && op!="PRAGMA" && !d.active[idx].st.started &&
+            !d.active[idx].st.is_readonly() && d.active[idx].st.column_count()>0 {
+            d.prior=txImage(d.db.engine.data)
+            d.priorAux=d.db.engine.aux.clone()
+            d.implicit=true
+        }
+        let before=d.db.engine.db.cookie
+        let tempBefore=if d.active.len()>1 && !d.db.engine.aux.is_empty() {d.db.engine.aux[0].db.cookie} else {0u64}
+        // A step following DONE implicitly resets this cursor. Preserve
+        // a schema-change diagnostic through DONE, not through the next
+        // execution, and check its schema again before restarting.
+        let restart=d.active[idx].finished
+        if restart && d.code==101 {d.diagnostic=false}
+        let watching=d.active[idx].appendCookie!=std.u64.MAX && (!d.active[idx].st.started || restart)
+        let stale=watching && !d.active[idx].expired && before!=d.active[idx].appendCookie
+        if watching {
+            d.active[idx].appendCookie=before
+            d.active[idx].expired=false
+            d.active[idx].forced=false
+        }
+        let row=abiStep(ctx,mut d.db,mut d.active[idx],mut f)?
+        if d.active.len()>1 {abiExpireAppends(mut d,idx,op,before,tempBefore)}
+        if stale {
+            // A retained aggregate also carries the schema diagnostic from
+            // SQLITE_ROW through SQLITE_DONE. A reset clears it normally.
+            d.diagnostic=false
+            abiStatus(mut d,mut f,if row {100} else {101},"database schema has changed",-1)
+            d.diagnostic=row
+            return
+        }
+        // Only a proven complete, single-row statement can finish early.
+        // Changes and failures on active RETURNING cursors remain deferred.
+        let kind=d.active[idx].st.compiled.kind
+        if !d.diagnostic && kind!=0 && d.active[idx].pending<0 && d.active[idx].st.result.pending.message.is_empty()
+            && d.active[idx].st.result.rows.len()<=1 {
+            d.active[idx].st.reset()
+            d.active[idx].finished=false
+            abiOK(mut d,mut f)
+            f.kind=1
+            f.rc=if row {100} else {101}
+        } else if row {abiStatus(mut d,mut f,100,"another row available",-1)}
+        else {abiStatus(mut d,mut f,101,"no more rows available",-1)}
+    } else if f.action==3 || f.action==4 {
+        publishChanges(mut d.db,mut d.active[idx])
+        let p=d.active[idx].error.clone()
+        if f.action==4 {let _=d.active.remove(idx) ?? {fail Problem {message:"invalid statement",code:21}}}
+        else {
+            d.active[idx].st.reset()
+            d.active[idx].finished=false
+            d.active[idx].error=Problem {message:""}
+        }
+        if p.message!="" {fail p}
+        // An idle statement has no outstanding status. Reset and finalize
+        // succeed without erasing a prior diagnostic on the connection.
+        if f.arg==0 && d.diagnostic {return}
+        abiOK(mut d,mut f)
+    } else if f.action==5 {
+        if d.active[idx].st.started {fail Problem {message:"bad parameter or other API misuse",code:21}}
+        if f.slot<1 || f.slot>d.active[idx].st.parameter_count().to_i64() {fail Problem {message:"column index out of range",code:25}}
+        let value=if f.kind==1 {intv(f.arg)} else if f.kind==2 {realv(f.number)}
+            else if f.kind==3 {textFromBytes(bytes)} else if f.kind==4 || f.kind==8 {Value.from_blob(bytes)}
+            else if f.kind==6 || f.kind==7 {txt(abiWide(bytes,if f.kind==7 {3u64} else {2u64}))}
+            else {Value {}}
+        d.active[idx].st.bind(f.slot.to_u64(),value)?
+        if f.kind==8 {
+            let at=f.slot.to_u64()-1
+            while d.active[idx].st.zeroes.len()<=at {d.active[idx].st.zeroes.push(-1)}
+            d.active[idx].st.zeroes[at]=f.arg
+        }
+        if f.kind==3 || f.kind==4 || f.kind==6 || f.kind==7 || f.kind==8 {abiOK(mut d,mut f)}
+    } else if f.action==6 {
+        d.active[idx].st.zeroes=[]
+        for v in mut d.active[idx].st.values {v=Value {}}
+    } else if f.action==7 {
+        Native.send(ctx,6,0,0,0,0.0,d.active[idx].st.expanded_sql_bytes())
+    } else {fail Problem {message:"bad parameter or other API misuse",code:21}}
+}
+
+// Runtime-owned boxes keep Blood values alive across ordinary native calls.
+// Only handles cross the API boundary. Move the small vector header on entry.
+@export("bl_create")
+pub fn bl_create() -> u64 {
+    let d=Driver {db:Connection.new()}
+    d.db.engine.memoryOnly=true
+    let owner=Vec.with_capacity<Driver>(1)
+    owner.push(move d)
+    match std.hot.try_box_new_shared_with_key(move owner,DRIVER_KEY) {
+        .Ok(handle)=>handle,
+        .Err(_)=>0,
+    }
+}
+@export("bl_release")
+pub fn bl_release(handle:u64) -> i64 {
+    // Taking alone leaves the owner's slot occupied. Retire the lease
+    // after the connection closes so the runtime can reuse that slot.
+    match std.hot.try_box_ticket<Vec<Driver>>(handle,DRIVER_KEY) {
+        .Claimed(ticket)=>{
+            let (lease,owner)=std.hot.box_open(move ticket)
+            closeSqlRandom(owner[0].db.engine.state.randomSource)
+            std.hot.box_retire(move lease)
+            1
+        },
+        .Busy=>0,
+        .Invalid=>0,
+    }
+}
+@export("bl_invoke")
+pub fn bl_invoke(handle:u64,ctx:u64,mut f:CallFrame,bytes:[u8]) -> i64 {
+    match std.hot.try_box_ticket<Vec<Driver>>(handle,DRIVER_KEY) {
+        .Claimed(ticket)=>{
+            let (lease,owner)=std.hot.box_open(move ticket)
+            owner[0].packedHandle=0
+            if owner[0].tail.pending==0 {owner[0].tail.handle=0}
+            if std.os.target_os()!=3u8 && f.action==1 && owner[0].db.engine.state.randomSource==0 && wantsRandom(bytes) {
+                provide {std.sys.Random.Live} {owner[0].db.engine.state.randomSource=openSqlRandom()}
+            }
+            provide {Native} {abiCall(ctx,mut owner[0],mut f,bytes)}
+            std.hot.box_restore(move lease,move owner)
+            1
+        },
+        .Busy=>0,
+        .Invalid=>0,
+    }
+}
+fn reconcilePending(mut d:Driver) {
+    if d.db.engine.tx {
+        // BEGIN succeeded while a RETURNING cursor was still live.
+        // Transfer ownership of the original journal into the transaction.
+        d.db.engine.snapshot=std.mem.replace(mut d.prior,std.bytes.Bytes.new())
+        d.db.engine.snapshotGaps.clear()
+        d.db.engine.priorAux=std.mem.replace(mut d.priorAux,[])
+        d.db.engine.dirty=true
+    } else {
+        for entry in d.active {if entry.pending>=0 {return}}
+        d.prior=std.bytes.Bytes.new()
+        d.priorAux=[]
+    }
+    d.implicit=false
+}
+
+fn abiCall(ctx:u64,mut d:Driver,mut f:CallFrame,bytes:[u8]) needs {Native} {
+    let prior=d.code
+    try {abiDispatch(ctx,mut d,mut f,bytes)?}
+    catch {p=>{abiStatus(mut d,mut f,p.extended_code(),p.message,p.pos)}}
+    if d.implicit && (f.action==2 || f.action==3 || f.action==4) {reconcilePending(mut d)}
+    f.extended=d.code
+    f.offset=d.offset
+    f.autocommit=if d.db.in_transaction() {0} else {1}
+    f.last=d.db.last_insert_rowid()
+    f.changes=d.db.changes()
+    f.total=d.db.total_changes()
+    if prior!=0 || d.code!=0 {abiText(ctx,0,0,d.message)}
+}
+
+fn abiWide(bytes:[u8],encoding:u64) -> str {
+    let order=encoding
+    let start:u64=0
+    if bytes.len()>=2 {
+        if bytes[0]==255 && bytes[1]==254 {order=2;start=2}
+        else if bytes[0]==254 && bytes[1]==255 {order=3;start=2}
+    }
+    decodeText(bytes[start..bytes.len()-bytes.len()%2],order) ?? "�"
+}
+@export("bl_complete")
+pub fn bl_complete(bytes:[u8],encoding:i64) -> i64 {
+    let sql=if encoding==1 {std.text.from_utf8_lossy(bytes)} else {abiWide(bytes,2)}
+    if sqlComplete(sql) {1} else {0}
+}
+
+// Integer and NULL parameter projections require no database state. All
+// other storage classes run in the full connection. Produce text on demand.
+@repr(C) @derive(Copy)
+pub struct DirectValue {kind:i64=0, integer:i64=0, number:f64=0.0}
+@export("bl_project")
+pub fn bl_project(kind:i64,value:i64,mut out:DirectValue) -> i64 {
+    if kind==1 {out=DirectValue {kind:1,integer:value,number:value.to_f64()};return 1}
+    if kind==5 {out=DirectValue {kind:5};return 1}
+    0
+}
+@export("bl_integer_text")
+pub fn bl_integer_text(value:i64,mut out:[u8]) -> i64 {
+    let v=intv(value).bytes()
+    if v.len()>=out.len() {return -1}
+    for j in 0..v.len() {out[j]=v[j]}
+    out[v.len()]=0
+    v.len().to_i64()
+}
+
+// The native host allocates storage for the returned string. Pass byte
+// counts explicitly so embedded NULs survive a text or blob conversion.
+@export("bl_transcode")
+pub fn bl_transcode(src:[u8],mut dest:[u8],from:i64) -> i64 {
+    let v=if from==1 {encodeText(std.text.from_utf8_lossy(src),2)}
+        else {std.bytes.of_str(abiWide(src,2))}
+    if v.len()>dest.len() {return -1}
+    for i in 0..v.len() {dest[i]=v[i]}
+    v.len().to_i64()
+}

@@ -1,0 +1,61 @@
+namespace bloodlite
+
+test "packed range release matches each intermediate cell deletion" {
+    let c=Connection.new()
+    c.exec("PRAGMA page_size=512")?
+    c.exec("CREATE TABLE t(k INTEGER PRIMARY KEY,x TEXT)")?
+    for k in 1..16 {c.exec("INSERT INTO t VALUES($k,'text $k')")?}
+    for wipe in [false,true] {
+        for first in 0..14 {
+            for stop in first+2..16 {
+                let one=catalogNode(c.engine.data,512,2,wipe)?
+                let direct=one.clone()
+                let selected:Vec<u64> = []
+                for i in first..stop {
+                    selected.push(i)
+                    assert free_cell(mut one.page,mut one.state,first)?
+                }
+                assert removePackedSpan(mut direct,c.engine.db.tables[0],selected,0,selected.len(),false)
+                assert std.bytes.eq(one.page,direct.page)
+            }
+        }
+    }
+}
+
+test "deferred rowids restore on first use and validate packed record tags" {
+    let db=Connection.new()
+    db.exec("PRAGMA page_size=512")?
+    db.exec("CREATE TABLE t(k INTEGER PRIMARY KEY,x TEXT NOT NULL)")?
+    for j in 1..81 {db.exec("INSERT INTO t VALUES($j,'row text $j')")?}
+    let bytes=db.snapshot()
+    let eng=Engine {data:std.bytes.Bytes.new(),snapshot:std.bytes.Bytes.new()}
+    eng.data.push_bytes(bytes)
+    eng.keysOnly=openDeferred("BEGIN",bytes,mut eng.db)?
+    assert eng.keysOnly && eng.db.tables[0].rows[0].cells.is_empty()
+    assert executePart("BEGIN;DELETE FROM t WHERE k<=4;",mut eng)==0
+    assert eng.deferredDeletes.len()==4 && eng.db.tables[0].rows.len()==80
+    assert !std.bytes.eq(eng.data,bytes)
+    assert executePart("ROLLBACK;",mut eng)==0
+    assert eng.deferredDeletes.is_empty() && eng.db.tables[0].rows.len()==80
+    assert std.bytes.eq(eng.data,bytes)
+    assert executePart("BEGIN;DELETE FROM t WHERE k<=4;SELECT count(*) FROM t;",mut eng)==0
+    assert eng.deferredDeletes.is_empty()
+    assert eng.keysOnly && eng.db.tables[0].rows.len()==76
+    assert executePart("ROLLBACK;",mut eng)==0
+    assert eng.keysOnly && eng.db.tables[0].rows.len()==80
+    for row in eng.db.tables[0].rows {assert row.cells.is_empty()}
+    assert executePart("SELECT x FROM t WHERE k=3;",mut eng)==0
+    assert !eng.keysOnly && eng.db.tables[0].rows.len()==80
+    assert std.bytes.eq(eng.data,bytes)
+    assert eng.out.to_str()?=="76\nrow text 3\n"
+    let rejected=Database {tables:[]}
+    let page=be(bytes,512+be(bytes,524,2),4)
+    let base=(page-1)*512
+    let at=base+be(bytes,base+8,2)
+    let _=read_var(bytes,mut at)?
+    let _=read_var(bytes,mut at)?
+    let _=read_var(bytes,mut at)?
+    bytes[at+1]=10
+    assert !(openDeferred("DELETE",bytes,mut rejected) ?? false)
+    assert decode(bytes,mut rejected)!=""
+}

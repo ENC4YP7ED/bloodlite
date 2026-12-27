@@ -1,0 +1,274 @@
+namespace bloodlite
+
+// A schema prefix selects the catalog but is not part of the stored
+// declaration. Leave the cursor immediately after the object token so
+// its original quoting and the rest of the SQL can be preserved.
+fn creationObjectName(mut c:Cursor) -> str fails {Problem} {
+    let pos=c.ts[c.at].start.to_i64()
+    let prefix=ident(mut c)?
+    if !eat(mut c,".") {return prefix}
+    // AS and ON start the next clause and cannot stand in for a missing
+    // object name. Quoted identifiers are still legal here.
+    if c.ts[c.at].tag==1 && (peek(c)=="ON" || peek(c)=="AS" || peek(c)=="SELECT") {fail syntax(c)}
+    let name=ident(mut c)?
+    if !same(prefix,"main") {fail Problem {message:"unknown database $prefix",pos}}
+    name
+}
+
+fn addSchemaObject(mut c:Cursor,mut db:Database,loading:bool) -> bool fails { Problem } {
+    if peek(c)=="INDEX" || peek(c)=="UNIQUE" { return createIndex(mut c,mut db)? }
+    let isView=eat(mut c,"VIEW")
+    if !isView { need(mut c,"TRIGGER")? }
+    let kind=if isView {"view"} else {"trigger"}
+    let quiet=eat(mut c,"IF")
+    if quiet { need(mut c,"NOT")?;need(mut c,"EXISTS")? }
+    let name=creationObjectName(mut c)?
+    let first=c.at-1
+    if upper(name).starts_with("SQLITE_") { fail Problem {message:"object name reserved for internal use: $name"} }
+    if isView && hasObject(db,"index",name) {fail Problem {message:"there is already an index named $name"}}
+    let tableExists=isView && tableIndex(db,name)<db.tables.len()
+    if hasObject(db,kind,name) || tableExists {
+        if quiet { return false }
+        let existing=if tableExists {"table"} else {kind.clone()}
+        fail Problem {message:"$existing $name already exists",pos:c.ts[first].start.to_i64()}
+    }
+    let owner=name.clone()
+    if isView {
+        if peek(c)=="(" { let _=namesIn(mut c)? }
+        need(mut c,"AS")?
+        if peek(c)!="SELECT" && peek(c)!="VALUES" && peek(c)!="WITH" { fail syntax(c) }
+        for j in c.at..c.ts.len() { if c.ts[j].tag==6 { fail Problem {message:"parameters are not allowed in views"} } }
+    } else {
+        let timing=if peek(c)=="AFTER" {"AFTER"} else {"BEFORE"}
+        let instead=eat(mut c,"INSTEAD")
+        if instead {need(mut c,"OF")?} else {let _=eat(mut c,"AFTER") || eat(mut c,"BEFORE")}
+        let update=eat(mut c,"UPDATE")
+        if !update && !eat(mut c,"INSERT") && !eat(mut c,"DELETE") { fail syntax(c) }
+        if update && eat(mut c,"OF") {
+            loop (j:u64=0) { let _=ident(mut c)?; if !eat(mut c,",") {break};continue(j+1) }
+        }
+        need(mut c,"ON")?
+        owner=dbName(mut c)?
+        let view=hasObject(db,"view",owner)
+        if !loading && !view && tableIndex(db,owner)==db.tables.len() { fail Problem {message:"no such table: main.$owner"} }
+        if !loading && !instead && view {fail Problem {message:"cannot create $timing trigger on view: $owner"}}
+        if !loading && instead && !view {fail Problem {message:"cannot create INSTEAD OF trigger on table: $owner"}}
+        if eat(mut c,"FOR") { need(mut c,"EACH")?;need(mut c,"ROW")? }
+        if eat(mut c,"WHEN") { while !done(c) && peek(c)!="BEGIN" { c.at+=1 } }
+        need(mut c,"BEGIN")?
+        if c.ts.len()<c.at+4 || c.ts[c.ts.len()-2].key!="END" || c.ts[c.ts.len()-3].key!=";" { fail Problem {message:"incomplete input"} }
+        for j in c.at..c.ts.len() { if c.ts[j].tag==6 { fail Problem {message:"trigger cannot use variables"} } }
+    }
+    let body=sliceSql(c,first,c.ts.len()-1)
+    let def="CREATE ${upper(kind)} $body"
+    let seq=nextSeq(db)
+    db.objects.push(SchemaObject {kind,name,tbl:owner,seq,sql:def})
+    c.at=c.ts.len()-1
+    true
+}
+
+pub fn schemaObject(kind:str,sql:str,mut db:Database) -> str {
+    let c=cursorOf(sql)
+    c.replaySchema=true
+    try {
+        need(mut c,"CREATE")?
+        if !same(peek(c),kind) && !(kind=="index" && peek(c)=="UNIQUE") { fail Problem {message:"schema type mismatch"} }
+        let _=addSchemaObject(mut c,mut db,true)?
+        ""
+    } catch { Problem {message,..} => message }
+}
+
+fn dropObject(mut c:Cursor,mut db:Database) -> bool fails { Problem } {
+    let k=std.text.ascii_lower_str(ident(mut c)?)
+    if k!="table" && k!="index" && k!="view" && k!="trigger" { fail syntax(c) }
+    let quiet=eat(mut c,"IF")
+    if quiet { need(mut c,"EXISTS")? }
+    let name=dbName(mut c)?
+    finish(c)?
+    if k=="table" {
+        let i=tableIndex(db,name)
+        if i<db.tables.len() {
+            if same(name,"sqlite_sequence") { fail Problem {message:"table sqlite_sequence may not be dropped"} }
+            let t=db.tables.remove(i) ?? Table {name:"",sql:"",cols:[],rows:[]}
+            let objects:Vec<SchemaObject> = []
+            let roots:Vec<u64> = [t.root]
+            for obj in db.objects {
+                if same(obj.tbl,name) && obj.kind!="view" { if obj.root>0 { roots.push(obj.root) } }
+                else { objects.push(obj.clone()) }
+            }
+            db.objects=objects
+            roots.sort_by {a,b => b.cmp(a)}
+            for root in roots { db.freepages.push(root) }
+            discardStatistics(mut db,name,false)
+            let seq=tableIndex(db,"sqlite_sequence")
+            if seq<db.tables.len() {
+                let kept:Vec<Row> = []
+                for r in db.tables[seq].rows {
+                    if r.cells.is_empty() || !same(r.cells[0].text,name) { kept.push(r.clone()) }
+                }
+                db.tables[seq].rows=kept
+            }
+            return true
+        }
+    } else {
+        for j in 0..db.objects.len() {
+            if db.objects[j].kind==k && same(db.objects[j].name,name) {
+                if db.objects[j].sql=="" { fail Problem {message:"index associated with UNIQUE or PRIMARY KEY constraint cannot be dropped"} }
+                let obj=db.objects.remove(j) ?? SchemaObject {kind:"",name:"",tbl:"",sql:""}
+                if obj.root>0 { db.freepages.push(obj.root) }
+                if k=="index" {discardStatistics(mut db,name,true)}
+                return true
+            }
+        }
+    }
+    if quiet { return false }
+    fail Problem {message:"no such $k: $name"}
+}
+
+// Materialized query results live only in the current query's scratch catalog.
+fn materialized(n:str,names:Vec<str>,rs:ResultSet) -> Table fails { Problem } {
+    if names.len()>0 && names.len()!=rs.names.len() { fail Problem {message:"table $n has ${rs.names.len()} values for ${names.len()} columns"} }
+    let t=Table {name:n.clone(),sql:"",cols:[],rows:[]}
+    for i in 0..rs.names.len() {
+        let base=if names.is_empty() { rs.names[i].clone() } else { names[i].clone() }
+        let name=base.clone()
+        let suffix:u64=1
+        while colIndex(t,name)<t.cols.len() { name="$base:$suffix";suffix+=1 }
+        let decl=if i<rs.declarations.len() {rs.declarations[i].clone()} else {""}
+        let collate=if i<rs.collations.len() {rs.collations[i].clone()} else {""}
+        t.cols.push(Column {name,decl,collate,required:false,pk:false})
+    }
+    for i in 0..rs.rows.len() { t.rows.push(Row {id:i.to_i64()+1,cells:rs.rows[i].cells.clone()}) }
+    t
+}
+fn addBinding(mut db:Database,t:Table) {
+    let ix=tableIndex(db,t.name)
+    if ix==db.tables.len() { db.tables.push(t.clone()) } else { db.tables[ix]=t.clone() }
+}
+fn readWith(mut c:Cursor,mut scratch:Database,s:Session,depth:u64) fails { Problem } {
+        let rec=eat(mut c,"RECURSIVE")
+        loop (j:u64=0) {
+            let name=ident(mut c)?
+            let names=if peek(c)=="(" {namesIn(mut c)?} else {Vec.new<str>()}
+            need(mut c,"AS")?
+            let _=eat(mut c,"NOT")
+            let _=eat(mut c,"MATERIALIZED")
+            need(mut c,"(")?
+            let close=qClose(c,c.at-1)?
+            let sub=qSlice(c,c.at,close)
+            c.at=close+1
+            let split=sub.ts.len()
+            if rec {
+                let level:i64=0
+                for a in 0..sub.ts.len() {
+                    let k=sub.ts[a].key
+                    if k=="(" {level+=1}
+                    if k==")" {level-=1}
+                    if level==0 && k=="UNION" && a+1<sub.ts.len() { split=a;break }
+                }
+            }
+            if split<sub.ts.len() {
+                let seed=qSlice(sub,0,split)
+                let distinct=sub.ts[split+1].key!="ALL"
+                let term=qSlice(sub,split+if distinct {1u64} else {2u64},sub.ts.len()-1)
+                let acc=runQuery(mut seed,scratch,s,depth+1)?
+                let queue=acc.clone()
+                let seen=Map.new<str,bool>()
+                if distinct {for r in acc.rows {seen.insert(qSetKey(r,acc.collations),true)}}
+                let rounds:u64=0
+                while !queue.rows.is_empty() {
+                    if rounds>=10000 || acc.rows.len()>100000 { fail Problem {message:"recursive query limit exceeded",runtime:true} }
+                    addBinding(mut scratch,materialized(name,names,queue)?)
+                    let step=term.clone()
+                    queue=runQuery(mut step,scratch,s,depth+1)?
+                    if queue.names.len()!=acc.names.len() { fail Problem {message:"SELECTs to the left and right of UNION ALL do not have the same number of result columns"} }
+                    if distinct {
+                        let fresh:Vec<Row> = []
+                        for row in queue.rows {
+                            let key=qSetKey(row,acc.collations)
+                            if seen.get(key) ?? false {continue}
+                            seen.insert(key,true)
+                            fresh.push(row.clone())
+                        }
+                        queue.rows=fresh
+                    }
+                    for row in queue.rows { acc.rows.push(row.clone()) }
+                    rounds+=1
+                }
+                addBinding(mut scratch,materialized(name,names,acc)?)
+            } else {
+                let rs=runQuery(mut sub,scratch,s,depth+1)?
+                addBinding(mut scratch,materialized(name,names,rs)?)
+            }
+            if !eat(mut c,",") { break }
+            continue(j+1)
+        }
+}
+// Only a comma in a FROM list introduces another relation. Do not
+// expand unused views when their name is also a projection or argument.
+fn viewSource(c:Cursor,i:u64,name:str) -> bool {
+    let k=c.ts[i].key
+    if k!="JOIN" && k!="FROM" && k!="," {return false}
+    if k=="FROM" && i>0 && c.ts[i-1].key=="DISTINCT" {return false}
+    let pos=i+1
+    if pos+2<c.ts.len() && same(c.ts[pos].value,"main") && c.ts[pos+1].key=="." {pos+=2}
+    if pos>=c.ts.len() || !same(c.ts[pos].value,name) {return false}
+    if k!="," {return true}
+    let depth:u64=0
+    let j=i
+    while j>c.at {
+        j-=1
+        let prev=c.ts[j].key
+        if prev==")" {depth+=1;continue}
+        if prev=="(" {
+            if depth==0 {return false}
+            depth-=1
+            continue
+        }
+        if depth!=0 {continue}
+        if prev=="FROM" || prev=="JOIN" {return true}
+        if prev=="SELECT" || prev=="WHERE" || prev=="BY" || prev=="HAVING" || prev=="LIMIT" {return false}
+    }
+    false
+}
+fn runQuery(mut c:Cursor,db:Database,s:Session,depth:u64) -> ResultSet fails { Problem } {
+    if depth>20 { fail Problem {message:"circular view or CTE definition"} }
+    if eat(mut c,"WITH") {
+        let scratch=db.clone()
+        readWith(mut c,mut scratch,s,depth)?
+        return runQuery(mut c,scratch,s,depth+1)?
+    }
+    for oi in 0..db.objects.len() {
+        let o=db.objects[oi]
+        if o.kind!="view" || tableIndex(db,o.name)!=db.tables.len() { continue }
+        for i in c.at..c.ts.len() {
+            if viewSource(c,i,o.name) {
+                if o.active {fail Problem {message:"view ${o.name} is circularly defined"}}
+                let q=cursorOf(o.sql)
+                need(mut q,"CREATE")?;need(mut q,"VIEW")?
+                let _=dbName(mut q)?
+                let names=if peek(q)=="(" {namesIn(mut q)?} else { Vec.new<str>() }
+                need(mut q,"AS")?
+                for k in q.at..q.ts.len()-1 {
+                    if (((hostScalarName(q.ts[k]) || expireToken(q.ts[k]) || tryEvalName(q.ts[k]) || promptToken(q.ts[k]) || shellPrintToken(q.ts[k]) || statementRandomToken(q.ts[k])) && !s.settings.trusted) || hostReadToken(q.ts[k]) || q.ts[k].key=="SHA1_QUERY" || q.ts[k].key=="SHA3_QUERY") && q.ts[k+1].key=="(" {
+                        let func=std.text.ascii_lower_str(q.ts[k].value)
+                        fail Problem {message:"unsafe use of $func()"}
+                    }
+                }
+                let scratch=db.clone()
+                scratch.objects[oi].active=true
+                let rs=runQuery(mut q,scratch,s,depth+1)?
+                scratch.objects[oi].active=false
+                addBinding(mut scratch,materialized(o.name,names,rs)?)
+                return runQuery(mut c,scratch,s,depth+1)?
+            }
+        }
+    }
+    if s.schemaSource==0 && needsSchemaLookup(c) {
+        let local=s
+        local.schemaSource=describeLookup(c,db,s)
+        defer closeLookup(local.schemaSource)
+        return selectSql(mut c,db,local)?
+    }
+    selectSql(mut c,db,s)?
+}

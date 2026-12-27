@@ -1,0 +1,22 @@
+namespace bloodlite
+
+test "ANALYZE estimates prefixes and discounts near-unique keys" {
+    let eng=Engine {data:std.bytes.Bytes.new(),snapshot:std.bytes.Bytes.new()}
+    let sql="CREATE TABLE a(k INTEGER,v INTEGER); CREATE INDEX av ON a(k,v); INSERT INTO a VALUES(0,0),(0,1),(0,2),(0,3),(0,4),(1,0),(1,1),(1,2),(1,3),(1,4),(1,4); ANALYZE; SELECT stat FROM sqlite_stat1; PRAGMA analysis_limit=2; ANALYZE; SELECT stat FROM sqlite_stat1;"
+    assert runScript(sql,mut eng)==0
+    assert eng.out.to_str()?=="11 6 1\n2\n11 3 1\n"
+}
+
+test "statistics refresh changes index choice in both the plan and execution" {
+    let eng=Engine {data:std.bytes.Bytes.new(),snapshot:std.bytes.Bytes.new()}
+    let sql="CREATE TABLE a(k INTEGER,v INTEGER,s TEXT); CREATE INDEX ak ON a(k); CREATE INDEX av ON a(v); INSERT INTO a VALUES(1,1,'c'),(2,1,'b'),(3,1,'a'),(4,1,'d'),(5,1,'e'); ANALYZE; EXPLAIN QUERY PLAN SELECT * FROM a WHERE v=1 AND k=2; SELECT s FROM a WHERE v=1 AND k=2; DROP INDEX av; SELECT idx FROM sqlite_stat1;"
+    assert runScript(sql,mut eng)==0
+    assert eng.out.to_str()?=="QUERY PLAN\n`--SEARCH a USING INDEX ak (k=?)\nb\nak\n"
+}
+
+test "costing can leave both nonselective and row-dependent conditions to a scan" {
+    let eng=Engine {data:std.bytes.Bytes.new(),snapshot:std.bytes.Bytes.new()}
+    let sql="CREATE TABLE p(a INTEGER,b INTEGER);CREATE INDEX pa ON p(a);INSERT INTO p VALUES(1,3),(1,2),(1,1),(1,0);ANALYZE;EXPLAIN QUERY PLAN SELECT * FROM p WHERE a=1;EXPLAIN QUERY PLAN SELECT * FROM p WHERE a=b;"
+    assert runScript(sql,mut eng)==0
+    assert eng.out.to_str()?=="QUERY PLAN\n`--SCAN p\nQUERY PLAN\n`--SCAN p\n"
+}

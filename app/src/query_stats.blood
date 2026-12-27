@@ -1,0 +1,396 @@
+namespace bloodlite
+
+// Estimated cardinalities are stored as ten times log2(count). sqlite_stat1
+// records the population followed by the mean rows per key prefix.
+struct QStatKey {
+    name:str, counts:Vec<u64> = [], unordered:bool=false, noSkip:bool=false
+}
+struct QStatRoute {
+    index:u64=std.u64.MAX, cost:u64=std.u64.MAX, rows:u64=0
+    residual:u64=std.u64.MAX, bounds:str="", nEq:u64=0, ordered:u64=0, width:u64=0, cover:bool=false, reverse:bool=false
+}
+fn qsNumbers(row:Row) -> QStatKey {
+    let result=QStatKey {name:row.cells[1].text.clone()}
+    let s=plain(row.cells[2])
+    let n:u64=0
+    let reading=false
+    for i in 0..s.len()+1 {
+        let c=if i<s.len() {s.byte(i)} else {32u8}
+        if digit(c) {
+            n=std.num.min(1000000000000000000u64,n*10+(c.to_u64()-48))
+            reading=true
+        } else {
+            if reading {result.counts.push(qProbeCost(n));n=0;reading=false}
+            if c!=32 {
+                let flags=s[i..s.len()].clone()
+                result.unordered=flags.contains("unordered")
+                result.noSkip=flags.contains("noskipscan")
+                break
+            }
+        }
+    }
+    result
+}
+// A manual edit changes the persistent statistics table immediately. Prepared
+// plans still use the previous estimates until an ANALYZE or a schema reload.
+// A transaction rollback restores rows but does not restore loaded estimates.
+fn qsRetainLoaded(prior:Database,mut next:Database) {
+    let dst=tableIndex(next,"sqlite_stat1")
+    if dst>=next.tables.len() || next.tables[dst].plannerLoaded {return}
+    let src=tableIndex(prior,"sqlite_stat1")
+    if src>=prior.tables.len() {return}
+    if prior.tables[src].plannerLoaded {
+        next.tables[dst].plannerRows=prior.tables[src].plannerRows.clone()
+    } else {
+        next.tables[dst].plannerRows=prior.tables[src].rows.clone()
+    }
+    next.tables[dst].plannerLoaded=true
+}
+fn qsResetLoaded(mut db:Database) {
+    let i=tableIndex(db,"sqlite_stat1")
+    if i<db.tables.len() {
+        db.tables[i].plannerLoaded=false
+        db.tables[i].plannerRows=[]
+    }
+}
+// Reloading estimates forgets individual prefix counts for deleted entries.
+// The table retains its last cardinality until the schema is rebuilt. Keep
+// that one value in the planner only, never in the writable table image.
+fn qsReloadLoaded(mut db:Database) {
+    let i=tableIndex(db,"sqlite_stat1")
+    if i>=db.tables.len() || !db.tables[i].plannerLoaded {return}
+    let present=Set.new<str>()
+    let rows=db.tables[i].rows.clone()
+    for row in rows {
+        if row.cells.len()==3 {let _=present.insert(upper(row.cells[0].text))}
+    }
+    for old in db.tables[i].plannerRows {
+        if old.cells.len()!=3 || !present.insert(upper(old.cells[0].text)) {continue}
+        let n=plain(old.cells[2])
+        let end:u64=0
+        while end<n.len() && digit(n.byte(end)) {end+=1}
+        if end>0 {rows.push(Row {id:0,cells:[old.cells[0].clone(),Value {},txt(n[0..end].clone())]})}
+    }
+    db.tables[i].plannerRows=rows
+}
+fn qsCollect(rows:Vec<Row>,source:str,mut result:Vec<QStatKey>) {
+    for row in rows {
+        if row.cells.len()!=3 || !same(source,row.cells[0].text) {continue}
+        let info=qsNumbers(row)
+        if !info.counts.is_empty() {result.push(info)}
+    }
+}
+fn qsRead(db:Database,source:str) -> Vec<QStatKey> {
+    let result:Vec<QStatKey> = []
+    let i=tableIndex(db,"sqlite_stat1")
+    if i>=db.tables.len() {return result}
+    if db.tables[i].plannerLoaded {qsCollect(db.tables[i].plannerRows,source,mut result)}
+    else {qsCollect(db.tables[i].rows,source,mut result)}
+    // Missing index distributions have a default population floor of
+    // 1,000. Keep known prefix selectivities on the individual indexes.
+    let floor=qProbeCost(1000)
+    if result.is_empty() {return result}
+    for entry in result {if entry.counts[0]>=floor {return result}}
+    for obj in db.objects {
+        if obj.kind!="index" || !same(obj.tbl,source) {continue}
+        let found=false
+        for entry in result {if same(obj.name,entry.name) {found=true;break}}
+        if !found {
+            for j in 0..result.len() {
+                if result[j].name=="" {result[j].counts[0]=floor;return result}
+            }
+            result.push(QStatKey {name:"",counts:[floor]})
+            break
+        }
+    }
+    result
+}
+fn qsPrefix(obj:SchemaObject,stats:Vec<QStatKey>,total:u64) -> QStatKey {
+    for entry in stats {
+        if same(entry.name,obj.name) && entry.counts.len()>obj.columns.len() {return entry.clone()}
+    }
+    let entry=QStatKey {name:obj.name.clone(),counts:[total]}
+    for k in 0..obj.columns.len() {
+        let d=std.num.min(k,5u64)
+        let estimate=if obj.unique && k+1==obj.columns.len() {0u64} else {std.num.min(total,33u64-d)}
+        entry.counts.push(estimate)
+    }
+    entry
+}
+fn qsDecr(n:u64,d:u64) -> u64 {if n<d {return 0};n-d}
+fn qsDepth(total:u64) -> u64 {qsDecr(qProbeCost(total),33)}
+fn qsRange(rows:u64,b:QBounds,notnull:bool) -> u64 {
+    let delta=if b.high && b.low {60u64} else if notnull {1u64} else {20u64}
+    std.num.max(10u64,qsDecr(rows,delta))
+}
+fn qsNull(e:Expr,col:u64,positive:bool) -> bool {
+    if e.op=="AND" {return qsNull(e.args[0],col,positive)||qsNull(e.args[1],col,positive)}
+    if e.args.is_empty() || e.args[0].op!="COL" || e.args[0].index!=col {return false}
+    if e.op=="ISNULL" {return positive}
+    if e.op=="NOTNULL" {return !positive}
+    (if positive {e.op=="IS"} else {e.op=="IS NOT"}) && e.args[1].op=="" && e.args[1].val.kind==0
+}
+fn qsProbes(e:Expr,col:u64) -> u64 {
+    if e.op=="AND" {return std.num.max(qsProbes(e.args[0],col),qsProbes(e.args[1],col))}
+    qBoundCount(e,col)
+}
+// A lookup requires an independent comparison value and a compatible
+// collation. A comparison between two fields of this row is residual.
+fn qsRowValue(e:Expr) -> bool {
+    if e.op=="COL" || e.op=="ROWID" {return true}
+    for child in e.args {if qsRowValue(child) {return true}}
+    false
+}
+fn qsBounds(t:Table,e:Expr,obj:SchemaObject,key:u64) -> QBounds {
+    if e.op=="AND" || e.op=="OR" {
+        let a=qsBounds(t,e.args[0],obj,key)
+        let b=qsBounds(t,e.args[1],obj,key)
+        if e.op=="OR" {return QBounds {eq:a.eq && b.eq}}
+        return QBounds {eq:a.eq || b.eq,low:a.low || b.low,high:a.high || b.high}
+    }
+    let col=obj.columns[key]
+    let b=qeBounds(t,e,col)
+    if !b.eq && !b.low && !b.high {return b}
+    let side=if qeColumn(t,e.args[0],col) {0u64} else {1u64}
+    for k in 0..e.args.len() {
+        if k!=side && qsRowValue(e.args[k]) {return QBounds {}}
+    }
+    let left=e.args[side].clone()
+    for arg in e.args {if arg.explicitCollate {left.collate=arg.collate.clone();break}}
+    if !qIndexKey(left,obj,key) {return QBounds {}}
+    b
+}
+fn qsWidth(t:Table,obj:SchemaObject,used:Set<u64>,mut route:QStatRoute) -> u64 {
+    let full:u64=1
+    let width:u64=1
+    route.cover=true
+    for k in 0..t.cols.len() {
+        if t.cols[k].pk || t.cols[k].hidden {continue}
+        let size=qCostWidth(t.cols[k])
+        full+=size
+        let hit=false
+        for col in obj.columns {if k==col {hit=true;break}}
+        if hit {width+=size} else if used.contains(k) {route.cover=false}
+    }
+    1+15*qProbeCost(width*4)/qProbeCost(full*4)
+}
+fn qsOrder(t:Table,obj:SchemaObject,filter:Expr,sorts:Vec<QSort>,mut route:QStatRoute) {
+    let order=qIndexOrder(t,obj,filter,sorts)
+    route.reverse=order.reverse
+    route.ordered=order.prefix
+}
+fn qsRank(path:QStatRoute,sorts:Vec<QSort>) -> u64 {
+    if path.ordered>=sorts.len() {return path.cost}
+    let sort=path.rows+qsDepth(path.rows)+12
+    std.num.min(path.cost+13,qCostPlus(path.cost,sort))
+}
+fn qsPrefer(a:QStatRoute,b:QStatRoute,order:Vec<QSort>) -> bool {
+    if b.cost==std.u64.MAX {return true}
+    // A selective equality lookup can avoid most table visits. For
+    // an ordered traversal without a bound, compare that saving first.
+    if !order.is_empty() && a.bounds.is_empty()!=b.bounds.is_empty() {
+        if a.nEq>0 && a.cost<b.cost && a.rows<b.rows {return true}
+        if b.nEq>0 && b.cost<a.cost && b.rows<a.rows {return false}
+    }
+    let ca=qsRank(a,order)
+    let cb=qsRank(b,order)
+    if a.rows==b.rows && a.nEq!=b.nEq && (a.nEq!=0 && b.nEq!=0 || a.bounds.contains(" AND ") || b.bounds.contains(" AND ")) && ca<=cb+1 && cb<=ca+1 {return a.nEq>b.nEq}
+    if ca!=cb {return ca<cb}
+    if a.ordered!=b.ordered {return a.ordered>b.ordered}
+    if a.rows!=b.rows {return a.rows<b.rows}
+    if !order.is_empty() && a.width!=b.width {return a.width<b.width}
+    if a.bounds.is_empty()!=b.bounds.is_empty() {return !a.bounds.is_empty()}
+    false
+}
+fn qsIndex(t:Table,obj:SchemaObject,idx:u64,info:QStatKey,filter:Expr,used:Set<u64>,order:Vec<QSort>,hint:str,skipFirst:bool) -> QStatRoute {
+    let total=info.counts[0]
+    let path=QStatRoute {index:idx,rows:total,width:obj.columns.len()}
+    let weight=qsWidth(t,obj,used,mut path)
+    if !info.unordered {qsOrder(t,obj,filter,order,mut path)}
+    let steps:Vec<str> = []
+    let probes:u64=0
+    let skipped:u64=0
+    let scanned=false
+    for k in 0..obj.columns.len() {
+        let col=obj.columns[k]
+        if col>=t.cols.len() {break}
+        let b=if k==0 && skipFirst {QBounds {}} else {qsBounds(t,filter,obj,k)}
+        let name=t.cols[col].name
+        if b.eq {
+            steps.push(qeCondition(b,name))
+            probes+=qProbeCost(qsProbes(filter,col))
+            path.rows=info.counts[k+1]
+            if qsNull(filter,col,true) {path.rows+=10}
+            path.nEq+=1
+            scanned=true
+        } else if (b.low || b.high) && !info.unordered {
+            let neg=qsNull(filter,col,false)
+            path.rows=qsRange(path.rows,b,neg)
+            steps.push(qeCondition(b,name))
+            scanned=true
+            break
+        } else if !scanned && !info.noSkip && !info.unordered && info.counts[k+1]>=42 && k+1<obj.columns.len() {
+            steps.push("ANY($name)")
+            path.rows=info.counts[k+1]
+            skipped=qsDecr(total,path.rows)
+        } else {break}
+    }
+    if scanned {
+        path.bounds=std.text.join(steps," AND ")
+        let seek=qCostPlus(qsDepth(total),path.rows+weight)
+        if !path.cover {seek=qCostPlus(seek,path.rows+16)}
+        path.cost=seek+probes+skipped
+        if skipped>0 || (!steps.is_empty() && steps[0].starts_with("ANY(")) {path.cost+=5}
+        path.rows+=probes+skipped
+    }
+    // If an ordered traversal tests a nonleading equality in the
+    // index, only the matching entries require a table lookup. This
+    // can beat both a skip scan and a sort over a table scan.
+    if !path.cover && path.ordered>0 && path.bounds.starts_with("ANY(") {
+        for j in 1..obj.columns.len() {
+            let col=obj.columns[j]
+            if !qsBounds(t,filter,obj,j).eq {continue}
+            let cost=qCostPlus(total+weight,qsDecr(total,20)+16)
+            if cost<path.cost {
+                path.cost=cost
+                path.residual=col
+                path.bounds=""
+                path.nEq=0
+                path.rows=qsDecr(total,20)
+                return path
+            }
+        }
+    }
+    if scanned && path.bounds.starts_with("ANY(") && path.cost>=total+weight && path.cover {
+        scanned=false
+        path.bounds=""
+        path.nEq=0
+        path.cost=std.u64.MAX
+    }
+    if !scanned && !skipFirst && (path.cover || path.ordered>0 || hint!="") {
+        path.cost=total+weight
+        if !path.cover {path.cost=qCostPlus(path.cost,total+16)}
+        path.rows=total
+    } else if scanned && !path.bounds.starts_with("ANY(") && (hint!="" || (path.ordered>0 && !path.cover)) && path.cost>=total+16 {
+        path.cost=total+15
+    }
+    path
+}
+fn qsSingle(t:Table,db:Database,source:str,hint:str,filter:Expr,used:Set<u64>,order:Vec<QSort>,stats:Vec<QStatKey>,requireSearch:bool) -> QStatRoute {
+    let total=stats[0].counts[0]
+    for entry in stats {
+        if entry.name=="" {total=entry.counts[0];break}
+        if entry.counts[0]>total {total=entry.counts[0]}
+    }
+    let best=QStatRoute {cost:total+16,rows:total}
+    if requireSearch || hint!="" {best.cost=std.u64.MAX}
+    if !order.is_empty() && qePrimary(t,order[0].expr) {best.ordered=order.len();best.reverse=order[0].desc}
+    let id=qeBounds(t,filter,std.u64.MAX)
+    if hint=="" && id.eq {return QStatRoute {bounds:"rowid=?",cost:33,ordered:order.len()}}
+    if hint=="" && (id.low||id.high) {
+        let path=best.clone()
+        path.rows=qsRange(total,id,false)
+        path.cost=qCostPlus(qsDepth(total),path.rows+16)
+        path.bounds=qeCondition(id,"rowid")
+        if id.low && id.high && path.rows==qsRange(total,QBounds {low:true},false) {path.bounds="rowid>?"}
+        if qsPrefer(path,best,order) {best=path}
+    }
+    for j in 0..db.objects.len() {
+        let i=db.objects.len()-1-j
+        let obj=db.objects[i]
+        if obj.kind!="index" || !same(source,obj.tbl) || obj.columns.is_empty() || derivedIndex(obj) {continue}
+        if hint!="" && !same(hint,obj.name) {continue}
+        let info=qsPrefix(obj,stats,total)
+        let path=qsIndex(t,obj,i,info,filter,used,order,hint,false)
+        if !info.noSkip && info.counts.len()>2 && info.counts[1]>=42 && !info.unordered {
+            let front=qsBounds(t,filter,obj,0)
+            if !front.eq && (front.low || front.high) {
+                let skip=qsIndex(t,obj,i,info,filter,used,order,hint,true)
+                if skip.cost<path.cost {path=skip}
+            }
+        }
+        if path.cover && path.bounds!="" && path.cost<std.u64.MAX && (!best.cover || best.bounds=="") {
+            let weight=qsWidth(t,obj,used,mut path)
+            if path.cost>total+weight {path.cost=total+weight;path.rows=std.num.min(total,path.rows)}
+        }
+        if path.cost==std.u64.MAX || (requireSearch && path.bounds=="") {continue}
+        // A narrower direct seek implements the same residual
+        // equality without reading the whole ordered index.
+        if best.residual==obj.columns[0] && path.nEq>0 && path.width<best.width && !path.bounds.starts_with("ANY(") {
+            path.cost=std.num.min(path.cost,best.cost)
+            path.rows=std.num.min(path.rows,best.rows)
+            best=path
+        } else if qsPrefer(path,best,order) {best=path}
+    }
+    best
+}
+fn qsChoice(t:Table,db:Database,plan:QPlan,used:Set<u64>,stats:Vec<QStatKey>) -> Vec<QStatRoute> {
+    let order:Vec<QSort> = []
+    if !plan.combine {order=plan.sorts.clone()}
+    let best=qsSingle(t,db,plan.source,plan.hint,plan.filters,used,order,stats,false)
+    if plan.filters.op!="OR" || plan.hint!="" || best.bounds!="" {return [best]}
+    let arms:Vec<Expr> = []
+    qOrArms(plan.filters,mut arms)
+    let choices:Vec<QStatRoute> = []
+    let price=QStatRoute {cost:0}
+    for arm in arms {
+        let path=qsSingle(t,db,plan.source,"",arm,used,[],stats,true)
+        if path.cost==std.u64.MAX {return [best]}
+        price.cost=if choices.is_empty() {path.cost} else {qCostPlus(price.cost,path.cost)}
+        price.rows=if choices.is_empty() {path.rows} else {qCostPlus(price.rows,path.rows)}
+        choices.push(path)
+    }
+    price.cost+=1
+    if qsRank(price,order)<qsRank(best,order) {return choices}
+    [best]
+}
+fn qsSelect(mut t:Table,db:Database,mut plan:QPlan,used:Set<u64>,s:Session) -> bool fails {Problem} {
+    if t.without || !plan.groups.is_empty() || !plan.windows.is_empty() || plan.distinct || qeExtreme(plan) {return false}
+    for term in plan.terms {if term.distinct {return false}}
+    let stats=qsRead(db,plan.source)
+    if stats.is_empty() {return false}
+    let paths=qsChoice(t,db,plan,used,stats)
+    if paths[0].cost==std.u64.MAX {return false}
+    if paths.len()==1 {
+        let path=paths[0]
+        plan.index=path.index
+        plan.covering=path.cover
+        if plan.index<db.objects.len() {qIndexScan(mut t,db.objects[plan.index],path.reverse)}
+    } else {
+        let seen=Set.new<i64>()
+        let rows:Vec<Row> = []
+        let arms:Vec<Expr> = []
+        qOrArms(plan.filters,mut arms)
+        for i in 0..paths.len() {
+            let idx=paths[i].index
+            let ids:Vec<u64> = []
+            if idx<db.objects.len() {ids=sortedIndex(db.objects[idx],t)}
+            else {for k in 0..t.rows.len() {ids.push(k)}}
+            for k in ids {
+                let r=t.rows[k]
+                if truth(evalExpr(arms[i],r,s)?) && seen.insert(r.id) {rows.push(r.clone())}
+            }
+        }
+        t.rows=rows
+    }
+    plan.routes=paths
+    true
+}
+fn qsDescribe(t:Table,db:Database,path:QStatRoute) -> str {
+    let base=t.name.clone()
+    if path.index<db.objects.len() {
+        let cover=if path.cover {"COVERING "} else {""}
+        base.push(" USING ${cover}INDEX ${db.objects[path.index].name}")
+    } else if path.bounds!="" {base.push(" USING INTEGER PRIMARY KEY")}
+    if path.bounds=="" {return "SCAN $base"}
+    "SEARCH $base (${path.bounds})"
+}
+fn qsExplain(t:Table,db:Database,routes:Vec<QStatRoute>) -> QStep {
+    if routes.len()==1 {return QStep {text:qsDescribe(t,db,routes[0])}}
+    let root=QStep {text:"MULTI-INDEX OR"}
+    for i in 0..routes.len() {
+        let node=QStep {text:qsDescribe(t,db,routes[i])}
+        root.children.push(QStep {text:"INDEX ${i+1}",children:[node]})
+    }
+    root
+}

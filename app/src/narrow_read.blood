@@ -1,0 +1,597 @@
+namespace bloodlite
+
+// Scan the on-disk rowid tree for a bounded, single-tree projection.
+// Column slots hold integers or NULL. Slot zero is the implicit rowid.
+// Unsupported storage, plans and arithmetic restart in the normal engine
+// before any result bytes have been exposed.
+struct NarrowTerm {slot:u64,kind:u64,output:u64=0,right:u64=std.u64.MAX,subtract:bool=false}
+struct NarrowState {
+    deferred:bool=false
+    collect:u64=std.u64.MAX,locations:Vec<ReadLocation> = []
+    wanted:Vec<bool> = [],cells:Vec<Value> = [],stop:u64=0
+    guard:QTopGuard=QTopGuard {}
+    terms:Vec<NarrowTerm> = [],order:Vec<u64> = []
+    grouping:u64=std.u64.MAX,groups:Map<i64,u64> = Map.new<i64,u64>(),nullGroup:u64=std.u64.MAX
+    items:Vec<QItem> = [],heap:Vec<u64> = [],cap:u64=0,size:u64=0
+    last:i64=0,seen:bool=false,depth:u64=0
+    sumSlot:u64=std.u64.MAX,running:i64=0,hasSum:bool=false
+    rowCounts:Vec<u64> = [],counted:i64=0
+    // A dense directory is allocated only for groups in the byte range.
+    smallGroups:Vec<u64> = []
+    first:i64=0,extrema:Vec<NarrowTerm> = []
+    cutoff:i64=0,cutoffKnown:bool=false
+}
+fn narrowSlot(t:Table,e:Expr,mut st:NarrowState)->u64 {
+    if e.op=="ROWID" {return 0}
+    if e.op!="COL" || e.index>=t.cols.len() {return std.u64.MAX}
+    if t.cols[e.index].pk {return 0}
+    if real_decl(t.cols[e.index].decl) {return std.u64.MAX}
+    st.wanted[e.index]=true
+    st.stop=std.num.max(st.stop,e.index+1)
+    e.index+1
+}
+fn narrowGroup(key:Value,mut st:NarrowState)->u64 {
+    let idx=st.items.len()
+    let item=QItem {row:Row {id:idx.to_i64()+1,cells:[]}}
+    if st.grouping!=std.u64.MAX {item.keys.push(key.clone())}
+    for term in st.terms {
+        if term.kind==0 {item.row.cells.push(key.clone())}
+        else if term.kind==1 {item.row.cells.push(intv(0))}
+        else {item.row.cells.push(Value {})}
+    }
+    st.items.push(item)
+    idx
+}
+fn narrowBind(t:Table,mut p:QPlan,mut st:NarrowState)->bool {
+    if p.distinct || !p.windows.is_empty() || p.groups.len()>1 || p.having.op!="" || !truth(p.having.val) ||
+       p.limit==0 || p.terms.len()>64 || t.cols.len()>256 || t.without || t.root<2 {return false}
+    st.cells.push(intv(0))
+    for col in t.cols {
+        if col.virtual || !col.generated.is_empty() {return false}
+        st.wanted.push(false)
+        st.cells.push(Value {})
+    }
+    if p.filters.op!="" {
+        st.guard=qTopGuard(p.filters)
+        if st.guard.col==std.u64.MAX {return false}
+        st.guard.col=narrowSlot(t,p.filters.args[0],mut st)
+        if st.guard.col==std.u64.MAX {return false}
+    } else if !truth(p.filters.val) {return false}
+    if !p.combine {
+        if p.sorts.is_empty() || p.limit>4096 || p.skip>4096 || p.sorts.len()>16 {return false}
+        for e in p.terms {if e.op!="COL" && e.op!="ROWID" {return false}}
+        for term in p.sorts {
+            let at=narrowSlot(t,term.expr,mut st)
+            if at==std.u64.MAX {return false}
+            st.order.push(at)
+        }
+        st.cap=p.limit+p.skip
+        return true
+    }
+    if !p.groups.is_empty() {
+        st.grouping=narrowSlot(t,p.groups[0],mut st)
+        if st.grouping==std.u64.MAX {return false}
+        if p.sorts.is_empty() {p.sorts.push(QSort {expr:p.groups[0].clone()})}
+        if p.sorts.len()!=1 || narrowSlot(t,p.sorts[0].expr,mut st)!=st.grouping {return false}
+    } else if !p.sorts.is_empty() {return false}
+    for e in p.terms {
+        if e.op=="COL" || e.op=="ROWID" {
+            let at=narrowSlot(t,e,mut st)
+            if at==std.u64.MAX || at!=st.grouping {return false}
+            st.terms.push(NarrowTerm {slot:at,kind:0,output:st.terms.len()})
+            continue
+        }
+        let kind=if e.op=="COUNT" {1u64} else if e.op=="SUM" {2u64} else if e.op=="MIN" {3u64} else if e.op=="MAX" {4u64} else {return false}
+        if e.distinct || !e.order.is_empty() || !e.filter.is_empty() {return false}
+        let term=NarrowTerm {slot:0,kind,output:st.terms.len()}
+        if e.args.len()==1 {
+            let input=e.args[0]
+            if (input.op=="+" || input.op=="-") && input.args.len()==2 {
+                term.slot=narrowSlot(t,input.args[0],mut st)
+                term.right=narrowSlot(t,input.args[1],mut st)
+                if term.right==std.u64.MAX {return false}
+                term.subtract=input.op=="-"
+            } else {term.slot=narrowSlot(t,input,mut st)}
+            if term.slot==std.u64.MAX {return false}
+        } else if kind!=1 || !e.args.is_empty() {return false}
+        st.terms.push(term)
+    }
+    if st.grouping==std.u64.MAX {
+        let _=narrowGroup(Value {},mut st)
+        // COUNT(*) and COUNT of a physical rowid count the same accepted
+        // rows. Accumulate once, then publish to each original output slot.
+        let other:Vec<NarrowTerm> = []
+        for term in st.terms {
+            if term.kind==1 && term.slot==0 && term.right==std.u64.MAX {
+                st.rowCounts.push(term.output)
+            } else {other.push(term.clone())}
+        }
+        st.terms=other
+        // The leaf walker verifies strictly increasing rowids across all
+        // pages. On an unfiltered scalar aggregate, fill direct rowid
+        // extrema from the endpoints after the whole tree is accepted.
+        if st.guard.col==std.u64.MAX {
+            let folds:Vec<NarrowTerm> = []
+            for term in st.terms {
+                if term.slot==0 && term.right==std.u64.MAX && (term.kind==3 || term.kind==4) {
+                    st.extrema.push(term.clone())
+                } else {folds.push(term.clone())}
+            }
+            st.terms=folds
+        }
+        // Keep a lone integer SUM in scalar form across leaf boundaries.
+        // NULL inputs are skipped. Fall back on overflow before emitting.
+        if st.terms.len()==1 && st.terms[0].kind==2 {
+            st.sumSlot=st.terms[0].slot
+        }
+    }
+    true
+}
+fn narrowFold(mut st:NarrowState)->bool {
+    let idx:u64=0
+    if st.grouping!=std.u64.MAX {
+        let v=st.cells[st.grouping]
+        let small=v.kind!=0 && v.num>=0 && v.num<256
+        if small {
+            let at=v.num.to_u64()
+            if at>=st.smallGroups.len() {
+                if st.smallGroups.is_empty() {st.smallGroups=Vec.with_capacity<u64>(256)}
+                while st.smallGroups.len()<=at {st.smallGroups.push(std.u64.MAX)}
+            }
+            idx=st.smallGroups[at]
+        } else {idx=if v.kind==0 {st.nullGroup} else {st.groups.get(v.num) ?? std.u64.MAX}}
+        if idx==std.u64.MAX {
+            if st.items.len()>=65536 || st.items.len()*st.terms.len()>=524288 {return false}
+            let key=v.clone()
+            idx=narrowGroup(key,mut st)
+            if key.kind==0 {st.nullGroup=idx}
+            else if small {st.smallGroups[key.num.to_u64()]=idx}
+            else {st.groups.insert(key.num,idx)}
+        }
+    }
+    for term in st.terms {
+        let j=term.output
+        if term.kind==0 || st.cells[term.slot].kind==0 {continue}
+        if term.right!=std.u64.MAX && st.cells[term.right].kind==0 {continue}
+        if term.kind==1 {st.items[idx].row.cells[j].num+=1;continue}
+        let x=st.cells[term.slot].num
+        if term.right!=std.u64.MAX {
+            // An overflowing expression promotes to floating point. Leave
+            // that case to the ordinary evaluator, including subsequent SUM.
+            let y=st.cells[term.right].num
+            if term.subtract {
+                if (y<0 && x>std.i64.MAX+y) || (y>0 && x<std.i64.MIN+y) {return false}
+                x-=y
+            } else {
+                if (y>0 && x>std.i64.MAX-y) || (y<0 && x<std.i64.MIN-y) {return false}
+                x+=y
+            }
+        }
+        let n=st.items[idx].row.cells[j].num
+        if term.kind==2 {
+            if (x>0 && n>std.i64.MAX-x) || (x<0 && n<std.i64.MIN-x) {return false}
+            st.items[idx].row.cells[j].num=n+x
+        } else if st.items[idx].row.cells[j].kind==0 || (term.kind==3 && x<n) || (term.kind==4 && x>n) {
+            st.items[idx].row.cells[j].num=x
+        }
+        st.items[idx].row.cells[j].kind=1
+    }
+    true
+}
+// Rank only the keys and an immutable record location. Projection happens
+// after the final cutoff is known. A tie still compares all remaining keys,
+// with increasing rowid as the final stable tie-breaker.
+fn narrowRank(at:u64,n:u64,p:QPlan,mut st:NarrowState) {
+    let full=st.items.len()==st.cap
+    if full {
+        let v=st.cells[st.order[0]]
+        let first:u64=0
+        if st.cutoffKnown && v.kind==1 {
+            if v.num!=st.cutoff {
+                // The caller already discarded strictly worse values.
+                first=st.order.len()
+            } else {first=1}
+        }
+        if first<st.order.len() {
+            let better=false
+            for j in first..st.order.len() {
+                let d=qSortDelta(st.cells[st.order[j]],st.items[st.heap[0]].keys[j],p.sorts[j])
+                if d!=0 {better=d<0;break}
+            }
+            if !better {return}
+        } else if v.num==st.cutoff {return}
+    }
+    let loc=ReadLocation {at,n,id:st.last,key:0,missing:false}
+    if full {
+        let slot=st.heap[0]
+        st.locations[slot]=loc
+        st.items[slot].row.id=st.last
+        for j in 0..st.order.len() {
+            let v=st.cells[st.order[j]]
+            st.items[slot].keys[j].kind=v.kind
+            st.items[slot].keys[j].num=v.num
+        }
+        qTopSift(st.items,mut st.heap,0,p.sorts)
+    } else {
+        let item=QItem {row:Row {id:st.last,cells:[]}}
+        for slot in st.order {item.keys.push(st.cells[slot].clone())}
+        st.locations.push(loc)
+        st.items.push(item)
+        if st.items.len()!=st.cap {return}
+        for j in 0..st.cap {st.heap.push(j)}
+        let j=st.cap/2
+        while j>0 {j-=1;qTopSift(st.items,mut st.heap,j,p.sorts)}
+    }
+    let worst=st.items[st.heap[0]].keys[0]
+    st.cutoffKnown=worst.kind==1
+    st.cutoff=worst.num
+}
+fn narrowProject(d:[u8],encoding:u64,t:Table,p:QPlan,mut st:NarrowState)->bool fails {std.Malformed} {
+    for j in 0..st.locations.len() {
+        let loc=st.locations[j]
+        let raw=extract_record(encoding,d[loc.at..loc.at+loc.n],loc.id,t.cols)?
+        if raw.cells.len()!=t.cols.len() {return false}
+        for e in p.terms {st.items[j].row.cells.push(batchColumn(e,raw))}
+        st.size+=qTopWeight(st.items[j])
+        if st.size>33554432 {return false}
+    }
+    true
+}
+
+// Callers already verified a one- or two-byte payload span.
+fn narrowShort(d:[u8],at:u64,width:u64)->i64 {
+    let x=d[at].to_u64()
+    if width==2 {x=(x<<8)|d[at+1].to_u64()}
+    let shift=(8-width)*8
+    (x<<shift).to_i64()>>shift.to_i64()
+}
+
+// Only packed table leaves enter the scan. Verify every cell boundary,
+// rowid and header while decoding the selected serial fields.
+fn narrowLeaf(page:[u8],base:u64,encoding:u64,t:Table,p:QPlan,mut st:NarrowState)->bool fails {std.Malformed} {
+    if page[0]!=13 {return false}
+    let count=be(page,3,2)
+    let top=contentTop(page,0)
+    if top<8+count*2 || top>page.len() {return false}
+    // An update can relocate a cell or leave free blocks behind. In a
+    // deferred aggregate, verify those physical intervals before using
+    // each cell's actual end instead of the preceding directory pointer.
+    let irregular=be(page,1,2)!=0 || page[7]!=0 ||
+        (st.deferred && count>0 && be(page,6+2*count,2)!=top)
+    let cells:Vec<PageCell> = []
+    if irregular {
+        if !st.deferred || !p.combine {return false}
+        let blocks:Vec<FreeBlock> = []
+        if inspect_leaf(page,0,mut cells,mut blocks)?!="" || cells.len()!=count {return false}
+    }
+    let end=page.len()
+    let leading=if st.order.is_empty() {0u64} else {st.order[0]}
+    let descending=!p.sorts.is_empty() && p.sorts[0].desc
+    let sums=st.sumSlot!=std.u64.MAX
+    let right=if sums {st.terms[0].right} else {std.u64.MAX}
+    let minus=sums && st.terms[0].subtract
+    let countRows=!st.rowCounts.is_empty()
+    // Bypass Value storage for adjacent short integers in a scalar aggregate
+    // only if all predicates can be resolved from the physical key.
+    let pairSum=sums && (st.guard.col==std.u64.MAX || st.guard.col==0) &&
+                (right==std.u64.MAX || right==st.sumSlot)
+    // A rowid alias is normally stored as a zero-width NULL tag.
+    let skipAlias=st.stop>0 && t.cols[0].pk && !st.wanted[0]
+    for j in 0..count {
+        let start=be(page,8+j*2,2)
+        if irregular {
+            if cells[j].spilled || cells[j].pos!=start {return false}
+            end=start+cells[j].size
+        }
+        if start<top || start>=end {return false}
+        // Most payload lengths and positive rowids fit in one to three
+        // bytes. Keep the nine-byte decoder for all other encodings.
+        let at=start+1
+        let n=page[start].to_u64()
+        if n>=128 {at=start;n=read_var(page,mut at)?}
+        if at>=end {return false}
+        let id=page[at].to_i64()
+        if id<128 {at+=1}
+        else if at+1<end && page[at+1]<128 {
+            id=((id-128)<<7)+page[at+1].to_i64()
+            at+=2
+        } else if at+2<end && page[at+2]<128 {
+            id=((id-128)<<14)+((page[at+1].to_i64()-128)<<7)+page[at+2].to_i64()
+            at+=3
+        } else {id=read_var(page,mut at)?.to_i64()}
+        if n>page.len() || n==0 || at+n!=end || (st.seen && id<=st.last) {return false}
+        if !st.seen {st.first=id;st.seen=true}
+        st.last=id
+        st.cells[0].num=id
+        let record=page[at..end]
+        end=start
+        let hp:u64=1
+        let head=record[0].to_u64()
+        if head>=128 {hp=0;head=read_var(record,mut hp)?}
+        if head<hp || head>n || head-hp<t.cols.len() {return false}
+        let bp=head
+        let first:u64=0
+        if skipAlias && record[hp]==0 {hp+=1;first=1}
+        // Decode adjacent short integers together when both widths are
+        // encoded by their one-byte serial tags. Bounds apply to the pair.
+        if first+2<=st.stop {
+            let a=record[hp].to_u64()
+            let b=record[hp+1].to_u64()
+            if (a==1 || a==2) && (b==1 || b==2) {
+                if a+b>n-bp {return false}
+                if pairSum && first+2==st.stop && st.sumSlot==st.stop {
+                    if st.guard.col==0 && !qGuardMatches(st.guard,id) {continue}
+                    if countRows {st.counted+=1}
+                    let x=narrowShort(record,bp+a,b)
+                    // Both operands are this same signed short integer.
+                    if right!=std.u64.MAX {x=if minus {0i64} else {x+x}}
+                    if (x>0 && st.running>std.i64.MAX-x) || (x<0 && st.running<std.i64.MIN-x) {return false}
+                    st.running+=x
+                    st.hasSum=true
+                    continue
+                }
+                if st.wanted[first] {
+                    st.cells[first+1].kind=1
+                    let x=narrowShort(record,bp,a)
+                    if st.cutoffKnown && leading==first+1 && first+2==st.stop &&
+                       x!=st.cutoff && (x<st.cutoff)==descending {continue}
+                    st.cells[first+1].num=x
+                }
+                if st.wanted[first+1] {
+                    st.cells[first+2].kind=1
+                    st.cells[first+2].num=narrowShort(record,bp+a,b)
+                }
+                first+=2
+                hp+=2
+                bp+=a+b
+            }
+        }
+        for k in first..st.stop {
+            if hp>=head {return false}
+            let tag=record[hp].to_u64()
+            // The common one- and two-byte signed integer serial codes
+            // are both the width and the type. Resolve them directly.
+            if tag==1 || tag==2 {
+                if tag>n-bp {return false}
+                if st.wanted[k] {
+                    st.cells[k+1].kind=1
+                    st.cells[k+1].num=narrowShort(record,bp,tag)
+                }
+                bp+=tag
+                hp+=1
+                continue
+            }
+            if tag<128 {hp+=1} else {tag=read_var(record,mut hp)?}
+            let size=if tag<5 {tag} else {serial_width(tag)}
+            if hp>head || size>n-bp || tag==10 || tag==11 {return false}
+            if st.wanted[k] {
+                if tag==7 || tag>9 {return false}
+                if tag==0 {st.cells[k+1].kind=0}
+                else {
+                    st.cells[k+1].kind=1
+                    if tag==8 || tag==9 {st.cells[k+1].num=tag.to_i64()-8}
+                    else {
+                        let shift=(8-size)*8
+                        let v=be(record,bp,size)
+                        st.cells[k+1].num=(v<<shift).to_i64()>>shift.to_i64()
+                    }
+                }
+            }
+            bp+=size
+        }
+        if st.collect!=std.u64.MAX {
+            if st.locations.len()>=524288 {return false}
+            let v=st.cells[st.collect]
+            st.locations.push(ReadLocation {key:v.num,missing:v.kind==0,id,at:base+at,n})
+            continue
+        }
+        // A strictly worse leading key cannot qualify regardless of the
+        // integer guard. Ties and NULLs still use the full comparator.
+        if st.cutoffKnown {
+            let v=st.cells[leading]
+            if v.kind==1 && v.num!=st.cutoff && (v.num<st.cutoff)==descending {continue}
+        }
+        if st.guard.col!=std.u64.MAX {
+            if st.cells[st.guard.col].kind==0 {continue}
+            if !qGuardMatches(st.guard,st.cells[st.guard.col].num) {continue}
+        }
+        if countRows {st.counted+=1}
+        if sums {
+            let v=st.cells[st.sumSlot]
+            if v.kind==0 {continue}
+            let x=v.num
+            if right!=std.u64.MAX {
+                if st.cells[right].kind==0 {continue}
+                let y=st.cells[right].num
+                if minus {
+                    if (y<0 && x>std.i64.MAX+y) || (y>0 && x<std.i64.MIN+y) {return false}
+                    x-=y
+                } else {
+                    if (y>0 && x>std.i64.MAX-y) || (y<0 && x<std.i64.MIN-y) {return false}
+                    x+=y
+                }
+            }
+            if (x>0 && st.running>std.i64.MAX-x) || (x<0 && st.running<std.i64.MIN-x) {return false}
+            st.running+=x
+            st.hasSum=true
+        } else if p.combine {if !narrowFold(mut st) {return false}}
+        else {narrowRank(base+at,n,p,mut st)}
+    }
+    irregular || end==top
+}
+fn narrowTree(d:[u8],width:u64,encoding:u64,base:u64,depth:u64,t:Table,p:QPlan,mut st:NarrowState,mut used:std.bytes.Bytes)->bool fails {std.Malformed} {
+    if depth>16 || base+width>d.len() {return false}
+    let page=d[base..base+width]
+    if page[0]==13 {
+        if st.depth!=0 && st.depth!=depth {return false}
+        if depth>1 && be(page,3,2)==0 {return false}
+        st.depth=depth
+        return narrowLeaf(page,base,encoding,t,p,mut st)?
+    }
+    if page[0]!=5 {return false}
+    let cells:Vec<PageCell> = []
+    let blocks:Vec<FreeBlock> = []
+    if inspect_leaf(page,0,mut cells,mut blocks)?!="" || cells.is_empty() {return false}
+    for i in 0..cells.len()+1 {
+        let pos=if i<cells.len() {cells[i].pos} else {8u64}
+        let child=claim_page(width,mut used,be(page,pos,4))?
+        if !narrowTree(d,width,encoding,child,depth+1,t,p,mut st,mut used)? {return false}
+        if i<cells.len() && st.last!=cells[i].key {return false}
+    }
+    true
+}
+// Both aliases are bound through the regular SQL parser. A strict rowid
+// equality on opposite sides proves every physical row matches once.
+fn narrowSelfKey(e:Expr,t:Table,width:u64)->bool {
+    if e.op!="COL" || e.index>=width*2 {return false}
+    let col=e.index%width
+    col==t.cols.len() || (col<t.cols.len() && t.cols[col].pk)
+}
+fn narrowRebase(mut e:Expr,width:u64,count:u64) {
+    if e.op=="COL" {
+        e.index=e.index%width
+        if e.index==count {e.op="ROWID";e.index=0}
+    }
+    for child in mut e.args {narrowRebase(mut child,width,count)}
+}
+fn narrowSelf(mut source:Cursor,t:Table,shape:Table,mut p:QPlan)->bool fails {Problem} {
+    if !p.combine || shape.name!="" || t.without || t.cols.is_empty() {return false}
+    let count=t.cols.len()
+    let width=shape.cols.len()/2
+    if width*2!=shape.cols.len() || width<count || width>count+1 {return false}
+    if width>count && (!shape.cols[count].hidden || !same(shape.cols[count].name,"rowid")) {return false}
+    if eat(mut source,"USING") {
+        need(mut source,"(")?
+        let field=ident(mut source)?
+        need(mut source,")")?
+        let ix=colIndex(t,field)
+        if ix>=count || !t.cols[ix].pk {return false}
+    } else {
+        need(mut source,"ON")?
+        let on=parseExpr(mut source,shape,1,0)?
+        if on.args.len()!=2 || (on.op!="=" && on.op!="==" && on.op!="IS") {return false}
+        if !narrowSelfKey(on.args[0],t,width) || !narrowSelfKey(on.args[1],t,width) {return false}
+        if (on.args[0].index<width)==(on.args[1].index<width) {return false}
+    }
+    if source.at!=p.after {return false}
+    for term in mut p.terms {narrowRebase(mut term,width,count)}
+    for term in mut p.groups {narrowRebase(mut term,width,count)}
+    for sort in mut p.sorts {narrowRebase(mut sort.expr,width,count)}
+    narrowRebase(mut p.filters,width,count)
+    true
+}
+fn narrowQuery(mut c:Cursor,d:[u8],s:Session,mut source:Cursor,joined:bool,deferred:bool)->Option<ResultSet> fails {Problem} {
+    let db=Database {tables:[]}
+    let used=std.bytes.Bytes.new()
+    let catalog=try {loadCatalog(d,mut db,mut used,true)?==""} catch {_=>false}
+    if !catalog {return .None}
+    let p=QPlan {}
+    let t=qPrepare(mut c,db,s,0,mut p)?
+    if p.source=="" || upper(p.source).starts_with("SQLITE_") || p.hint!="" {return .None}
+    let i=tableIndex(db,p.source)
+    if i>=db.tables.len() {return .None}
+    if joined {
+        if !narrowSelf(mut source,db.tables[i],t,mut p)? {return .None}
+        t=db.tables[i].clone()
+    } else if t.name=="" || t.root!=db.tables[i].root {return .None}
+    for obj in db.objects {if obj.kind=="index" && same(obj.tbl,p.source) {return .None}}
+    let st=NarrowState {deferred}
+    if !narrowBind(t,mut p,mut st) {return .None}
+    let start=(t.root-1)*db.pageSize
+    let ok=try {narrowTree(d,db.pageSize,db.encoding,start,1,t,p,mut st,mut used)?} catch {_=>false}
+    if !ok {return .None}
+    for slot in st.rowCounts {st.items[0].row.cells[slot]=intv(st.counted)}
+    if st.hasSum {st.items[0].row.cells[st.terms[0].output]=intv(st.running)}
+    if st.seen {
+        for term in st.extrema {
+            st.items[0].row.cells[term.output]=intv(if term.kind==3 {st.first} else {st.last})
+        }
+    }
+    if !p.combine {
+        let ready=try {narrowProject(d,db.encoding,t,p,mut st)?} catch {_=>false}
+        if !ready {return .None}
+    }
+    .Some(qFinish(st.items,qTermNames(p),p))
+}
+fn narrowRead(script:str,frames:[i64],d:[u8],mut eng:Engine)->bool {
+    if d.len()<512 || script.len()<10 || script.len()>4096 || eng.capture {return false}
+    if !frames.is_empty() && (frames.len()!=2 || frames[0]<0 || frames[1]!=script.len().to_i64()) {return false}
+    let pos:u64=0
+    while pos<script.len() && script.byte(pos)<=32 {pos+=1}
+    if pos==script.len() || (script.byte(pos)!=83 && script.byte(pos)!=115) {return false}
+    let line:u64=1
+    let c=scan(script,mut pos,mut line)
+    while pos<script.len() && script.byte(pos)<=32 {pos+=1}
+    if peek(c)!="SELECT" || c.ts.len()>256 {return false}
+    if pos!=script.len() {
+        return try {orderedBatch(script,d,mut eng)?} catch {_=>false}
+    }
+    let from:u64=0
+    let possible=false
+    let joined=false
+    for j in 1..c.ts.len() {
+        let k=c.ts[j].key
+        if k=="JOIN" {if joined {return false};joined=true}
+        if k=="FROM" {if from!=0 {return false};from=j}
+        if k=="ORDER" || k=="COUNT" || k=="SUM" || k=="MIN" || k=="MAX" || k=="GROUP" {possible=true}
+        if k=="SELECT" || k=="WITH" || k=="VALUES" || k=="IN" || k=="EXISTS" || k=="OVER" ||
+           k=="EXCEPT" || k=="UNION" || k=="INTERSECT" || k=="DISTINCT" || c.ts[j].tag>=5 {return false}
+    }
+    if !possible || from==0 || from+2>=c.ts.len() {return false}
+    let source=c.clone()
+    source.at=from+1
+    let simple=try {
+        let name=dbName(mut source)?
+        let _=qAlias(mut source)?
+        if joined {
+            let _=eat(mut source,"INNER")
+            need(mut source,"JOIN")?
+            let other=dbName(mut source)?
+            let _=qAlias(mut source)?
+            same(name,other) && (peek(source)=="ON" || peek(source)=="USING")
+        } else {
+            done(source) || peek(source)=="GROUP" || peek(source)=="ORDER" || peek(source)=="WHERE" || peek(source)=="LIMIT"
+        }
+    } catch {_=>false}
+    if !simple {return false}
+    let rs=try {narrowQuery(mut c,d,eng.state,mut source,joined,false)?} catch {_=>.None}
+    if rs is .Some(result) {
+        let out=std.bytes.Bytes.new()
+        try {shellRender(result,eng.opt,mut out,eng.shell)?} catch {_=>{return false}}
+        if out.len()>67108864 {return false}
+        eng.out=out
+        eng.opened=true
+        return true
+    }
+    false
+}
+
+test "narrow read executes aggregates and stable bounded ordering on disk pages" {
+    let source=Engine {data:std.bytes.Bytes.new(),snapshot:std.bytes.Bytes.new()}
+    assert runScript("CREATE TABLE t(id INTEGER PRIMARY KEY,g INTEGER,x INTEGER,other TEXT);INSERT INTO t VALUES(1,2,7,'one'),(2,1,NULL,'two'),(3,2,7,'three');",mut source)==0
+    let eng=Engine {data:std.bytes.Bytes.new(),snapshot:std.bytes.Bytes.new()}
+    let frames:Vec<i64> = []
+    assert narrowRead("SELECT sum(x),min(id),count(x) FROM t;",frames,source.data.view_of(),mut eng)
+    assert eng.out.to_str()?=="14|1|2\n"
+    assert narrowRead("SELECT g,count(*),sum(x) FROM t GROUP BY g ORDER BY g;",frames,source.data.view_of(),mut eng)
+    assert eng.out.to_str()?=="1|1|\n2|2|14\n"
+    assert narrowRead("SELECT id,other FROM t ORDER BY x DESC LIMIT 1 OFFSET 1;",frames,source.data.view_of(),mut eng)
+    assert eng.out.to_str()?=="3|three\n"
+    for sql in ["SELECT count(*) FROM t; DELETE FROM t;", "SELECT sum(other) FROM t;", "SELECT id FROM t ORDER BY other LIMIT 1;", "SELECT count(*) FROM t JOIN t AS y;"] {
+        assert !narrowRead(sql,frames,source.data.view_of(),mut eng)
+    }
+}
+
+test "a self-join may share the scan only for opposite unique rowids" {
+    let source=Engine {data:std.bytes.Bytes.new(),snapshot:std.bytes.Bytes.new()}
+    assert runScript("CREATE TABLE t(id INTEGER PRIMARY KEY,g INTEGER,x INTEGER);INSERT INTO t VALUES(1,1,7),(2,2,NULL),(3,2,9);",mut source)==0
+    let eng=Engine {data:std.bytes.Bytes.new(),snapshot:std.bytes.Bytes.new()}
+    let frames:Vec<i64> = []
+    assert narrowRead("SELECT count(*),sum(l.x+r.x),min(r.x-l.g) FROM t l JOIN t r ON r.id=l.id WHERE l.id>1;",frames,source.data.view_of(),mut eng)
+    assert eng.out.to_str()?=="2|18|7\n"
+    assert narrowRead("SELECT l.g,count(*),sum(r.x+l.x) FROM t l INNER JOIN t r USING(id) GROUP BY l.g ORDER BY l.g;",frames,source.data.view_of(),mut eng)
+    assert eng.out.to_str()?=="1|1|14\n2|2|18\n"
+    for cond in ["l.id=l.id","l.id=r.g","l.g=r.g","l.id=r.id AND r.g=1","l.id=r.id+1"] {
+        assert !narrowRead("SELECT count(*) FROM t l JOIN t r ON $cond;",frames,source.data.view_of(),mut eng)
+    }
+}

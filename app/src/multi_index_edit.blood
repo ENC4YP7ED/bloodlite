@@ -1,0 +1,279 @@
+namespace bloodlite
+
+// Resolve the order exactly once. Every secondary leaf must release
+// the same selected identities in that order, even when it uses a
+// different collation, column order or predicate.
+fn planMultipleIndexes(mut t:Table,db:Database,events:Vec<Mutation>,filter:Expr,source:u64,deleting:bool,returningRows:bool,sensitive:bool) {
+    let old=db.tables[source]
+    let removed=if deleting {events.len()} else {0u64}
+    if t.rows.len()+removed!=old.rows.len() || 8+6*old.rows.len()>db.pageSize ||
+       t.primary.rebuild || (t.without && t.primary.columns.is_empty()) {return}
+    if !deleting && t.without && fieldsTouchIndex(t,t.primary,events[0].fields) {return}
+    let best=db.objects.len()
+    let prefix:u64=0
+    let range:u64=0
+    let width=std.u64.MAX
+    for i in 0..db.objects.len() {
+        let obj=db.objects[i]
+        if obj.kind!="index" || !same(obj.tbl,t.name) {continue}
+        if obj.columns.is_empty() || !obj.expressions.is_empty() || obj.rebuild || obj.root<2 || obj.root==t.root {return}
+        if !deleting && fieldsTouchIndex(t,obj,events[0].fields) {return}
+        let eligible=try {deleteViaIndex(t,obj,filter)?} catch {_=>{return}}
+        if returningRows {continue}
+        let like= obj.predicate.is_empty() && prefixLikeSearch(obj,filter,sensitive)
+        if !eligible && !like {continue}
+        let n:u64=0
+        let edges:u64=0
+        for k in 0..obj.columns.len() {
+            let b=qsBounds(t,filter,obj,k)
+            if b.eq {n+=1;continue}
+            if b.low {edges+=1}
+            if b.high {edges+=1}
+            break
+        }
+        if like && n==0 {edges=2}
+        let key=storageKey(obj,t)
+        let size=editKeyWidth(t,key,filter)
+        if best==db.objects.len() || n>prefix || (n==prefix && edges>range) ||
+            (n==prefix && edges==range && size<=width) {
+            best=i
+            prefix=n
+            range=edges
+            width=size
+        }
+    }
+    if best==db.objects.len() && !deleting {return}
+    if deleting && !returningRows && (filter.op=="OR" || filter.op=="AND") && (best==db.objects.len() || (prefix==0 && range==0)) {
+        let pairs=try {orDeleteKeys(db,old,filter,events,sensitive)?} catch {_=>{return}}
+        if pairs.len()==events.len() {t.keyEdits=pairs;return}
+    }
+    let scan=Map.new<i64,i64>()
+    if best<db.objects.len() {
+        let obj=db.objects[best]
+        let index=try {indexTable(obj,old)?} catch {_=>{return}}
+        let sorted=storageSorted(db.encoding,storageKey(obj,index),index)
+        for k in 0..sorted.len() {scan.insert(index.rows[sorted[k]].id,k.to_i64())}
+    }
+    let primary=Map.new<i64,i64>()
+    if t.without {
+        let keys=storageSorted(db.encoding,t.primary,old)
+        for i in 0..keys.len() {primary.insert(old.rows[keys[i]].id,i.to_i64())}
+    }
+    let selected:Vec<(i64,i64)> = []
+    for event in events {
+        let id=event.prior.id
+        let key=if t.without {primary.get(id) ?? -1} else {id}
+        let pos=if best==db.objects.len() {key} else {scan.get(id) ?? -1}
+        if (t.without && key<0) || (best<db.objects.len() && pos<0) {return}
+        selected.push((pos,key))
+    }
+    selected.sort_by {a,b=>a.0.cmp(b.0)}
+    for item in selected {t.keyEdits.push((item.1,item.1))}
+}
+
+// Map old table keys to each secondary's own directory slots. The old
+// table was decoded from the pre-edit image, so WITHOUT ROWID rows are
+// already in primary-key order. No rowid is stored in those records.
+fn secondaryDeleteOrder(old:Table,t:Table,obj:SchemaObject,encoding:u64) -> Vec<(i64,i64)> fails {Problem} {
+    secondaryDeleteOrderForKeys(old,t.keyEdits,obj,encoding)?
+}
+fn secondaryDeleteOrderForKeys(old:Table,edits:Vec<(i64,i64)>,obj:SchemaObject,encoding:u64) -> Vec<(i64,i64)> fails {Problem} {
+    let rows=indexTable(obj,old)?
+    let keys=storageSorted(encoding,storageKey(obj,rows),rows)
+    let slots=Map.new<i64,i64>()
+    for k in 0..keys.len() {slots.insert(rows.rows[keys[k]].id,k.to_i64())}
+    let order:Vec<(i64,i64)> = []
+    for pair in edits {
+        let id=pair.0
+        if old.without {
+            if id<0 || id.to_u64()>=old.rows.len() {return []}
+            id=old.rows[id.to_u64()].id
+        }
+        order.push((pair.0,slots.get(id) ?? -1))
+    }
+    order
+}
+
+// A split catalog still uses the original table's single leaf. Respect a
+// stable-key UPDATE's scan order in the branch-preserving pager as well.
+fn replayOrderedUpdate(prior:[u8],mut image:std.bytes.Bytes,base:u64,packed:[u8],t:Table,wipe:bool) -> bool fails {std.Malformed,std.NotFound} {
+    if t.keyEdits.is_empty() || t.individualDelete || t.rewriteKeys {return false}
+    for pair in t.keyEdits {if pair.0!=pair.1 {return false}}
+    let page=std.bytes.Bytes.new()
+    if !replayKeyEdits(prior[base..base+packed.len()],packed,mut page,t,wipe)? {return false}
+    image.copy_from_slice(base,page,0,packed.len())
+    true
+}
+
+// LIKE bounds a NOCASE key by default or a BINARY key in sensitive mode.
+fn prefixLikeSearch(obj:SchemaObject,e:Expr,sensitive:bool) -> bool {
+    if e.op=="AND" {return prefixLikeSearch(obj,e.args[0],sensitive) || prefixLikeSearch(obj,e.args[1],sensitive)}
+    if e.op!="LIKE" || e.args.len()!=2 || e.args[0].op!="" || e.args[0].val.kind!=3 ||
+        e.args[1].op!="COL" || obj.columns[0]!=e.args[1].index {return false}
+    let coll=if obj.collations.is_empty() || obj.collations[0]=="" {"BINARY"} else {obj.collations[0].clone()}
+    if !same(coll,if sensitive {"BINARY"} else {"NOCASE"}) {return false}
+    let pattern=e.args[0].val.text
+    !pattern.is_empty() && !pattern.starts_with("%") && !pattern.starts_with("_")
+}
+
+// Top-level conjuncts are already true for all retained events. Seek
+// through one indexed disjunction and do not re-evaluate its siblings.
+fn deleteOrCandidates(e:Expr,mut choices:Vec<Expr>) {
+    if e.op=="OR" {choices.push(e.clone())}
+    else if e.op=="AND" {for child in e.args {deleteOrCandidates(child,mut choices)}}
+}
+fn deleteResidualCovered(t:Table,key:SchemaObject,e:Expr) -> bool {
+    if e.op=="OR" {return true}
+    if e.op=="AND" {return deleteResidualCovered(t,key,e.args[0]) && deleteResidualCovered(t,key,e.args[1])}
+    bcCovered(t,key,e)
+}
+
+// A nested conjunction restricts only its own subscan. Retain the
+// restriction for deciding which probe reached a key first. Do not
+// promote it to an index constraint or expand products of alternatives.
+struct DeleteProbe {seek:Expr, gate:Expr}
+fn flattenDeleteOr(e:Expr,gate:Expr,mut arms:Vec<DeleteProbe>) -> bool {
+    if e.op=="OR" {
+        for child in e.args {if !flattenDeleteOr(child,gate,mut arms) {return false}}
+        return true
+    }
+    if e.op=="AND" {
+        for i in 0..e.args.len() {
+            if e.args[i].op!="OR" {continue}
+            let residual=e.args[1-i]
+            if !literalDeleteArm(residual) {return false}
+            let next=if gate.op=="" {residual.clone()} else {Expr {op:"AND",args:[gate.clone(),residual.clone()]}}
+            return flattenDeleteOr(e.args[i],next,mut arms)
+        }
+    }
+    if !literalDeleteArm(e) {return false}
+    arms.push(DeleteProbe {seek:e.clone(),gate:gate.clone()})
+    true
+}
+
+fn deleteProbeField(e:Expr) -> bool {e.op=="COL" || e.op=="ROWID"}
+
+// Only literal comparisons can safely be re-evaluated to label each
+// previously selected row with its first matching arm.
+fn literalDeleteArm(e:Expr) -> bool {
+    if e.op=="AND" {return literalDeleteArm(e.args[0]) && literalDeleteArm(e.args[1])}
+    if e.op=="UNARYNOT" && e.args.len()==1 {return literalDeleteArm(e.args[0])}
+    if e.op=="LIKE" && e.args.len()==2 {return e.args[0].op=="" && e.args[1].op=="COL"}
+    if (e.op=="BETWEEN" || e.op=="IN") && e.args.len()>=2 && deleteProbeField(e.args[0]) {
+        for k in 1..e.args.len() {if e.args[k].op!="" {return false}}
+        return true
+    }
+    if e.args.len()!=2 || (e.op!="=" && e.op!="==" && e.op!=">" && e.op!=">=" && e.op!="<" && e.op!="<=" &&
+        e.op!="<>" && e.op!="!=" && e.op!="IS" && e.op!="IS NOT") {return false}
+    if (e.op=="IS" || e.op=="IS NOT") && e.args[1].boolean {return false}
+    (deleteProbeField(e.args[0]) && e.args[1].op=="") || (deleteProbeField(e.args[1]) && e.args[0].op=="")
+}
+fn orDeleteKeys(db:Database,old:Table,e:Expr,events:Vec<Mutation>,sensitive:bool) -> Vec<(i64,i64)> fails {Problem} {
+    let choices:Vec<Expr> = []
+    deleteOrCandidates(e,mut choices)
+    for choice in choices {
+        let arms:Vec<DeleteProbe> = []
+        if !flattenDeleteOr(choice,Expr {},mut arms) || arms.len()<2 {continue}
+        let pairs=deleteProbeOrder(db,old,e,events,arms,sensitive)?
+        if pairs.len()==events.len() {return pairs}
+    }
+    []
+}
+fn deleteProbeOrder(db:Database,old:Table,e:Expr,events:Vec<Mutation>,arms:Vec<DeleteProbe>,sensitive:bool) -> Vec<(i64,i64)> fails {Problem} {
+    let order:Vec<(i64,i64)> = []
+    // An equality chain on the leading primary field is a single
+    // membership probe in primary order, not a series of scans.
+    if old.without && qsBounds(old,e,old.primary,0).eq {return []}
+    if !old.without && qeBounds(old,e,std.u64.MAX).eq {return []}
+    let work:u64=0
+    let session=Session {encoding:db.encoding}
+    session.settings.sensitive=sensitive
+    let broad:u64=0
+    let extraRead=false
+    let compactScan=false
+    let seen=Set.new<i64>()
+    let rank=Map.new<i64,i64>()
+    if old.without {
+        let keys=storageSorted(db.encoding,old.primary,old)
+        for k in 0..keys.len() {rank.insert(old.rows[keys[k]].id,k.to_i64())}
+    }
+    for probe in arms {
+        let arm=probe.seek
+        let best=db.objects.len()
+        for i in 0..db.objects.len() {
+            let obj=db.objects[i]
+            if obj.kind!="index" || !same(obj.tbl,old.name) {continue}
+            let bounds=qsBounds(old,arm,obj,0)
+            if !bounds.eq && !bounds.low && !bounds.high {
+                if !obj.predicate.is_empty() || !prefixLikeSearch(obj,arm,sensitive) {continue}
+            } else if !deleteViaIndex(old,obj,arm)? {continue}
+            if best==db.objects.len() || bounds.eq || !qsBounds(old,arm,db.objects[best],0).eq {best=i}
+        }
+        let primary=if old.without {qsBounds(old,arm,old.primary,0)} else {qeBounds(old,arm,std.u64.MAX)}
+        if primary.eq || (best==db.objects.len() && !old.without && (primary.low || primary.high)) {
+            best=db.objects.len()+1
+        }
+        if best==db.objects.len() {return []}
+        if best<db.objects.len() {
+            let obj=db.objects[best]
+            let bounds=qsBounds(old,arm,obj,0)
+            if !bounds.eq && bounds.low!=bounds.high {
+                broad+=1
+                let key=storageKey(obj,old)
+                // Sum one-sided range costs relative to the same table
+                // population. A covering walk saves the second seek.
+                if !old.without {
+                    let path=QStatRoute {}
+                    let used=Set.new<u64>()
+                    let weight=qsWidth(old,key,used,mut path)
+                    let cost=if bcCovered(old,key,e) {weight} else {qCostPlus(weight,16)}
+                    work=if broad==1 {cost} else {qCostPlus(work,cost)}
+                    // qsRange discounts a single endpoint by 20 log units.
+                    if work>20+16 {return []}
+                }
+                if !bcCovered(old,key,arm) || !bcCovered(old,key,probe.gate) ||
+                    !deleteResidualCovered(old,key,e) {extraRead=true}
+                if key.columns.len()<old.cols.len() && bcCovered(old,key,e) {compactScan=true}
+            }
+        }
+        let hit=Set.new<i64>()
+        for event in events {
+            if !seen.contains(event.prior.id) && truth(evalExpr(arm,event.prior,session)?) &&
+                (probe.gate.op=="" || truth(evalExpr(probe.gate,event.prior,session)?)) {
+                let _=hit.insert(event.prior.id)
+                let _=seen.insert(event.prior.id)
+            }
+        }
+        if best>db.objects.len() && !old.without {
+            // modifyRows collects the distinct rowids in numeric order.
+            for event in events {
+                let id=event.prior.id
+                if hit.contains(id) {order.push((id,id))}
+            }
+            continue
+        }
+        let obj=if best>db.objects.len() {old.primary.clone()} else {storageKey(db.objects[best],old)}
+        for k in storageSorted(db.encoding,obj,old) {
+            let id=old.rows[k].id
+            if hit.contains(id) {
+                let key=if old.without {rank.get(id) ?? -1} else {id}
+                if old.without && key<0 {return []}
+                order.push((key,key))
+            }
+        }
+    }
+    // Disjoint, open-ended scans can cost more than walking a
+    // compact covering key or reading the primary records once.
+    if old.without && broad>1 && (extraRead || compactScan) {return []}
+    order
+}
+
+// Use the same logarithmic record-width estimate as SELECT. A full
+// covering route avoids the additional row lookup on equal constraints.
+fn editKeyWidth(t:Table,key:SchemaObject,filter:Expr) -> u64 {
+    let path=QStatRoute {}
+    let used=Set.new<u64>()
+    let units=qsWidth(t,key,used,mut path)
+    if bcCovered(t,key,filter) {return units}
+    units+16
+}

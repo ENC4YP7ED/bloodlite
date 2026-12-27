@@ -1,0 +1,237 @@
+namespace bloodlite
+
+// Shell digest functions operate on the full byte string, including NULs.
+// The SHA-1 message length and words are big endian. Keeping each word in
+// a wide register makes the modulo-2^32 additions explicit.
+priv fn shaOneRotate(v:u64,bits:u64) -> u64 {
+    ((v<<bits) | (v>>(32-bits))) & 0xffffffff
+}
+priv fn shaOneDigest(input:[u8]) -> Vec<u8> {
+    let a:u64=0x67452301
+    let b:u64=0xefcdab89
+    let c:u64=0x98badcfe
+    let d:u64=0x10325476
+    let e:u64=0xc3d2e1f0
+    let words=Vec.with_capacity<u64>(16)
+    for i in 0..16 {words.push(0)}
+    let count=(input.len()+72)/64
+    for block in 0..count {
+        let start=block*64
+        for i in 0..16 {
+            let at=start+i*4
+            if at+4<=input.len() {words[i]=be(input,at,4);continue}
+            let x:u64=0
+            for j in at..at+4 {
+                x=x<<8
+                if j<input.len() {x=x|input[j].to_u64()}
+                else if j==input.len() {x=x|128}
+                else if j>=count*64-8 {x=x|(((input.len()*8)>>((count*64-1-j)*8))&255)}
+            }
+            words[i]=x
+        }
+        let v=a
+        let w=b
+        let x=c
+        let y=d
+        let z=e
+        for t in 0..80 {
+            let k=t%16
+            if t>=16 {
+                let r=words[(t-3)%16] ^ words[(t-8)%16] ^ words[(t-14)%16] ^ words[k]
+                words[k]=shaOneRotate(r,1)
+            }
+            let f:u64=0
+            if t<20 {f=(y ^ (w & (x ^ y)))+0x5a827999}
+            else if t<40 {f=(w ^ x ^ y)+0x6ed9eba1}
+            else if t<60 {f=((w & x) | (y & (w | x)))+0x8f1bbcdc}
+            else {f=(w ^ x ^ y)+0xca62c1d6}
+            let next=(shaOneRotate(v,5)+f+z+words[k]) & 0xffffffff
+            z=y
+            y=x
+            x=shaOneRotate(w,30)
+            w=v
+            v=next
+        }
+        a=(a+v)&0xffffffff
+        b=(b+w)&0xffffffff
+        c=(c+x)&0xffffffff
+        d=(d+y)&0xffffffff
+        e=(e+z)&0xffffffff
+    }
+    let out=Vec.with_capacity<u8>(20)
+    for x in [a,b,c,d,e] {
+        for j in 0..4 {out.push((x>>((3-j)*8)).to_u8())}
+    }
+    out
+}
+
+// Keccak-f[1600] lanes are indexed by x + 5*y. All four SHA-3 output
+// sizes fit in one rate block, so squeezing needs no extra permutation.
+priv fn shaThreePermutation(mut state:Vec<u64>,mut scratch:Vec<u64>,mut col:Vec<u64>,rounds:[u64],rotations:[u64]) {
+    for rc in rounds {
+        for x in 0..5 {
+            col[x]=state[x] ^ state[x+5] ^ state[x+10] ^ state[x+15] ^ state[x+20]
+        }
+        for x in 0..5 {
+            let right=col[(x+1)%5]
+            let delta=col[(x+4)%5] ^ ((right<<1) | (right>>63))
+            for y in 0..5 {
+                let lane=x+5*y
+                let z=state[lane] ^ delta
+                let r=rotations[lane]
+                scratch[y+5*((2*x+3*y)%5)]=if r==0 {z} else {(z<<r) | (z>>(64-r))}
+            }
+        }
+        for y in 0..5 {
+            let j=y*5
+            for x in 0..5 {
+                let next=scratch[j+(x+1)%5]
+                let last=scratch[j+(x+2)%5]
+                state[j+x]=scratch[j+x] ^ (last ^ (next & last))
+            }
+        }
+        state[0]=state[0] ^ rc
+    }
+}
+priv fn shaThreeDigest(input:[u8],bits:u64) -> Vec<u8> {
+    let rounds=[0x0000000000000001u64,0x0000000000008082,0x800000000000808a,0x8000000080008000,
+        0x000000000000808b,0x0000000080000001,0x8000000080008081,0x8000000000008009,
+        0x000000000000008a,0x0000000000000088,0x0000000080008009,0x000000008000000a,
+        0x000000008000808b,0x800000000000008b,0x8000000000008089,0x8000000000008003,
+        0x8000000000008002,0x8000000000000080,0x000000000000800a,0x800000008000000a,
+        0x8000000080008081,0x8000000000008080,0x0000000080000001,0x8000000080008008]
+    let rotations=[0u64,1,62,28,27,36,44,6,55,20,3,10,43,25,39,41,45,15,21,8,18,2,61,56,14]
+    let state=Vec.with_capacity<u64>(25)
+    let scratch=Vec.with_capacity<u64>(25)
+    let col=Vec.with_capacity<u64>(5)
+    for i in 0..25 {state.push(0);scratch.push(0)}
+    for i in 0..5 {col.push(0)}
+    let rate=200-bits/4
+    let blocks=input.len()/rate+1
+    for b in 0..blocks {
+        for i in 0..rate/8 {
+            let word:u64=0
+            for j in 0..8 {
+                let n=b*rate+i*8+j
+                let byte=if n<input.len() {input[n].to_u64()} else if n==input.len() {6u64} else {0u64}
+                word=word | (byte<<(j*8))
+            }
+            state[i]=state[i] ^ word
+        }
+        if b+1==blocks {state[rate/8-1]=state[rate/8-1] ^ 0x8000000000000000}
+        shaThreePermutation(mut state,mut scratch,mut col,rounds,rotations)
+    }
+    let out=Vec.with_capacity<u8>(bits/8)
+    for i in 0..bits/8 {out.push((state[i/8]>>((i%8)*8)).to_u8())}
+    out
+}
+fn shellDigest(op:str,args:Vec<Value>) -> Value fails {Problem} {
+    let size=if args.len()==2 {integerValue(args[1]).to_i32().to_i64()} else {256i64}
+    if size!=224 && size!=256 && size!=384 && size!=512 {
+        fail Problem {message:"SHA3 size should be one of: 224 256 384 512",runtime:true}
+    }
+    if args[0].kind==0 {return Value {}}
+    let bytes=valueBytes(args[0])
+    let digest=if op=="SHA3" {shaThreeDigest(bytes,size.to_u64())} else {shaOneDigest(bytes)}
+    if op=="SHA1" {return txt(std.enc.hex_str_in(digest,.Lower))}
+    Value {kind:4,text:std.enc.hex_str_in(digest,.Upper)}
+}
+
+// The query and aggregate extensions frame SQL values by storage class.
+// Numbers keep all eight bytes, including the sign of a floating zero.
+// Text and blobs carry their byte length, including any embedded NUL.
+fn digestField(mut out:std.bytes.Bytes,v:Value) {
+    if v.kind==0 {out.push_byte(78);return}
+    if v.kind==1 {out.push_byte(73);out.push_u64_be(v.num.to_u64());return}
+    if v.kind==2 {out.push_byte(70);out.push_u64_be(v.real.to_bits());return}
+    let bytes=valueBytes(v)
+    let size=bytes.len()
+    out.push_byte(if v.kind==4 {66u8} else {84u8})
+    out.push_str("$size:")
+    out.push_bytes(bytes)
+}
+
+fn digestResult(data:[u8],bits:u64) -> Value {
+    if bits==0 {return txt(std.enc.hex_str_in(shaOneDigest(data),.Lower))}
+    Value {kind:4,text:std.enc.hex_str_in(shaThreeDigest(data,bits),.Upper)}
+}
+
+fn digestGroup(e:Expr,t:Table,ids:Vec<u64>,s:Session) -> Value fails {Problem} {
+    let out=std.bytes.Bytes.new()
+    let bits:u64=256
+    let seen=Set.new<str>()
+    if e.distinct && e.args.len()!=1 {fail Problem {message:"DISTINCT aggregates must have exactly one argument"}}
+    for i in ids {
+        if !e.filter.is_empty() && !truth(evalExpr(e.filter[0],t.rows[i],s)?) {continue}
+        let value=evalExpr(e.args[0],t.rows[i],s)?
+        if e.distinct && !seen.insert(qKey(qOrderVal(value,e.args[0].collate))) {continue}
+        if e.args.len()>1 {
+            let b=integerValue(evalExpr(e.args[1],t.rows[i],s)?).to_i32().to_i64()
+            if out.len()==0 && (b==224 || b==384 || b==512) {bits=b.to_u64()}
+        }
+        digestField(mut out,value)
+    }
+    if out.len()==0 {return Value {}}
+    digestResult(out.view_of(),bits)
+}
+
+fn digestSqlError(sql:str,start:u64,stop:u64,p:Problem) -> Problem {
+    let end=stop
+    if p.pos>=0 && p.message.starts_with("near \"") {
+        let marker=p.pos.to_u64()+start
+        let cursor=cursorOf(sql[start..stop])
+        let delta=stop-start-cursor.sql.len()
+        for tok in cursor.ts {
+            if start+delta+tok.start==marker {end=start+delta+tok.end;break}
+        }
+    }
+    let fragment=sql[start..end].clone()
+    Problem {runtime:true,message:"error SQL statement [$fragment]: ${p.message}"}
+}
+
+fn digestQuery(op:str,args:Vec<Value>,s:Session) -> Value fails {Problem} {
+    let bits=if args.len()==2 {integerValue(args[1]).to_i32().to_i64()} else {256i64}
+    if bits!=224 && bits!=256 && bits!=384 && bits!=512 {
+        fail Problem {message:"SHA3 size should be one of: 224 256 384 512",runtime:true}
+    }
+    if args[0].kind==0 {return Value {}}
+    if s.inTrigger {fail Problem {message:"unsafe use of ${std.text.ascii_lower_str(op)}()"}}
+    let call=if op=="SHA1_QUERY" {1u8} else {2u8}
+    if (s.digestCalls & call)!=0 {
+        fail Problem {message:"recursive use of ${std.text.ascii_lower_str(op)}()",runtime:true}
+    }
+    let raw=valueBytes(args[0])
+    let sql=plain(textFromBytes(raw[0..rawEnd(raw)]))
+    let out=std.bytes.Bytes.new()
+    let db=Connection.new()
+    if s.schemaSource!=0 {
+        db.engine.db=std.hot.try_with_box_mut<ShellLookup,Database>(s.schemaSource,|mut info|{info.queryDb.clone()}) ?? Database {tables:[]}
+    }
+    db.engine.state=s
+    db.engine.state.schemaSource=0
+    db.engine.state.digestCalls=s.digestCalls|call
+    db.engine.state.queryOnly=true
+    db.engine.memoryOnly=true
+    let off:u64=0
+    while off<sql.len() {
+        let start=off
+        let prepared=try {db.prepare_next(sql,mut off)?} catch {p=>{fail digestSqlError(sql,start,off,p)}}
+        let st=prepared ?? {
+            // SHA-1 records a trailing, empty prepare. SHA-3 skips it.
+            if op=="SHA1_QUERY" {out.push_str("S0:")}
+            break
+        }
+        let source=sql[start..off].clone()
+        if !st.is_readonly() {fail Problem {message:"non-query: [$source]",runtime:true}}
+        let size=source.len()
+        out.push_str("S$size:")
+        out.push_str(source)
+        try {
+            while st.step(mut db)? {
+                out.push_byte(82)
+                for k in 0..st.column_count() {digestField(mut out,st.column(k)?)}
+            }
+        } catch {p=>{fail Problem {message:p.message,runtime:true}}}
+    }
+    digestResult(out.view_of(),if op=="SHA1_QUERY" {0u64} else {bits.to_u64()})
+}

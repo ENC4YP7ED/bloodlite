@@ -1,0 +1,97 @@
+namespace bloodlite
+
+// The deferred opener has validated the catalog, page ownership, key
+// order and every packed record. Row positions therefore map to cell
+// slots in leaf order. Recheck each selected cell against the cached key.
+// Keep every changed leaf private until the last assignment succeeds.
+struct UpdatePatch {base:u64,page:std.bytes.Bytes}
+fn stageDeferredSet(d:[u8],width:u64,t:Table,shape:Table,changes:Vec<Assignment>,selected:Vec<u64>,s:Session,mut edits:Vec<UpdatePatch>) -> bool fails {std.Malformed,Problem} {
+    if selected.is_empty() {return true}
+    let root=d[width..2*width]
+    let branch=root[0]==5
+    let children=if branch {be(root,3,2)+1} else {1u64}
+    let floats=Vec.with_capacity<bool>(t.cols.len())
+    for col in t.cols {floats.push(real_decl(col.decl))}
+    let cell=std.bytes.Bytes.new()
+    let extra=std.bytes.Bytes.new()
+    let tags=std.bytes.Bytes.new()
+    let body=std.bytes.Bytes.new()
+    let first:u64=0
+    let at:u64=0
+    for i in 0..children {
+        if at==selected.len() {break}
+        let base=width
+        if branch {
+            let ptr=if i+1==children {8u64} else {be(root,12+2*i,2)}
+            if ptr+4>width {return false}
+            let no=be(root,ptr,4)
+            if no<3 || no>d.len()/width {return false}
+            base=(no-1)*width
+        }
+        let page=d[base..base+width]
+        let n=be(page,3,2)
+        if page[0]!=13 || n==0 || 8+2*n>width || first+n>t.rows.len() {return false}
+        if selected[at]>=first+n {first+=n;continue}
+        if be(page,1,2)!=0 || page[7]!=0 {return false}
+        let patch=std.bytes.Bytes.new()
+        while at<selected.len() && selected[at]<first+n {
+            let j=selected[at]
+            if j<first || !t.rows[j].cells.is_empty() {return false}
+            at+=1
+            let pos=8+2*(j-first)
+            let start=be(page,pos,2)
+            let end=if j==first {width} else {be(page,pos-2,2)}
+            if start<8+2*n || start>=end || end>width {return false}
+            let p=start
+            let bytes=read_var(page,mut p)?
+            let key=read_var(page,mut p)?.to_i64()
+            if key!=t.rows[j].id || bytes==0 || bytes>width-35 || p+bytes!=end {return false}
+            let old=extractTypedRecord(1,page[p..end],key,t.cols,floats)?
+            let row=emptyRow()
+            if !applySet(shape,old,old,changes,s,"",mut row)? || row.id!=key {return false}
+            if sameStoredRow(row,old) {continue}
+            // A resized cell, overflow or unsupported tag belongs to the
+            // general allocator. A same-width replacement retains offsets.
+            if packWithBuffers(1,width,row,t.cols,mut cell,mut extra,[],mut tags,mut body)!="" ||
+                !extra.is_empty() || cell.len()!=end-start {return false}
+            let raw=cell.view_of()
+            let head:u64=0
+            let size=read_var(raw,mut head)?
+            if read_var(raw,mut head)?.to_i64()!=key || size+head!=raw.len() ||
+                !validDeferredRecord(raw[head..raw.len()],t.cols)? {return false}
+            if patch.is_empty() {patch.push_bytes(page)}
+            patch.copy_from_slice(start,cell,0,cell.len())
+        }
+        if !patch.is_empty() {edits.push(UpdatePatch {base,page:patch})}
+        first+=n
+    }
+    at==selected.len()
+}
+
+// The rowid cache has no values to sum. A simple aggregate can instead
+// consume the current image through the ordinary packed integer scanner.
+// Reject nested queries, table functions and further clauses before binding.
+fn deferredAggregate(c:Cursor,d:[u8],s:Session) -> Option<ResultSet> fails {Problem} {
+    if s.describe || c.ts.len()<7 || c.ts.len()>128 || !c.input.is_empty() {return .None}
+    let q=c.clone()
+    need(mut q,"SELECT")?
+    loop (i:u64=0) {
+        let op=peek(q)
+        if op!="SUM" && op!="MIN" && op!="MAX" && op!="COUNT" {return .None}
+        q.at+=1
+        need(mut q,"(")?
+        if !eat(mut q,"*") {
+            let _=ident(mut q)?
+            if eat(mut q,".") {let _=ident(mut q)?}
+        }
+        need(mut q,")")?
+        if eat(mut q,"AS") {let _=ident(mut q)?}
+        if !eat(mut q,",") {break}
+        continue(i+1)
+    }
+    need(mut q,"FROM")?
+    let name=dbName(mut q)?
+    if !done(q) || qFunctionName(name) {return .None}
+    let source=c.clone()
+    narrowQuery(mut source,d,s,mut q,false,true)?
+}

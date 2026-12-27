@@ -1,0 +1,313 @@
+namespace bloodlite
+
+// Shell tests are session-local. A test remains named until checked even if
+// a subsequent .output command switches the stream back to the console.
+struct ShellCheckState {
+    name:str="",prefix:str="",capture:bool=false,shown:bool=false
+    body:std.bytes.Bytes=std.bytes.Bytes.new()
+    diagnostics:std.bytes.Bytes=std.bytes.Bytes.new()
+    total:u64=0,failed:u64=0
+    binaryFrom:i64=-1,fileText:bool=false
+    switches:Vec<u64> = []
+    errorSwitches:Vec<u64> = []
+}
+struct CheckWord {word:str,at:u64,raw:std.bytes.Bytes}
+
+fn collectCheck(out:u64,errors:u64,mut eng:Engine) -> bool {
+    if eng.checks.body.len()+(eng.out.len()-out)+(eng.errors.len()-errors)>67108864 {return false}
+    if eng.out.len()>out {
+        eng.checks.body.push_bytes(eng.out.view_range(out,eng.out.len()))
+        eng.out.truncate(out)
+    }
+    if eng.errors.len()>errors {
+        eng.checks.body.push_str(eng.errors[errors..eng.errors.len()])
+        eng.errors=eng.errors[0..errors].clone()
+    }
+    true
+}
+
+fn finishChecks(mut eng:Engine) -> i64 {
+    let n=eng.checks.total
+    let bad=eng.checks.failed
+    let unit=if n==1 {"test"} else {"tests"}
+    let errors=if bad==1 {"error"} else {"errors"}
+    eng.out.push_str("$n $unit run with $bad $errors\n")
+    if bad==0 {0} else {1}
+}
+
+fn checkWords(sql:str,start:u64) -> Vec<CheckWord> {
+    let words:Vec<CheckWord> = []
+    let i=start
+    while i<sql.len() {
+        if sql.byte(i)<=32 {i+=1;continue}
+        let at=if sql.byte(i)==34 || sql.byte(i)==39 {i+1} else {i}
+        let v=shellTextArg(sql,mut i)
+        words.push(CheckWord {at,word:std.text.from_utf8_lossy(v.view_of()),raw:v})
+    }
+    words
+}
+
+fn checkLocation(c:Cursor,eng:Engine,autoName:bool) -> str {
+    if eng.startup {return if autoName {":0"} else {"(null):0"}}
+    if eng.opt.source!=0 {return "<cmdline>:0"}
+    "<stdin>:${c.line}"
+}
+fn checkPrefix(c:Cursor,eng:Engine) -> str {
+    if (eng.startup || eng.opt.source==0) && !eng.checks.prefix.is_empty() {return "${eng.checks.prefix} "}
+    if eng.startup {return "line 0: "}
+    if eng.opt.source!=0 {return "argv[${eng.opt.source}]: "}
+    "line ${c.line}: "
+}
+fn checkError(c:Cursor,at:u64,msg:str,mut eng:Engine) {
+    let p=checkPrefix(c,eng)
+    let reverse=at>msg.len()+5
+    let pad=std.text.repeat(" ",if reverse {at-msg.len()-4} else {at})
+    let note=if reverse {"$msg ---^"} else {"^--- $msg"}
+    shellDotError("$p${c.sql}\n$p$pad$note\n",mut eng)
+}
+
+fn startCheck(c:Cursor,words:Vec<CheckWord>,mut eng:Engine) -> bool {
+    let named=false
+    let name=""
+    let i:u64=0
+    while i<words.len() {
+        let w=words[i].word
+        if w=="--error-prefix" || w=="-error-prefix" {
+            if i+1==words.len() {checkError(c,words[i].at,"missing argument",mut eng);return false}
+            i+=1
+            eng.checks.prefix=words[i].word.clone()
+        } else if !named {
+            name=w.clone()
+            named=true
+        } else {checkError(c,words[i].at,"unknown option",mut eng);return false}
+        i+=1
+    }
+    shellResetStream(mut eng)
+    eng.checks.name=if named {name} else {checkLocation(c,eng,true)}
+    eng.checks.body.clear()
+    eng.checks.capture=true
+    eng.outputMount=0
+    eng.outputOnce=false
+    true
+}
+
+fn checkLeft(s:[u8]) -> u64 {
+    let i:u64=0
+    while i<s.len() && radixWhitespace(s[i]) {i+=1}
+    i
+}
+fn checkRight(s:[u8]) -> u64 {
+    let end=s.len()
+    while end>0 && radixWhitespace(s[end-1]) {end-=1}
+    end
+}
+fn checkEqual(raw:[u8],expected:[u8]) -> bool {
+    let a=checkLeft(raw)
+    let b=checkLeft(expected)
+    if a==raw.len() || b==expected.len() {return a==raw.len() && b==expected.len()}
+    let n=checkRight(raw)-a
+    if n!=checkRight(expected)-b {return false}
+    for i in 0..n {
+        if raw[a+i]!=expected[b+i] && !(radixWhitespace(raw[a+i]) && radixWhitespace(expected[b+i])) {return false}
+    }
+    true
+}
+
+fn checkContains(text:[u8],pattern:[u8]) -> bool {
+    if pattern.is_empty() {return true}
+    if text.len()<pattern.len() {return false}
+    // Avoid rescanning long repeated prefixes when a substring almost matches.
+    let prefix:Vec<u64> = [0]
+    let n:u64=0
+    for i in 1..pattern.len() {
+        while n>0 && pattern[i]!=pattern[n] {n=prefix[n-1]}
+        if pattern[i]==pattern[n] {n+=1}
+        prefix.push(n)
+    }
+    n=0
+    for b in text {
+        while n>0 && b!=pattern[n] {n=prefix[n-1]}
+        if b==pattern[n] {n+=1}
+        if n==pattern.len() {return true}
+    }
+    false
+}
+
+// Unlike SQL GLOB, '?' consumes one output byte. '#' consumes an optional
+// sign followed by a maximal sequence of decimal digits. Only '*' needs
+// backtracking, so the matcher keeps a single restart position.
+fn checkGlob(input:[u8],expected:[u8],whole:bool) -> bool {
+    let p:Vec<u32> = []
+    if !whole {p.push(42)}
+    let start=checkLeft(expected)
+    let end=checkRight(expected)
+    if start<end {for i in start..end {p.push(expected[i].to_u32())}}
+    if !whole {p.push(42)}
+    let right=checkRight(input)
+    loop (i:u64=checkLeft(input),j:u64=0,star:u64=0,prior:u64=0) {
+        if j<p.len() && p[j]==42 {continue(i,j+1,j+1,i)}
+        if j==p.len() && i>=right {return true}
+        if i<input.len() && j<p.len() {
+            let b=input[i]
+            if p[j]==35 {
+                let k=i
+                if b==43 || b==45 {k+=1}
+                if k<input.len() && digit(input[k]) {
+                    while k<input.len() && digit(input[k]) {k+=1}
+                    continue(k,j+1,star,prior)
+                }
+            } else if p[j]==32 {
+                if radixWhitespace(b) {
+                    let k=i+1
+                    while k<input.len() && radixWhitespace(input[k]) {k+=1}
+                    let n=j+1
+                    while n<p.len() && p[n]==32 {n+=1}
+                    continue(k,n,star,prior)
+                }
+            } else if p[j]==91 {
+                let next=globBracket(p,j+1,b.to_u32())
+                if next!=0 {continue(i+1,next,star,prior)}
+            } else if p[j]==63 || p[j]==b.to_u32() {continue(i+1,j+1,star,prior)}
+        }
+        if star==0 || prior>=input.len() {return false}
+        continue(prior+1,star,star,prior+1)
+    }
+}
+
+fn describeCheck(s:[u8],expected:bool,mut out:std.bytes.Bytes) {
+    if s.is_empty() || s[s.len()-1]!=10 {
+        out.push_str(if expected {"Expected: ["} else {"Got:      ["})
+        out.push_bytes(s)
+        out.push_str("]\n")
+        return
+    }
+    let label=if expected {"──────────── Expected ────────────"} else {"────────────── Got ───────────────"}
+    out.push_str("╭${label}╮\n")
+    out.push_bytes(s)
+    out.push_str("╰${label}╯\n")
+}
+
+// Consume subsequent physical input lines without executing their content.
+fn checkHere(script:str,mark:str,mut off:u64,mut line:u64) -> str {
+    let body=""
+    while off<script.len() {
+        let a=off
+        while off<script.len() && script.byte(off)!=10 {off+=1}
+        let end=if off>a && script.byte(off-1)==13 {off-1} else {off}
+        if off<script.len() {off+=1}
+        line+=1
+        if script[a..end].starts_with(mark) {break}
+        body.push(script[a..end])
+        body.push("\n")
+    }
+    body
+}
+
+fn runCheck(c:Cursor,words:Vec<CheckWord>,script:str,mut off:u64,mut line:u64,mut eng:Engine) {
+    let mode=""
+    let keep=false
+    let invert=false
+    let raw=std.bytes.Bytes.new()
+    let supplied=false
+    let first:u64=1
+    for item in words {
+        let w=item.word
+        let key=if w.starts_with("--") {w[2..w.len()].clone()}
+            else if w.starts_with("-") {w[1..w.len()].clone()} else {""}
+        if key=="keep" || key=="show" {
+            keep=true
+            if key=="show" {eng.out.push_bytes(eng.checks.body.view_of())}
+        } else if key=="not" {invert=!invert}
+        else if key=="glob" || key=="allglob" || key=="any" || key=="exact" || key=="regexp" || key=="notglob" || key=="nowhere" {
+            if mode!="" && mode!=key {
+                eng.checks.capture=false
+                eng.checks.body.clear()
+                checkError(c,item.at,"incompatible with prior options",mut eng)
+                return
+            }
+            mode=key
+        } else {
+            if !supplied {first=item.at;supplied=true} else {raw.push_byte(32)}
+            raw.push_bytes(item.raw.view_of())
+        }
+    }
+    if mode=="notglob" || mode=="nowhere" {invert=!invert}
+    let pattern=std.text.from_utf8_lossy(raw.view_of())
+    if pattern.len()>2 && pattern.starts_with("<<") {
+        if eng.opt.source!=0 {
+            // Inline heredocs need a reader. Never dereference a nonexistent
+            // input stream for argv and startup dot commands.
+            eng.checks.capture=false
+            eng.checks.body.clear()
+            checkError(c,first,"heredoc requires stdin",mut eng)
+            return
+        }
+        pattern=checkHere(script,pattern[2..pattern.len()],mut off,mut line)
+        raw.clear()
+        raw.push_str(pattern)
+    }
+    let actual=if keep {eng.checks.body.clone()} else {std.mem.replace(mut eng.checks.body,std.bytes.Bytes.new())}
+    if !keep {eng.checks.capture=false}
+    let text=actual.view_of()
+    let expected=raw.view_of()
+    eng.checks.total+=1
+    let problem=""
+    let matched=if mode=="exact" {std.bytes.eq(text,expected)}
+        else if mode=="any" || mode=="nowhere" {checkContains(text,expected)}
+        else if mode=="regexp" {
+            try {reSearch(pattern,std.text.from_utf8_lossy(text),false)?} catch {p=>{problem=p.message.clone();false}}
+        } else if mode=="" {checkEqual(text,expected)}
+        else {checkGlob(text,expected,mode=="allglob")}
+    if !problem.is_empty() {
+        eng.checks.failed+=1
+        eng.checks.capture=false
+        eng.checks.body.clear()
+        checkError(c,first,"bad regexp",mut eng)
+        let prefix=checkPrefix(c,eng)
+        eng.errors.push("${prefix}bad regular expression: $problem\n")
+    } else if matched==invert {
+        eng.checks.failed+=1
+        let loc=checkLocation(c,eng,false)
+        eng.errors.push("$loc: .check failed for testcase ${eng.checks.name}\n")
+        // Failed checks can contain arbitrary bytes, including invalid UTF-8.
+        // Flush earlier messages first to keep stderr in command order.
+        eng.checks.diagnostics.push_str(eng.errors)
+        eng.errors=""
+        let trim=mode=="" || mode=="glob" || mode=="allglob" || mode=="notglob"
+        let a=if trim {checkLeft(expected)} else {0u64}
+        let b=if trim {checkLeft(text)} else {0u64}
+        describeCheck(expected[a..expected.len()],true,mut eng.checks.diagnostics)
+        describeCheck(text[b..text.len()],false,mut eng.checks.diagnostics)
+    }
+    if !keep && problem.is_empty() {eng.checks.name=""}
+}
+
+fn checkControl(c:Cursor,script:str,mut off:u64,mut line:u64,mut eng:Engine) -> bool {
+    let key=c.ts[1].key
+    if key!="TESTCASE" && key!="CHECK" && key!="CHEC" && key!="CHE" {return false}
+    let stop=c.sql.len()
+    while stop>1 && c.sql.byte(stop-1)<=32 {stop-=1}
+    if stop>1 && c.sql.byte(stop-1)==59 {stop-=1}
+    let end:u64=1
+    while end<stop && c.sql.byte(end)>32 {end+=1}
+    let name=c.sql[1..end]
+    if name=="testcase" {
+        let start=eng.errors.len()
+        if !startCheck(c,checkWords(c.sql[0..stop],end),mut eng) && eng.checks.capture {
+            let _=collectCheck(eng.out.len(),start,mut eng)
+        }
+        return true
+    }
+    if name!="check" && name!="chec" && name!="che" {return false}
+    if eng.checks.name.is_empty() {
+        let start=eng.errors.len()
+        checkError(c,1,"no .testcase is active",mut eng)
+        if eng.checks.capture {let _=collectCheck(eng.out.len(),start,mut eng)}
+    } else {
+        eng.outputMount=0
+        eng.outputOnce=false
+        runCheck(c,checkWords(c.sql[0..stop],end),script,mut off,mut line,mut eng)
+        if !eng.checks.capture {shellResetStream(mut eng)}
+    }
+    true
+}

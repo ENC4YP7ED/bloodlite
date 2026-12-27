@@ -1,0 +1,14 @@
+namespace bloodlite
+
+test "JSONB shallow and strict flags and ambiguous text blobs" {
+    checkExpressionSql("SELECT json_valid(x'1b0f',4),json_valid(x'1b0f',8),json_error_position(x'1b0f'),json_type(x'1b0f'),json_array_length(x'1b0f'),json(x'33312e30'),json(x'33343536');",
+        "1|0|2|array|1|31.0|456\n")?
+}
+test "JSONB replacement reuses cell widths and JSON5 tokens retain source bytes" {
+    checkExpressionSql("SELECT hex(jsonb_set('{\"a\":10}','$.a','s')),hex(jsonb('{a:0x42,b:.5}')),hex(json_pretty('[1,2]','')),hex(json_extract('\"\\ud800\"','$'));",
+        "5C1761CA0173|CC0C176144307834321762262E35|5B0A312C0A320A5D|EDA080\n")?
+}
+test "JSON short paths distinguish SQL numbers from quoted labels" {
+    checkExpressionSql("SELECT '[1,2]'->>-1,'[1,2]'->>'-1','{\"0\":7}'->>'0',json_remove('{\"a\":1}','$.a[invalid]'),json_array_insert('[]','$[0]',3);",
+        "2||7|{\"a\":1}|[3]\n")?
+}

@@ -1,0 +1,54 @@
+namespace bloodlite
+// If foreign keys require DROP TABLE to remove parent rows first,
+// keep the updated cell directory in pages recycled by the DROP.
+fn dropFrame(prior:[u8],width:u64,root:u64,mut copy:std.bytes.Bytes) -> bool fails {std.Malformed, std.NotFound} {
+    if root<2 || root>prior.len()/width {return false}
+    let start=(root-1)*width
+    let old=prior[start..start+width]
+    if old[0]!=13 {return false}
+    let target=std.bytes.Bytes.zeroed(width)
+    page_start(width,mut target,0,13)
+    let page=std.bytes.Bytes.new()
+    if !editLeafRows(old,target.view_of(),mut page,0,[],[],[],false,true)? {return false}
+    copy.push_bytes(prior)
+    copy.copy_from_slice(start,page,0,width)
+    true
+}
+fn commitCandidate(mut db:Database,prior:[u8],mut image:std.bytes.Bytes) -> str {
+    let root=db.implicitDrop
+    db.implicitDrop=0
+    if root>0 && db.clearMode==0 {
+        let copy=std.bytes.Bytes.new()
+        let prepared=dropFrame(prior,db.pageSize,root,mut copy) ?? false
+        if prepared {return encodeEdit(mut db,copy.view_of(),mut image)}
+    }
+    encodeEdit(mut db,prior,mut image)
+}
+
+// Column-only overwrites with byte-identical values can avoid a page
+// write. Assigning the row key or rebuilding an index still dirties a page.
+fn unchangedRows(t:Table,objects:Vec<SchemaObject>,events:Vec<Mutation>) -> bool {
+    for j in events[0].fields {
+        if j>=t.cols.len() || t.cols[j].pk || (t.without && t.cols[j].ordinal>0) {return false}
+        for obj in objects {
+            if obj.kind!="index" || !same(obj.tbl,t.name) {continue}
+            if derivedIndex(obj) {
+                // Partial expression indexes retain equal entries. The
+                // complete row comparison below still has to succeed.
+                if !t.without && !obj.expressions.is_empty() && !obj.predicate.is_empty() {continue}
+                if fieldsTouchIndex(t,obj,events[0].fields) {return false}
+                continue
+            }
+            for col in obj.columns {if col==j {return false}}
+        }
+    }
+    for event in events {
+        if event.prior.id!=event.after.id || event.prior.stored!=event.after.stored {return false}
+        for j in 0..t.cols.len() {
+            let a=event.prior.cells[j]
+            let b=event.after.cells[j]
+            if a.kind!=b.kind || a.num!=b.num || a.real.to_bits()!=b.real.to_bits() || a.text!=b.text {return false}
+        }
+    }
+    true
+}

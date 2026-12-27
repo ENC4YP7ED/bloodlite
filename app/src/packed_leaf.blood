@@ -1,0 +1,43 @@
+namespace bloodlite
+
+// With no free blocks or fragments, descending pointer offsets that
+// meet each preceding cell prove complete coverage of the content area.
+// In that case the pointer directory is already in insertion order.
+// Preserve all record validation, key boundaries and schema affinity.
+fn readPackedLeaf(encoding:u64,page:[u8],cols:Vec<Column>,mut rows:Vec<Row>,mut keys:LeafRange,keysOnly:bool) -> bool fails {std.Malformed} {
+    let count=be(page,3,2)
+    let top=contentTop(page,0)
+    if count==0 || top<8+2*count || top>page.len() {return false}
+    let floats:Vec<bool> = if keysOnly {[]} else {Vec.with_capacity<bool>(cols.len())}
+    if !keysOnly {for col in cols {floats.push(real_decl(col.decl))}}
+    let last=keys.last
+    let end=page.len()
+    for i in 0..count {
+        let start=be(page,8+2*i,2)
+        if start<top || start>=end {return false}
+        // A packed cell is bounded by the previous payload. Decode short
+        // lengths and rowids in place without skipping the boundary checks.
+        let at=start+1
+        let n=page[start].to_u64()
+        if n>=128 {at=start;n=read_var(page,mut at)?}
+        if n==0 || n>page.len()-35 {return false}
+        if at>=end {return false}
+        let key=page[at].to_i64()
+        if key<128 {at+=1}
+        else if at+1<end && page[at+1]<128 {
+            key=((key-128)<<7)+page[at+1].to_i64()
+            at+=2
+        } else {key=read_var(page,mut at)?.to_i64()}
+        if at+n!=end || ((keys.bounded || i!=0) && key<=last) {return false}
+        if keysOnly {
+            if !validDeferredRecord(page[at..end],cols)? {return false}
+            rows.push(Row {id:key,cells:[]})
+        } else {rows.push(extractTypedRecord(encoding,page[at..end],key,cols,floats)?)}
+        end=start
+        last=key
+    }
+    if end!=top {return false}
+    keys.bounded=true
+    keys.last=last
+    true
+}

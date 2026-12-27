@@ -1,0 +1,386 @@
+namespace bloodlite
+
+fn txt(s: str) -> Value { Value {kind:3,text:s.clone()} }
+fn intv(n:i64) -> Value { Value {kind:1,num:n} }
+fn realv(n:f64) -> Value {
+    if n.is_nan() { return Value {} }
+    Value {kind:2,real:n}
+}
+fn numeric(v: Value) -> bool { v.kind==1 || v.kind==2 }
+fn number(v: Value) -> f64 { if v.kind==1 { v.num.to_f64() } else { v.real } }
+fn flag(b:bool) -> Value { if b { intv(1) } else { intv(0) } }
+
+// The scanner uses decimal SQL literals. Numeric affinity only accepts the
+// complete token; arithmetic and CAST also use partial conversion.
+fn decimalEnd(s:str,integerOnly:bool) -> u64 {
+    let a:u64=if ch(s,0)==45 || ch(s,0)==43 {1} else {0}
+    let end=loop (i:u64=a) { if !digit(ch(s,i)) {break i}; continue(i+1) }
+    let count=end-a
+    if !integerOnly && ch(s,end)==46 {
+        let start=end+1
+        end=loop (i:u64=start) { if !digit(ch(s,i)) {break i}; continue(i+1) }
+        count=count+(end-start)
+    }
+    if count==0 {return 0}
+    if !integerOnly && (ch(s,end)==69 || ch(s,end)==101) {
+        let sign=ch(s,end+1)
+        let start=end+if sign==43 || sign==45 {2u64} else {1u64}
+        if digit(ch(s,start)) {
+            end=loop (i:u64=start) { if !digit(ch(s,i)) {break i}; continue(i+1) }
+        }
+    }
+    end
+}
+// The decimal reader accumulates significant digits in an unsigned
+// 64-bit mantissa. Additional digits advance the exponent without altering
+// that mantissa. Keep the final IEEE-754 rounding in a single conversion.
+fn decimalFloat(s:str) -> Value {
+    if s.len()<=19 {
+        return try {realv(std.num.parse_f64(s)?)} catch {_=>Value {}}
+    }
+    let negative=s.starts_with("-")
+    let significand:u64=0
+    let shift:i64=0
+    let fraction=false
+    let full=false
+    let end=loop (i:u64=if negative {1} else {0}) {
+        if i>=s.len() || s.byte(i)==101 || s.byte(i)==69 {break i}
+        if s.byte(i)==46 {fraction=true;continue(i+1)}
+        let next=(s.byte(i)-48).to_u64()
+        if fraction {shift=shift-1}
+        if full || significand>(std.u64.MAX-next)/10 {
+            full=true
+            shift=shift+1
+        } else {significand=significand*10+next}
+        continue(i+1)
+    }
+    if significand==0 {return realv(if negative {-0.0} else {0.0})}
+    if end<s.len() {
+        let start=if ch(s,end+1)==43 || ch(s,end+1)==45 {end+2} else {end+1}
+        let exponent:i64=0
+        for i in start..s.len() {
+            if exponent<1000000000 {exponent=10*exponent+(s.byte(i)-48).to_i64()}
+        }
+        if ch(s,end+1)==45 {shift=shift-exponent} else {shift=shift+exponent}
+    }
+    let compact="${significand}e$shift"
+    let magnitude=try {std.num.parse_f64(compact)?} catch {_=>{return Value {}}}
+    realv(if negative {-magnitude} else {magnitude})
+}
+fn parseNumber(s:str) -> Value {
+    if s.is_empty() || decimalEnd(s,false)!=s.len() { return Value {} }
+    let start:u64=if s.starts_with("+") {1} else {0}
+    let word=s[start..s.len()]
+    let whole = try { std.num.parse_i64(word)? } catch {
+        _ => {return decimalFloat(word.clone())}
+    }
+    intv(whole)
+}
+fn plain(v:Value) -> str {
+    if v.kind==1 { return "${v.num}" }
+    if v.kind==2 { return realText(v.real) }
+    if v.kind==4 || rawText(v) {return std.text.from_utf8_lossy(valueBytes(v))}
+    v.text.clone()
+}
+// SQL real literals use a signed, two-or-more digit decimal exponent.
+fn exponentSuffix(k:i64,cap:bool) -> str {
+    let sign=if k<0 {"-"} else {"+"}
+    let amount=if k<0 {-k} else {k}
+    let prefix=if cap {"E"} else {"e"}
+    if amount<10 {return "${prefix}${sign}0$amount"}
+    "${prefix}$sign$amount"
+}
+struct Decimal {digits:str,exp:i64}
+fn decimalText(d:Decimal,scientific:bool,forcePoint:bool,trim:bool,cap:bool) -> str {
+    let n=loop (i:u64=d.digits.len()) {if !trim || i<=1 || d.digits.byte(i-1)!=48 {break i};continue(i-1)}
+    let s=d.digits[0..n]
+    let pos=if scientific {1i64} else {d.exp+1}
+    let out=""
+    if pos<=0 {
+        out.push("0.")
+        out.push(std.text.repeat("0",(-pos).to_u64()))
+        out.push(s)
+    } else if pos.to_u64()>=n {
+        out.push(s)
+        out.push(std.text.repeat("0",pos.to_u64()-n))
+        if forcePoint {out.push(".0")}
+    } else {
+        out.push(s[0..pos.to_u64()])
+        out.push(".")
+        out.push(s[pos.to_u64()..n])
+    }
+    if scientific {out.push(exponentSuffix(d.exp,cap))}
+    out
+}
+// Normalized binary significand of 10^k. Keep 40 guard bits and truncate
+// only after the final step. The exponent formulas use rational bounds
+// valid throughout the binary64 exponent range.
+fn decimalBinaryExponent(k:i64) -> i64 {floorDiv(k*332192810,100000000)}
+fn decimalMultiplier(k:i64) -> u64 {
+    let high:u64=1u64<<63
+    let tail:u64=0
+    let mask:u64=(1u64<<40)-1
+    let direction:i64=if k<0 {-1} else {1}
+    loop (i:i64=0,previous:i64=0) {
+        if i==k {break}
+        let exponent=decimalBinaryExponent(i+direction)
+        let shift=((exponent-previous)*direction-1).to_u64()
+        if k>=0 {
+            let low=high & ((1u64<<shift)-1)
+            let part=((low<<40)+tail)*5
+            high=(high>>shift)*5+(part>>(shift+40))
+            tail=(part>>shift) & mask
+        } else {
+            let rem=(high%5)<<shift
+            high=((high/5)<<shift)+rem/5
+            tail=(((rem%5)<<40)+(tail<<shift))/5
+            high=high+(tail>>40)
+            tail=tail & mask
+        }
+        continue(i+direction,exponent)
+    }
+    high
+}
+fn floatDigits(x:f64) -> Decimal {
+    if x==0.0 {return Decimal {digits:"0",exp:0}}
+    let bits=x.to_bits()
+    let exp=(bits>>52).to_i64()-1023
+    let mantissa=bits & ((1u64<<52)-1)
+    if exp== -1023 {
+        let shift=mantissa.leading_zeros()
+        mantissa=mantissa<<shift
+        exp= -1022-(shift.to_i64()-11)
+    } else {mantissa=(mantissa | (1u64<<52))<<11}
+    let k=17-floorDiv(exp*30103,100000)
+    let shift=(62-exp-decimalBinaryExponent(k)).to_u64()
+    let product=mantissa.mul_hi(decimalMultiplier(k))
+    let n=(product>>shift)+((product>>(shift-1)) & 1)
+    let digits="$n"
+    Decimal {exp:digits.len().to_i64()-1-k,digits}
+}
+fn roundedSignificant(d:Decimal,count:u64) -> Decimal {
+    if d.digits.len()<=count {return d.clone()}
+    let n=std.num.parse_u64(d.digits[0..count]) ?? 0
+    if d.digits.byte(count)>=53 {n=n+1}
+    let digits="$n"
+    if digits.len()>count {return Decimal {exp:d.exp+1,digits:digits[0..count].clone()}}
+    Decimal {exp:d.exp,digits}
+}
+fn roundedSqlDecimal(raw:Decimal,f:f64,count:u64) -> Decimal {
+    let d=roundedSignificant(raw,count)
+    // Keep short decimal spellings when they round-trip without changing
+    // the stored binary64 value. Account for a carry through trailing nines.
+    if count==17 && raw.digits.len()>=17 && (raw.digits[13..16]=="000" || raw.digits[14..16]=="99") {
+        let count:u64=if raw.digits[14..16]=="99" {14} else {13}
+        let compact=roundedSignificant(raw,count)
+        let check=std.num.parse_f64(decimalText(compact,true,false,true,false)) ?? 0.0
+        if check==f.abs() {d=compact}
+    }
+    d
+}
+fn realText(f:f64) -> str {
+    if f==0.0 {return "0.0"}
+    if f.is_infinite() { return if f<0.0 {"-Inf"} else {"Inf"} }
+    let d=roundedSqlDecimal(floatDigits(f.abs()),f,17)
+    let out=if f<0.0 {"-"} else {""}
+    out.push(decimalText(d,d.exp< -4 || d.exp>=17,true,true,false))
+    out
+}
+fn integerFromReal(f:f64) -> i64 {
+    if f>=9223372036854775808.0 {return std.i64.MAX}
+    if f<= -9223372036854775808.0 {return std.i64.MIN}
+    f.to_i64()
+}
+fn integerValue(v:Value) -> i64 {
+    if v.kind==1 {return v.num}
+    if v.kind==2 {return integerFromReal(v.real)}
+    let s=plain(v).trim_start()
+    let end=decimalEnd(s,true)
+    if end==0 { return 0 }
+    let start:u64=if s.starts_with("+") {1} else {0}
+    std.num.parse_i64(s[start..end]) ?? (if s.starts_with("-") {std.i64.MIN} else {std.i64.MAX})
+}
+fn sqlNumeric(v:Value) -> Value {
+    if numeric(v) {return v.clone()}
+    let s=plain(v).trim_start()
+    if same(s,"Inf") || same(s,"+Inf") || same(s,"-Inf") {
+        let inf=std.f64.from_bits(0x7FF0000000000000)
+        return realv(if s.starts_with("-") {-inf} else {inf})
+    }
+    let end=decimalEnd(s,false)
+    if end==0 {return intv(0)}
+    let a=parseNumber(s[0..end])
+    if a.kind==0 {return intv(0)}
+    if a.kind==1 && end<s.len() && ch(s,end)==0 {return realv(a.num.to_f64())}
+    a
+}
+fn truth(v:Value) -> bool { v.kind!=0 && number(sqlNumeric(v))!=0.0 }
+fn affinityKind(decl:str) -> i64 {
+    if decl=="" { return 0 }
+    let ty=upper(decl)
+    if ty.contains("INT") { return 1 }
+    if ty.contains("CHAR") || ty.contains("TEXT") || ty.contains("CLOB") { return 3 }
+    if ty.contains("BLOB") { return 4 }
+    if ty.contains("REAL") || ty.contains("DOUB") || ty.contains("FLOA") { return 2 }
+    1
+}
+fn affinity(v:Value,decl:str) -> Value {
+    if v.kind==0 || v.kind==4 || rawText(v) || decl=="" { return v.clone() }
+    let ty=affinityKind(decl)
+    if ty==4 { return v.clone() }
+    if ty==3 { return txt(plain(v)) }
+    let n=if v.kind==3 { parseNumber(beforeZero(v.text).trim()) } else { v.clone() }
+    if n.kind==0 { return v.clone() }
+    if ty==2 { return realv(number(n)) }
+    if n.kind==2 && (n.real > -9223372036854775808.0 || (v.kind==2 && n.real== -9223372036854775808.0)) && n.real < 9223372036854775808.0 {
+        let z=n.real.to_i64()
+        // A negative IEEE zero and a positive integer zero compare equal,
+        // but only the former must retain its sign in a database record.
+        if z.to_f64().to_bits()==n.real.to_bits() { return intv(z) }
+    }
+    n
+}
+// Both callers ask whether a bounded numeric expression is integral.
+// Test only the significand bits below the binary point. An IEEE zero
+// of either sign is integral for CAST and weekday parsing. Storage
+// affinity keeps its separate negative-zero rule.
+fn wholeScalar(n:f64) -> bool {
+    let bits=n.to_bits() & 0x7fffffffffffffff
+    let field=bits>>52
+    if field<1023 {return bits==0}
+    if field>=1075 {return field!=2047}
+    (bits & ((1u64<<(1075-field))-1))==0
+}
+// ROUND at zero decimal places and time offsets round halves away
+// from zero. Add the half-unit in the significand, then discard the
+// fraction. This avoids rounding the predecessor of 0.5 up to 1.
+fn nearestScalar(n:f64) -> f64 {
+    let bits=n.to_bits()
+    let exponent=(bits>>52) & 2047
+    if exponent>=1075 {return n}
+    if exponent<1023 {
+        let sign=bits & 0x8000000000000000
+        if exponent<1022 {return std.f64.from_bits(sign)}
+        return std.f64.from_bits(sign | 0x3ff0000000000000)
+    }
+    let unit=1u64<<(1075-exponent)
+    let rounded=bits+(unit>>1)
+    std.f64.from_bits(rounded-(rounded & (unit-1)))
+}
+fn castValue(v:Value,decl:str) -> Value {
+    if v.kind==0 { return Value {} }
+    let k=affinityKind(decl)
+    if k==3 {
+        if v.kind==4 || rawText(v) {return textFromBytes(valueBytes(v))}
+        return txt(plain(v))
+    }
+    if k==4 || k==0 {
+        if v.kind==4 { return v.clone() }
+        if rawText(v) {return Value {kind:4,text:v.text.clone()}}
+        return Value {kind:4,text:upper(std.text.to_hex(std.bytes.of_str(plain(v))))}
+    }
+    if k==2 { return realv(number(sqlNumeric(v))) }
+    if upper(decl).contains("INT") { return intv(integerValue(v)) }
+    if numeric(v) { return v.clone() }
+    let n=sqlNumeric(v)
+    if n.kind==2 && n.real>= -2251799813685248.0 && n.real<2251799813685248.0 && wholeScalar(n.real) {
+        return intv(n.real.to_i64())
+    }
+    n
+}
+fn intRealCompare(n:i64,f:f64) -> i64 {
+    if f>=9223372036854775808.0 { return -1 }
+    if f< -9223372036854775808.0 { return 1 }
+    let z=f.to_i64()
+    if n<z {return -1}
+    if n>z {return 1}
+    if n.to_f64()<f {return -1}
+    if n.to_f64()>f {return 1}
+    0
+}
+fn compare(a: Value,b: Value) -> i64 {
+    if a.kind==1 && b.kind==1 {
+        if a.num<b.num { return -1 }; if a.num>b.num { return 1 }; return 0
+    }
+    if a.kind==1 && b.kind==2 {return intRealCompare(a.num,b.real)}
+    if a.kind==2 && b.kind==1 {return -intRealCompare(b.num,a.real)}
+    if a.kind==2 && b.kind==2 {
+        if a.real<b.real { return -1 }; if a.real>b.real { return 1 }; return 0
+    }
+    if a.kind<b.kind { return -1 }
+    if a.kind>b.kind { return 1 }
+    if rawText(a) || rawText(b) {return compareTextBytes(a,b,"BINARY")}
+    if a.text<b.text { return -1 }
+    if a.text>b.text { return 1 }
+    0
+}
+fn compareCollated(a:Value,b:Value,collation:str) -> i64 {
+    if a.kind==3 && b.kind==3 {
+        if same(collation,"UINT") || same(collation,"DECIMAL") {
+            return compare(qOrderVal(a,collation),qOrderVal(b,collation))
+        }
+        if rawText(a) || rawText(b) {return compareTextBytes(a,b,collation)}
+        if same(collation,"NOCASE") {return compareTextBytes(a,b,collation)}
+        if same(collation,"RTRIM") {return compare(txt(stripSpaces(a.text)),txt(stripSpaces(b.text)))}
+    }
+    compare(a,b)
+}
+fn stripSpaces(s:str) -> str {
+    let n=loop (i:u64=s.len()) { if i==0 || s.byte(i-1)!=32 {break i}; continue(i-1) }
+    s[0..n].clone()
+}
+fn comparison(a:Value,b:Value,left:Expr,right:Expr) -> i64 {
+    // A column without a declared type has BLOB affinity. A computed
+    // expression without a declaration has no affinity at all.
+    let l=if left.op=="COL" && left.decl=="" {4i64} else {affinityKind(left.decl)}
+    let r=if right.op=="COL" && right.decl=="" {4i64} else {affinityKind(right.decl)}
+    let coll=if left.explicitCollate || (!right.explicitCollate && left.collate!="") {left.collate.clone()} else {right.collate.clone()}
+    if (l==1 || l==2) && r!=1 && r!=2 { return compareCollated(a,affinity(b,"NUMERIC"),coll) }
+    if (r==1 || r==2) && l!=1 && l!=2 { return compareCollated(affinity(a,"NUMERIC"),b,coll) }
+    if l==3 && r==0 { return compareCollated(a,affinity(b,"TEXT"),coll) }
+    if r==3 && l==0 { return compareCollated(affinity(a,"TEXT"),b,coll) }
+    compareCollated(a,b,coll)
+}
+fn literal(mut c: Cursor) -> Value fails { Problem } {
+    if eat(mut c,"NULL") { return Value {} }
+    if eat(mut c,"TRUE") { return intv(1) }
+    if eat(mut c,"FALSE") { return intv(0) }
+    if peek(c)=="X" && c.at+1<c.ts.len() && c.ts[c.at+1].tag==2 {
+        let start=c.ts[c.at].start
+        c.at=c.at+1
+        let s=ident(mut c)?
+        let valid=s.len()%2==0
+        for i in 0..s.len() { if !std.text.is_ascii_hexdigit(s.byte(i)) {valid=false} }
+        if !valid {
+            let text=c.sql[start..c.ts[c.at-1].end]
+            fail Problem {message:"unrecognized token: \"$text\"",pos:start.to_i64()}
+        }
+        return Value { kind:4,text:upper(s) }
+    }
+    if c.ts[c.at].tag==2 || c.ts[c.at].tag==3 { return txt(ident(mut c)?) }
+    let neg=eat(mut c,"-")
+    if !neg { let _=eat(mut c,"+") }
+    if c.ts[c.at].tag!=4 { fail syntax(c) }
+    let s=if neg { "-${c.ts[c.at].value}" } else { c.ts[c.at].value.clone() }
+    let clean=s.replace("_","")
+    let digits=c.ts[c.at].value.replace("_","")
+    let v=if digits.starts_with("0x") || digits.starts_with("0X") {
+        let pos=c.ts[c.at].start.to_i64()
+        let n=try { std.num.parse_u64_radix(digits[2..digits.len()],16)? } catch {_=>{fail Problem {message:"hex literal too big: $s",pos}}}
+        let x=n.to_i64()
+        if neg && x==std.i64.MIN {fail Problem {message:"hex literal too big: $s",pos}}
+        intv(if neg { -x } else { x })
+    } else { parseNumber(clean) }
+    if v.kind==0 {
+        let t=c.ts[c.at]
+        fail Problem {message:"unrecognized token: \"${t.value}\"",pos:t.start.to_i64()}
+    }
+    c.at=c.at+1
+    v
+}
+test "scalar storage" {
+    assert affinity(txt("123"),"integer").num==123
+    assert plain(realv(1.0))=="1.0"
+    assert plain(realv(-2.25))=="-2.25"
+    assert plain(intv(-42))=="-42"
+}

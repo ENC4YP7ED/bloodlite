@@ -1,0 +1,318 @@
+namespace bloodlite
+
+// Signed, little-endian decimal coefficients. The scale is retained even
+// when the value is zero so that SQL additions can preserve input precision.
+struct ExactNumber {
+    digits:Vec<u8> = [], scale:u64=0, negative:bool=false
+    exponentShift:i64=0
+}
+fn exactNormalize(mut v:ExactNumber) {
+    while !v.digits.is_empty() && v.digits[v.digits.len()-1]==0 {
+        let _=v.digits.pop() ?? 0
+    }
+    if v.digits.is_empty() {v.negative=false}
+}
+fn exactLimit() -> Problem {Problem {message:"string or blob too big",runtime:true}}
+fn exactParse(s:str) -> ExactNumber fails {Problem} {
+    let v=ExactNumber {}
+    let start=loop(i:u64=0) {if i>=s.len() || !radixWhitespace(s.byte(i)) {break i};continue(i+1)}
+    v.negative=ch(s,start)==45
+    let pos=start
+    let scale:i64=0
+    let point=false
+    let forward:Vec<u8> = []
+    while pos<s.len() {
+        let c=s.byte(pos)
+        pos+=1
+        if digit(c) {
+            forward.push(c-48)
+            if point {scale+=1}
+        } else if c==46 {point=true;scale=0}
+        else if c==69 || c==101 {
+            let negative=ch(s,pos)==45
+            let amount:i64=0
+            for i in pos..s.len() {
+                let b=s.byte(i)
+                if digit(b) {
+                    amount=amount*10+(b-48).to_i64()
+                    if amount>1000000 {fail exactLimit()}
+                }
+            }
+            v.exponentShift=if negative {-amount} else {amount}
+            scale-=v.exponentShift
+            break
+        }
+    }
+    if forward.len()>1000000 {fail exactLimit()}
+    if scale<0 {for i in 0..(-scale).to_u64() {v.digits.push(0)}}
+    else {v.scale=scale.to_u64()}
+    for i in 0..forward.len() {v.digits.push(forward[forward.len()-1-i])}
+    exactNormalize(mut v)
+    v
+}
+fn exactScaleBy(mut a:ExactNumber,factor:u64) {
+    let carry:u64=0
+    for i in 0..a.digits.len() {
+        let v=a.digits[i].to_u64()*factor+carry
+        a.digits[i]=(v%10).to_u8()
+        carry=v/10
+    }
+    while carry!=0 {a.digits.push((carry%10).to_u8());carry=carry/10}
+}
+// For x = m * 2^e and e < 0, m * 5^(-e) is an exact base-ten
+// coefficient with scale -e. Use bounded chunks for all 64-bit products.
+fn exactBinary(m:u64,e:i64,negative:bool) -> ExactNumber {
+    if m==0 {return ExactNumber {}}
+    let a=ExactNumber {negative}
+    let n=m
+    while n>0 {a.digits.push((n%10).to_u8());n=n/10}
+    if e>=0 {
+        let k=e.to_u64()
+        while k>=60 {exactScaleBy(mut a,1u64<<60);k-=60}
+        if k>0 {exactScaleBy(mut a,1u64<<k)}
+    } else {
+        a.scale=(-e).to_u64()
+        let k=a.scale
+        while k>=24 {exactScaleBy(mut a,59604644775390625);k-=24}
+        let factor:u64=1
+        for i in 0..k {factor=factor*5}
+        if factor>1 {exactScaleBy(mut a,factor)}
+    }
+    a
+}
+fn exactFloat(f:f64) -> ExactNumber {
+    let p=floatParts(f.to_bits())
+    exactBinary(p.mantissa,p.exponent,p.negative)
+}
+fn exactPosition(a:ExactNumber) -> i64 {a.digits.len().to_i64()-a.scale.to_i64()}
+fn exactDigit(a:ExactNumber,index:u64,pad:u64) -> i64 {
+    if index<pad || index-pad>=a.digits.len() {return 0}
+    a.digits[index-pad].to_i64()
+}
+fn exactCompareAbs(a:ExactNumber,b:ExactNumber) -> i64 {
+    if a.digits.is_empty() {return if b.digits.is_empty() {0} else {-1}}
+    if b.digits.is_empty() {return 1}
+    let x=exactPosition(a)
+    let y=exactPosition(b)
+    if x!=y {return if x<y {-1} else {1}}
+    let size=std.num.max(a.digits.len(),b.digits.len())
+    for i in 0..size {
+        let l=exactDigit(a,size-1-i,size-a.digits.len())
+        let r=exactDigit(b,size-1-i,size-b.digits.len())
+        if l!=r {return if l<r {-1} else {1}}
+    }
+    0
+}
+fn exactCompare(a:ExactNumber,b:ExactNumber) -> i64 {
+    if a.negative!=b.negative {return if a.negative {-1} else {1}}
+    let order=exactCompareAbs(a,b)
+    if a.negative {-order} else {order}
+}
+fn exactAdd(a:ExactNumber,b:ExactNumber) -> ExactNumber {
+    let scale=std.num.max(a.scale,b.scale)
+    let da=scale-a.scale
+    let db=scale-b.scale
+    let n=std.num.max(a.digits.len()+da,b.digits.len()+db)
+    let opposite=a.negative!=b.negative
+    let swap=opposite && exactCompareAbs(a,b)<0
+    let out=ExactNumber {scale,negative:if swap {b.negative} else {a.negative}}
+    let carry:i64=0
+    for i in 0..n {
+        let x=exactDigit(a,i,da)
+        let y=exactDigit(b,i,db)
+        let value=carry+if !opposite {x+y} else if swap {y-x} else {x-y}
+        if value<0 {out.digits.push((value+10).to_u8());carry= -1}
+        else {out.digits.push((value%10).to_u8());carry=value/10}
+    }
+    if carry>0 {out.digits.push(carry.to_u8())}
+    exactNormalize(mut out)
+    out
+}
+fn exactMultiply(a:ExactNumber,b:ExactNumber) -> ExactNumber fails {Problem} {
+    let floor=std.num.min(a.scale,b.scale)
+    if a.digits.is_empty() || b.digits.is_empty() {return ExactNumber {scale:floor}}
+    if a.digits.len()*b.digits.len()>16777216 {fail exactLimit()}
+    let out=ExactNumber {scale:a.scale+b.scale,negative:a.negative!=b.negative}
+    for i in 0..a.digits.len()+b.digits.len() {out.digits.push(0)}
+    for i in 0..a.digits.len() {
+        let carry:u8=0
+        for j in 0..b.digits.len() {
+            let product=a.digits[i]*b.digits[j]+out.digits[i+j]+carry
+            out.digits[i+j]=product%10
+            carry=product/10
+        }
+        out.digits[i+b.digits.len()]=carry
+    }
+    exactNormalize(mut out)
+    let skip:u64=0
+    while skip<out.digits.len() && skip+floor<out.scale && out.digits[skip]==0 {skip+=1}
+    if skip>0 {
+        let trimmed:Vec<u8> = []
+        for i in skip..out.digits.len() {trimmed.push(out.digits[i])}
+        out.digits=trimmed
+        out.scale-=skip
+    }
+    out
+}
+fn exactRound(mut v:ExactNumber,count:u64,even:bool) {
+    if count==0 || count>=v.digits.len() {return}
+    let cut=v.digits.len()-count
+    let first=v.digits[cut-1]
+    let up=first>5 || (first==5 && (!even || v.digits[cut]%2==1))
+    for j in 0..cut {
+        if even && first==5 && j<cut-1 && v.digits[j]!=0 {up=true}
+        v.digits[j]=0
+    }
+    if !up {return}
+    let i=cut
+    while i<v.digits.len() && v.digits[i]==9 {v.digits[i]=0;i+=1}
+    if i==v.digits.len() {v.digits.push(1)} else {v.digits[i]+=1}
+}
+fn exactString(v:ExactNumber,scientific:bool) -> str {
+    exactStringDigits(v,scientific,0)
+}
+fn exactStringDigits(v:ExactNumber,scientific:bool,keep:u64) -> str {
+    let bytes=std.bytes.Bytes.new()
+    for i in 0..v.digits.len() {bytes.push_byte(48+v.digits[v.digits.len()-1-i])}
+    let digits=if v.digits.is_empty() {"0"} else {bytes.to_str() ?? "0"}
+    let exp=if scientific && v.digits.is_empty() {0i64} else {digits.len().to_i64()-1-v.scale.to_i64()}
+    let prefix=if v.negative {"-"} else if scientific {"+"} else {""}
+    if scientific {
+        let n=digits.len()
+        while n>1 && n>keep && digits.byte(n-1)==48 {n-=1}
+        digits=digits[0..n].clone()
+    }
+    prefix.push(decimalText(Decimal {digits,exp},scientific,scientific,false,false))
+    prefix
+}
+fn nativeFloatText(f:f64,places:u64) -> Value {
+    let prefix=if f.to_bits()>>63!=0 {"-"} else {"+"}
+    if f.is_infinite() {return txt("${prefix}inf")}
+    let v=exactFloat(f)
+    exactRound(mut v,places+1,true)
+    let exp=if v.digits.is_empty() {0i64} else {exactPosition(v)-1}
+    let bytes=std.bytes.Bytes.new()
+    bytes.push_str(prefix)
+    for i in 0..places+1 {
+        if i==1 {bytes.push_byte(46)}
+        bytes.push_byte(if i<v.digits.len() {48+v.digits[v.digits.len()-1-i]} else {48})
+    }
+    bytes.push_str(exponentSuffix(exp,false))
+    txt(bytes.to_str() ?? "")
+}
+fn nativeParse(v:Value) -> Value {
+    if v.kind==0 {return Value {}}
+    if numeric(v) {return realv(number(v))}
+    let s=beforeZero(plain(v)).trim_start()
+    let negative=ch(s,0)==45
+    let pos:u64=if negative || ch(s,0)==43 {1} else {0}
+    let tail=s[pos..s.len()].clone()
+    let name=upper(tail)
+    if name.starts_with("NAN") {return Value {}}
+    if name.starts_with("INF") {
+        let inf=std.f64.from_bits(0x7ff0000000000000)
+        return realv(if negative {-inf} else {inf})
+    }
+    if name.starts_with("0X") {
+        let total:f64=0.0
+        let point=false
+        let shift:i64=0
+        let i:u64=2
+        while i<name.len() {
+            let b=name.byte(i)
+            if b==46 && !point {point=true;i+=1;continue}
+            if !std.text.is_ascii_hexdigit(b) {break}
+            let d=if digit(b) {b-48} else {b-55}
+            total=total*16.0+d.to_i64().to_f64()
+            if point {shift-=4}
+            i+=1
+        }
+        if ch(name,i)==80 {
+            let power=integerValue(txt(name[i+1..name.len()].clone()))
+            shift+=if power>4096 {4096i64} else if power< -4096 {-4096i64} else {power}
+        }
+        while shift>0 && !total.is_infinite() {total=total*2.0;shift-=1}
+        while shift<0 && total!=0.0 && !total.is_infinite() {total=total/2.0;shift+=1}
+        return realv(if negative {-total} else {total})
+    }
+    let n=decimalEnd(s,false)
+    if n==0 {return realv(0.0)}
+    realv(std.num.parse_f64(s[0..n]) ?? 0.0)
+}
+fn decimalCall(op:str,args:Vec<Value>) -> Value fails {Problem} {
+    let a=args[0]
+    if op=="DUALREP" {
+        if a.kind==4 {return textFromBytes(valueBytes(a))}
+        return a.clone()
+    }
+    if op=="STRTOD" {return nativeParse(a)}
+    if op=="DTOSTR" {
+        let n=if args.len()>1 {integerValue(args[1])} else {26i64}
+        let places=if n<1 {1u64} else if n>350 {350u64} else {n.to_u64()}
+        let f=number(sqlNumeric(a))
+        if f==0.0 && !numeric(a) {
+            let input=plain(a).trim_start()
+            if ch(input,0)==45 && decimalEnd(input,false)>0 {f= -0.0}
+        }
+        return nativeFloatText(f,places)
+    }
+    if a.kind==0 {return Value {}}
+    if op=="DECIMAL_POW2" {
+        if a.kind!=1 || a.num< -100000 || a.num>100000 {return Value {}}
+        return txt(exactString(exactBinary(1,a.num,false),true))
+    }
+    if op=="DECIMAL" || op=="DECIMAL_EXP" {
+        let value=ExactNumber {}
+        let binaryWidth:i64=0
+        if a.kind==2 || a.kind==4 {
+            if a.kind==4 && a.text.len()!=16 {return Value {}}
+            let f=if a.kind==2 {a.real} else {std.f64.from_bits(floatBlobBits(a))}
+            if f.is_infinite() || f.is_nan() {return Value {}}
+            let parts=floatParts(f.to_bits())
+            value=exactBinary(parts.mantissa,parts.exponent,parts.negative)
+            // Exponential rendering counts precision from the front of the
+            // coefficient's working space. Binary conversion reserves three
+            // places per shift and three for the initial product.
+            let shifts=if parts.exponent<0 {-parts.exponent} else {parts.exponent}
+            let incoming="${parts.mantissa}"
+            binaryWidth=incoming.len().to_i64()+3*(shifts+1)
+        } else {value=exactParse(plain(a))?}
+        if args.len()==2 {
+            let count=integerValue(args[1])
+            if count>0 {
+                exactRound(mut value,count.to_u64(),false)
+                if op=="DECIMAL_EXP" {
+                    let pos=exactPosition(value)
+                    let start=if binaryWidth>0 {binaryWidth-value.digits.len().to_i64()}
+                        else if value.exponentShift<0 {1-pos} else {value.exponentShift-pos}
+                    let skip=if start>0 {start} else {0i64}
+                    let keep=if count>skip {(count-skip).to_u64()} else {0u64}
+                    return txt(exactStringDigits(value,true,keep))
+                }
+            }
+        }
+        return txt(exactString(value,op=="DECIMAL_EXP"))
+    }
+    if args[1].kind==0 {return Value {}}
+    let x=exactParse(plain(a))?
+    let y=exactParse(plain(args[1]))?
+    if op=="DECIMAL_CMP" {return intv(exactCompare(x,y))}
+    if op=="DECIMAL_MUL" {return txt(exactString(exactMultiply(x,y)?,false))}
+    if op=="DECIMAL_SUB" && !y.digits.is_empty() {y.negative=!y.negative}
+    txt(exactString(exactAdd(x,y),false))
+}
+
+// Sliding windows subtract outgoing terms without reducing the running scale.
+fn decimalScale(s:str) -> u64 {
+    for i in 0..s.len() {if s.byte(i)==46 {return s.len()-i-1}}
+    0
+}
+fn preserveDecimalScale(previous:Value,current:Value) -> Value {
+    let a=decimalScale(previous.text)
+    let b=decimalScale(current.text)
+    if a<=b {return current.clone()}
+    let s=current.text.clone()
+    if b==0 {s.push(".")}
+    s.push(std.text.repeat("0",a-b))
+    txt(s)
+}

@@ -1,0 +1,62 @@
+namespace bloodlite
+
+// A change of serial type can expand a row by just one byte and still
+// require a split. Replay the edited rows in rowid order on a private
+// image. Recompute the routing decision after each sibling redistribution.
+fn updateGrowth(mut trial:std.bytes.Bytes,width:u64,encoding:u64,t:Table,rows:Vec<Row>,wipe:bool) -> bool fails {std.Malformed,std.NotFound} {
+    let root=catalogNode(trial.view_of(),width,t.root,wipe)?
+    if root.page.byte(0)!=5 || root.state.entries.is_empty() {return false}
+    let packed=std.bytes.Bytes.new()
+    let extra=std.bytes.Bytes.new()
+    let split=false
+    let at:u64=0
+    while at<rows.len() {
+        let i:u64=0
+        while i<root.state.entries.len() && root.state.entries[i].key<rows[at].id {i+=1}
+        let pos=if i<root.state.entries.len() {root.state.entries[i].pos} else {8u64}
+        let child=be(root.page,pos,4)
+        let leaf=catalogNode(trial.view_of(),width,child,wipe)?
+        if leaf.page.byte(0)!=13 {return false}
+        let full=false
+        while at<rows.len() && (i==root.state.entries.len() || rows[at].id<=root.state.entries[i].key) {
+            let row=rows[at]
+            let j=locate_cell(leaf.state.entries,row.id)
+            if j>=leaf.state.entries.len() {return false}
+            let prior=leaf.state.entries[j]
+            if prior.spilled || pack_record(encoding,width,row,t.cols,mut packed,mut extra,[])!="" || !extra.is_empty() {return false}
+            if prior.size==packed.len() {
+                leaf.page.copy_from_slice(prior.pos,packed,0,packed.len())
+            } else {
+                if !free_cell(mut leaf.page,mut leaf.state,j)? {return false}
+                let slot=PageCell {pos:0,size:packed.len(),key:row.id,spilled:false}
+                if !add_cell(mut leaf.page,mut leaf.state,packed,slot)? {full=true;break}
+            }
+            at+=1
+        }
+        trial.copy_from_slice(leaf.base,leaf.page,0,width)
+        if full {
+            if !splitUpdatedLeaf(mut trial,mut root,width,wipe,i,rows[at].id,packed)? {return false}
+            at+=1
+            split=true
+        }
+    }
+    split
+}
+
+// Shared by decoded and packed updates, after removing the prior cell.
+fn splitUpdatedLeaf(mut trial:std.bytes.Bytes,mut root:SchemaLeaf,width:u64,wipe:bool,i:u64,key:i64,packed:[u8]) -> bool fails {std.Malformed,std.NotFound} {
+    let children=root.state.entries.len()+1
+    let count=std.num.min(children,3u64)
+    let first=if i>0 {std.num.min(i-1,children-count)} else {0u64}
+    let siblings:Vec<SchemaLeaf> = []
+    for n in first..first+count {
+        let ptr=if n<children-1 {root.state.entries[n].pos} else {8u64}
+        let item=catalogNode(trial.view_of(),width,be(root.page,ptr,4),wipe)?
+        if item.page.byte(0)!=13 {return false}
+        for c in item.state.entries {if c.spilled {return false}}
+        siblings.push(item)
+    }
+    if balancePageWindow(width,mut trial,[],mut siblings,i-first,key,packed,true)?!="" {return false}
+    if !storeCatalogWindow(mut trial,mut root,mut siblings,first,count,width)? {return false}
+    true
+}

@@ -1,0 +1,64 @@
+namespace bloodlite
+
+// Shell echo is input, independent of SQL result formatting. It follows
+// ordinary file redirections but is excluded from .testcase capture.
+fn echoLine(text:str,mut eng:Engine) -> bool {
+    let n=eng.out.len()
+    if n+text.len()+1>67108864 {return false}
+    eng.out.push_str(text)
+    eng.out.push_byte(10)
+    if eng.outputMount==0 {return true}
+    let sink=eng.outputMount
+    directOutput(mut eng,sink,n)
+}
+
+// A line consisting only of whitespace and complete comments is displayed
+// literally. SQL strips leading indentation only on its first physical line.
+fn echoComment(script:str,first:u64,mut end:u64) -> bool {
+    let i=first
+    while i<end {
+        let c=script.byte(i)
+        if c<=32 {i+=1;continue}
+        if c==45 && ch(script,i+1)==45 {return true}
+        if c!=47 || ch(script,i+1)!=42 {return false}
+        i+=2
+        while i<script.len() && !(script.byte(i)==42 && ch(script,i+1)==47) {i+=1}
+        if i>=script.len() {return false}
+        i+=2
+        if i>end {
+            end=i
+            while end<script.len() && script.byte(end)!=10 {end+=1}
+        }
+    }
+    true
+}
+
+// One submission may contain many SQL statements. Echo it once before
+// producing any of their rows, including trailing comments and whitespace.
+fn echoInput(script:str,mut pos:u64,through:u64,mut eng:Engine) -> bool {
+    while pos<through && pos<script.len() {
+        let first=pos
+        let end=first
+        while end<script.len() && script.byte(end)!=10 {end+=1}
+        let physical=end
+        if script.byte(first)==46 || script.byte(first)==35 || echoComment(script,first,mut end) {
+            if end>physical {while first<physical && script.byte(first)<=32 {first+=1}}
+            pos=if end<script.len() {end+1} else {end}
+        } else {
+            while first<end && script.byte(first)<=32 {first+=1}
+            pos=first
+            if !scanSqlCompletion(script,mut pos,true) {pos=script.len()}
+            end=pos
+            if end>first && script.byte(end-1)==10 {end-=1}
+        }
+        if end>first && script.byte(end-1)==13 {end-=1}
+        if !echoLine(script[first..end].clone().replace("\r\n","\n"),mut eng) {return false}
+    }
+    true
+}
+
+test "echo displays the whole SQL submission before any rows" {
+    let eng=Engine {data:std.bytes.Bytes.new(),snapshot:std.bytes.Bytes.new()}
+    assert runScript(".e on\n  SELECT 1; SELECT 2\n+ 3;\n.echo off\nSELECT 6;",mut eng)==0
+    assert eng.out.to_str()?=="SELECT 1; SELECT 2\n+ 3;\n1\n5\n.echo off\n6\n"
+}

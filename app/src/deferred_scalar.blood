@@ -1,0 +1,246 @@
+namespace bloodlite
+
+// A scalar SELECT is executed at first use, once per statement. Capture
+// independent reads. Reuse normal index selection, sort and aggregate
+// processing, deferring all row evaluation until the outer expression runs.
+// Correlated reads, virtual tables and derived sources retain their planner.
+struct DeferredScan {source:Table,plan:QPlan}
+struct DeferredRead {
+    arms:Vec<DeferredScan> = [], exists:bool=false,width:u64=0
+    cached:Value=Value {kind: -1}
+}
+fn hasNestedSelect(c:Cursor) -> bool {
+    if c.ts.len()<6 {return false}
+    for i in c.at+1..c.ts.len() {
+        if c.ts[i].key=="SELECT" && c.ts[i-1].key=="(" {return true}
+    }
+    false
+}
+fn deferredSource(name:str,db:Database,s:Session,mut size:u64) -> bool {
+    let i=tableIndex(db,name)
+    if s.evalHost==0 && mainCatalog(name) {
+        size+=256*(db.objects.len()+db.tables.len())
+        for t in db.tables {size+=t.sql.len()}
+        for obj in db.objects {size+=obj.sql.len()}
+        return size<=8388608
+    }
+    if i>=db.tables.len() || s.evalHost!=0 {return false}
+    let t=db.tables[i]
+    if t.sql.is_empty() || t.without || hasVirtualFields(t) {return false}
+    for o in db.objects {if o.kind=="index" && same(o.tbl,name) && derivedIndex(o) {return false}}
+    // Avoid retaining unbounded snapshots for a wide projection or a long
+    // chain of UNION ALL arms. Size is charged before cloning the table.
+    if t.rows.len()>65536 {return false}
+    for row in t.rows {
+        size+=64+row.cells.len()*64
+        for v in row.cells {size+=v.text.len()}
+        if size>8388608 {return false}
+    }
+    true
+}
+// EXISTS discards ordinary projected values, but aggregation is still
+// performed over its input rows. Keep aggregate arguments and FILTERs
+// without executing the surrounding result expressions.
+fn deferredAggregates(e:Expr,mut kept:Vec<Expr>) {
+    if aggregation(e.op) {kept.push(e.clone());return}
+    for child in e.args {deferredAggregates(child,mut kept)}
+}
+fn prepareExistence(mut plan:QPlan,offset:bool) {
+    plan.sorts=[]
+    // With an explicit OFFSET, distinctness affects how many rows remain.
+    if plan.distinct && offset {return}
+    plan.distinct=false
+    let terms:Vec<Expr> = []
+    if plan.combine {
+        for term in plan.terms {deferredAggregates(term,mut terms)}
+    }
+    if terms.is_empty() {terms.push(Expr {val:intv(1)})}
+    plan.terms=terms
+}
+// A literal equality fixes a binary sort column for every eligible
+// row. No sorter is opened, so a scalar destination may stop immediately.
+fn fixedDeferredKey(e:Expr,sort:QSort) -> bool {
+    if sort.expr.op!="COL" || (sort.collate!="" && !same(sort.collate,"BINARY")) {return false}
+    if e.op=="AND" {
+        for child in e.args {if fixedDeferredKey(child,sort) {return true}}
+        return false
+    }
+    if e.args.len()!=2 || (e.op!="=" && e.op!="==") {return false}
+    for i in 0..2 {
+        let col=e.args[i]
+        let lit=e.args[1-i]
+        if col.op!="COL" || col.index!=sort.expr.index || lit.op!="" {continue}
+        if (col.collate=="" || same(col.collate,"BINARY")) && (lit.collate=="" || same(lit.collate,"BINARY")) {return true}
+    }
+    false
+}
+fn fixedDeferredOrder(plan:QPlan) -> bool {
+    if plan.combine || plan.sorts.is_empty() {return false}
+    for term in plan.sorts {if !fixedDeferredKey(plan.filters,term) {return false}}
+    true
+}
+fn bindDeferredPart(c:Cursor,db:Database,s:Session,compound:bool,mut read:DeferredRead,mut size:u64) -> bool fails {Problem} {
+    let from=c.ts.len()-1
+    let level:u64=0
+    let offset=false
+    if peek(c)!="SELECT" || c.ts.len()<3 {return false}
+    for i in 1..c.ts.len()-1 {
+        let k=c.ts[i].key
+        if k=="(" {level+=1;continue}
+        if k==")" {if level==0 {return false};level-=1;continue}
+        if k=="SELECT" || k=="OVER" || k=="EXISTS" || k=="WITH" || k=="WINDOW" {return false}
+        if level!=0 {continue}
+        if k=="FROM" {
+            if from!=c.ts.len()-1 {return false}
+            from=i
+        }
+        if k=="JOIN" || k=="EXCEPT" || k=="INTERSECT" || (compound && k=="ORDER") {return false}
+        // qClauses evaluates LIMIT at bind time. Only literal integers are
+        // safe here. A tail on a compound belongs to the entire compound.
+        if k=="LIMIT" {
+            if compound {return false}
+            for j in i+1..c.ts.len()-1 {
+                let v=c.ts[j]
+                if v.key=="OFFSET" || v.key=="," {offset=true;continue}
+                if v.tag!=4 || (std.num.parse_u64(v.value) ?? std.u64.MAX)>9223372036854775807 {return false}
+            }
+        }
+    }
+    if level!=0 {return false}
+    let t=emptyTable()
+    let tail=c.clone()
+    let plan=QPlan {}
+    if from!=c.ts.len()-1 {
+        tail.at=from+1
+        let n=tail.ts[tail.at]
+        if (n.tag!=1 && n.tag!=3) || tail.ts[tail.at+1].key=="(" || tail.ts[tail.at+1].key=="." || !deferredSource(n.value,db,s,mut size) {return false}
+        plan.source=n.value.clone()
+        t=qSource(mut tail,db,s,0)?
+        if tail.at>=3 && tail.ts[tail.at-3].key=="INDEXED" {plan.hint=tail.ts[tail.at-1].value.clone()}
+        if tail.at>=2 && tail.ts[tail.at-2].key=="NOT" {plan.hint="-"}
+    } else {t.rows.push(emptyRow())}
+    let projection=if from==c.ts.len()-1 {c.clone()} else {qSlice(c,0,from)}
+    projection.at=1
+    qSelectTerms(mut projection,t,mut plan)?
+    if plan.terms.is_empty() || (!read.exists && plan.terms.len()!=1) {return false}
+    if read.width!=0 && plan.terms.len()!=read.width {return false}
+    read.width=plan.terms.len()
+    if from==c.ts.len()-1 {tail.at=projection.at} else {finish(projection)?}
+    qClauses(mut tail,t,mut plan,s)?
+    // A multi-index OR route evaluates predicates while discovering its
+    // input rowids. Never run such a route during speculative binding.
+    if plan.filters.op=="OR" && !db.objects.is_empty() {return false}
+    if read.exists {prepareExistence(mut plan,offset)}
+    if plan.limit>1 {plan.limit=1}
+    let source=plan.source.clone()
+    let hint=plan.hint.clone()
+    qChooseScan(mut t,db,source,hint,mut plan,s)?
+    if qUsesIndexOrder(mut t,db,plan) || fixedDeferredOrder(plan) {
+        plan.indexOrdered=true
+        plan.sorts=[]
+    }
+    read.arms.push(DeferredScan {source:t,plan})
+    true
+}
+fn deferRead(inner:Cursor,db:Database,s:Session,exists:bool,start:u64,end:u64,mut out:Vec<Token>) -> bool {
+    if peek(inner)!="SELECT" || inner.ts.len()>512 || s.describe || s.evalHost!=0 {return false}
+    let read=DeferredRead {exists}
+    let size=inner.ts.len()*128
+    let first=inner.at
+    for i in first..inner.ts.len() {
+        if i+1<inner.ts.len() && inner.ts[i].key!="UNION" {continue}
+        if i+1<inner.ts.len() && inner.ts[i+1].key!="ALL" {return false}
+        let part=qSlice(inner,first,i)
+        let compound=first>inner.at || i+1<inner.ts.len()
+        if !(bindDeferredPart(part,db,s,compound,mut read,mut size) ?? false) {return false}
+        first=i+2
+    }
+    if read.arms.is_empty() {return false}
+    let value=if exists {""} else {read.arms[0].plan.terms[0].decl.clone()}
+    let index=std.hot.try_with_box_mut<StatementRandom,i64>(s.statementSource,|mut store|{
+        let slot=store.reads.len().to_i64()
+        if store.readBytes+size>8388608 {-1i64} else {
+            store.readBytes+=size
+            store.reads.push(read.clone())
+            slot
+        }
+    }) ?? -1
+    if index<0 {return false}
+    // Internal token only, never created by the SQL lexer. Retain the
+    // scalar's affinity and original span. An inner COLLATE does not
+    // govern comparisons made by the outer SELECT.
+    out.push(Token {key:"#SUBQUERY",tag:11,value,bound:intv(index),start,end})
+    true
+}
+fn firstDeferred(move read:DeferredRead,s:Session) -> Value fails {Problem} {
+    let exists=read.exists
+    for arm in move read.arms {
+        if arm.plan.limit==0 {continue}
+        let flow=QFlow {}
+        let t=arm.source
+        let plan=arm.plan
+        // A scalar destination computes its value before the sort key.
+        // Even candidates outside LIMIT can raise errors or advance a
+        // statement sequence. An ordered index can still stop early.
+        if s.expirySource!=0 {expiryScan(plan,s)?}
+        let result=qExecute(plan,t,s,false,mut flow)?
+        if result.rows.is_empty() {continue}
+        return if exists {intv(1)} else {result.rows[0].cells[0].clone()}
+    }
+    if exists {intv(0)} else {Value {}}
+}
+fn readDeferred(index:u64,s:Session) -> Value fails {Problem} {
+    if s.describe {return Value {}}
+    // Release the handle before running nested expressions. A referenced
+    // function can itself use the enclosing statement's sequence.
+    let read=std.hot.try_with_box_mut<StatementRandom,DeferredRead>(s.statementSource,|mut store|{
+        if index>=store.reads.len() {DeferredRead {cached:Value {kind: -2}}}
+        else if store.reads[index].cached.kind>=0 {DeferredRead {cached:store.reads[index].cached.clone()}}
+        else {std.mem.replace(mut store.reads[index],DeferredRead {cached:Value {kind: -2}})}
+    }) ?? {fail Problem {message:"statement context unavailable",runtime:true}}
+    if read.cached.kind< -1 {fail Problem {message:"statement context unavailable",runtime:true}}
+    if read.cached.kind>=0 {return read.cached.clone()}
+    let value=firstDeferred(move read,s)?
+    let _=std.hot.try_with_box_mut<StatementRandom,bool>(s.statementSource,|mut store|{
+        store.reads[index].cached=value.clone()
+        true
+    })
+    value
+}
+
+test "deferred scalar SELECTs do not step unused projections or retain an old binding" {
+    let cx=Connection.new()
+    cx.exec("CREATE TABLE a(x)")?
+    cx.exec("INSERT INTO a VALUES(3),(4)")?
+    let st=cx.prepare("SELECT x, (SELECT x FROM a WHERE x=?1), EXISTS(SELECT abs(-9223372036854775808) FROM a) FROM a")?
+    for i in 0..3 {
+        st.reset()
+        st.bind(1,intv(i.to_i64()+3))?
+        for j in 0..2 {
+            assert st.step(mut cx)?
+            assert st.column(0)?.num==j.to_i64()+3
+            if i==2 {assert st.column(1)?.kind==0}
+            else {assert st.column(1)?.num==i.to_i64()+3}
+            assert st.column(2)?.num==1
+        }
+        assert !st.step(mut cx)?
+        assert cx.engine.state.statementSource==0
+    }
+    let one=cx.prepare("SELECT (SELECT 123 UNION ALL SELECT abs(-9223372036854775808))")?
+    assert one.step(mut cx)? && one.column(0)?.num==123
+    let bad=try {cx.exec("SELECT (SELECT abs(-9223372036854775808) FROM a)")?;false} catch {p=>p.runtime}
+    assert bad && cx.engine.state.statementSource==0
+}
+
+test "deferred grouped and indexed reads respect unused expressions" {
+    let cx=Connection.new()
+    cx.exec("CREATE TABLE a(x)")?
+    cx.exec("INSERT INTO a VALUES(9),(5),(5)")?
+    cx.exec("CREATE INDEX ax ON a(x)")?
+    let st=cx.prepare("SELECT (SELECT DISTINCT x FROM a ORDER BY x LIMIT 1 OFFSET 1), EXISTS(SELECT abs(-9223372036854775808) FROM a GROUP BY x), CASE WHEN 0 THEN (SELECT sum(abs(-9223372036854775808)) FROM a) END")?
+    assert st.step(mut cx)?
+    assert st.column(0)?.num==9 && st.column(1)?.num==1 && st.column(2)?.kind==0
+    assert !st.step(mut cx)?
+    let bad=try {cx.exec("SELECT EXISTS(SELECT sum(abs(-9223372036854775808)) FROM a)")?;false} catch {p=>p.runtime}
+    assert bad && cx.engine.state.statementSource==0
+}

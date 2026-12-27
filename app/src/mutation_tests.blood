@@ -1,0 +1,21 @@
+namespace bloodlite
+
+test "explain mutation scans preserve rows and change counts" {
+    let c=Connection.new()
+    c.exec("CREATE TABLE t(k INTEGER PRIMARY KEY,a TEXT,b INT)")?
+    c.exec("INSERT INTO t VALUES(2,'blue',2),(5,'red',8),(8,NULL,6)")?
+    let sql=["UPDATE t SET a=upper(a) WHERE k=2","DELETE FROM t WHERE k>4","INSERT INTO t(a,b) SELECT a,b+1 FROM t"]
+    let expected=["SeekRowid","SeekGT","OpenEphemeral"]
+    for k in 0..sql.len() {
+        let st=c.prepare("EXPLAIN ${sql[k]}")?
+        let seen=false
+        while st.step(mut c)? {
+            if st.column(1)?.text==expected[k] {seen=true}
+        }
+        assert seen
+        assert c.total_changes()==3
+    }
+    let count=c.prepare("SELECT count(*),sum(b),min(a) FROM t")?
+    assert count.step(mut c)?
+    assert count.column(0)?.num==3 && count.column(1)?.num==16 && count.column(2)?.text=="blue"
+}

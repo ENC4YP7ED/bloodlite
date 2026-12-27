@@ -1,0 +1,48 @@
+namespace bloodlite
+fn reindexKeys(obj:SchemaObject,t:Table,encoding:u64) -> Vec<i64> fails {Problem} {
+    let source=if derivedIndex(obj) {indexTable(obj,t)?} else {t.clone()}
+    let sorted=storageSorted(encoding,storageKey(obj,source),source)
+    let ids:Vec<i64> = []
+    for pos in sorted {ids.push(source.rows[pos].id)}
+    ids
+}
+fn shouldReindex(k:SchemaObject,target:str,coll:bool) -> bool {
+    if target=="" {return true}
+    if !coll {return same(k.name,target) || same(k.tbl,target)}
+    for term in k.collations {if same(term,target) {return true}}
+    false
+}
+fn rebuildKeys(mut c:Cursor,mut db:Database) -> bool fails {Problem} {
+    let qualified=c.at+1<c.ts.len() && c.ts[c.at+1].key=="."
+    let target=if done(c) {""} else {dbName(mut c)?}
+    finish(c)?
+    let coll= !qualified && (same(target,"binary") || same(target,"nocase") || same(target,"rtrim") || same(target,"uint") || same(target,"decimal"))
+    let valid=target=="" || coll || tableIndex(db,target)<db.tables.len()
+    let changed=false
+    for j in 0..db.objects.len() {
+        let o=db.objects[j]
+        if o.kind!="index" {continue}
+        let pos=findTable(db,o.tbl)?
+        // Auxiliary key columns, including the implicit rowid, have collations too.
+        if !shouldReindex(o,target,coll) {
+            if !coll {continue}
+            if db.tables[pos].without {
+                if !shouldReindex(storageKey(o,db.tables[pos]),target,true) {continue}
+            } else if !same(target,"binary") {continue}
+        }
+        let keys=reindexKeys(o,db.tables[pos],db.encoding)?
+        db.objects[j].physical=keys
+        db.objects[j].rebuild=true
+        changed=true
+    }
+    for j in 0..db.tables.len() {
+        if !db.tables[j].without || !shouldReindex(db.tables[j].primary,target,coll) {continue}
+        let keys=reindexKeys(db.tables[j].primary,db.tables[j],db.encoding)?
+        db.tables[j].primary.physical=keys
+        db.tables[j].primary.rebuild=true
+        changed=true
+    }
+    if !valid && !changed {fail Problem {message:"unable to identify the object to be reindexed"}}
+    if changed {checkIndexes(db)?}
+    changed
+}

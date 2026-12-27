@@ -1,0 +1,30 @@
+namespace bloodlite
+
+test "mixed VALUES uses bound data and literal fallback" {
+    let c=cursorOf("(?,:s,?3,@b,?+10,'it''s',-999999999999999999),(1,2,3,4,5,6,7)")
+    c.ts[1].bound=intv(77)
+    c.ts[3].bound=txt("actual")
+    c.ts[5].bound=realv(0.5)
+    c.ts[7].bound=Value {kind:4,text:"0023FF"}
+    c.ts[9].bound=intv(5)
+    let rows=unboundValues(mut c,Session {})?
+    finish(c)?
+    assert rows.len()==2
+    assert rows[0].cells[0].num==77
+    assert rows[0].cells[1].text=="actual"
+    assert rows[0].cells[2].real==0.5
+    assert rows[0].cells[3].kind==4
+    assert rows[0].cells[3].text=="0023FF"
+    assert rows[0].cells[4].num==15
+    assert rows[0].cells[5].text=="it's"
+    assert rows[0].cells[6].num== -999999999999999999
+    assert rows[1].cells[6].num==7
+}
+test "VALUES description checks expressions without evaluating them" {
+    let c=cursorOf("(1, 'a', :s, TRUE, abs(-9223372036854775808))")
+    let rows=unboundValues(mut c,Session {describe:true})?
+    finish(c)?
+    assert rows.len()==1
+    assert rows[0].cells.len()==5
+    for v in rows[0].cells {assert v.kind==0}
+}

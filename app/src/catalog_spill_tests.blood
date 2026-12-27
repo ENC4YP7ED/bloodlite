@@ -1,0 +1,41 @@
+namespace bloodlite
+
+test "replacing long schema SQL retires the old overflow chain after allocation" {
+    let source=Database {tables:[],pageSize:512,changes:1,cookie:1}
+    let body=""
+    for _i in 0..110 {body.push("abcdefghij")}
+    assert schema("CREATE TABLE t(a TEXT DEFAULT '$body')",mut source)==""
+    let image=std.bytes.Bytes.new()
+    assert encode(source,mut image)==""
+    let db=Database {tables:[]}
+    assert decode(image,mut db)==""
+    assert db.pages==4
+    db.tables[0].sql="CREATE TABLE t(a TEXT DEFAULT '$body'     )"
+    db.changes+=1
+    db.cookie+=1
+    let next=std.bytes.Bytes.new()
+    assert encode_again(db,image,mut next)==""
+    let saved=Database {tables:[]}
+    assert decode(next,mut saved)==""
+    assert saved.pages==6 && saved.freepages.len()==2
+    assert saved.freepages[0]==3 && saved.freepages[1]==4
+    assert saved.tables[0].sql==db.tables[0].sql
+}
+
+test "private memory pager keeps disk-only counters clear after a branch edit" {
+    let db=Database {tables:[],pageSize:512,changes:3,cookie:1,memoryJournal:true}
+    assert schema("CREATE TABLE t(k INTEGER PRIMARY KEY, s TEXT)",mut db)==""
+    db.tables[0].root=2
+    db.tables[0].seq=1
+    for i in 1..160 {
+        db.tables[0].rows.push(Row {id:i.to_i64(),cells:[intv(i.to_i64()),txt("row content")]})
+    }
+    let prior=std.bytes.Bytes.new()
+    assert encode(db,mut prior)==""
+    assert prior.byte(512)==5
+    db.pages=prior.len()/512
+    db.tables[0].rows[2].cells[1]=txt("row revised")
+    let next=std.bytes.Bytes.new()
+    assert encode_again(db,prior,mut next)==""
+    assert be(next,24,4)==0 && be(next,92,4)==0 && be(next,96,4)==0
+}

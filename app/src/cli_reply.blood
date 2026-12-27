@@ -1,0 +1,54 @@
+namespace bloodlite
+
+// Optional two-stage delivery for the CLI. This permits small buffers on
+// entry and a single allocation of the exact size on overflow. A completed
+// SQL statement is never evaluated again to obtain its output.
+struct PendingReply {
+    out:std.bytes.Bytes=std.bytes.Bytes.new()
+    diagnostic:std.bytes.Bytes=std.bytes.Bytes.new()
+    data:std.bytes.Bytes=std.bytes.Bytes.new()
+    opened:i64=0,code:i64=2
+}
+
+fn holdReply(move batch:PendingReply,mut info:BatchInfo,mut status:Status) -> i64 {
+    if batch.out.len()>67108864 || batch.diagnostic.len()>67108864 || batch.data.len()>67108864 {return 2}
+    let a=batch.out.len().to_i64()
+    let b=batch.diagnostic.len().to_i64()
+    let c=batch.data.len().to_i64()
+    let id=std.hot.box_new_shared(move batch)
+    if id==0 {return 2}
+    status.stdout_n=a
+    status.stderr_n=b
+    status.image_n=c
+    info.opened=id.to_i64()
+    4
+}
+
+// Consume the typed ticket even if the host cannot allocate the requested
+// capacity. Reject an undersized destination before copying any stream.
+@export("bl_take_reply")
+pub fn bl_take_reply(mut info:BatchInfo,mut result:[u8],mut errors:[u8],mut image:[u8]) -> i64 {
+    let id=info.opened.to_u64()
+    info.opened=0
+    if id==0 {return -1}
+    let batch=std.hot.try_with_box_mut<PendingReply,PendingReply>(id,|mut p|{
+        std.mem.replace(mut p,PendingReply {})
+    }) ?? {return -1}
+    let _=std.hot.try_box_drop<PendingReply>(id)
+    if batch.out.len()>result.len() || batch.diagnostic.len()>errors.len() || batch.data.len()>image.len() {return -1}
+    copyBytes(batch.out.view_of(),mut result)
+    copyBytes(batch.diagnostic.view_of(),mut errors)
+    copyBytes(batch.data.view_of(),mut image)
+    info.opened=batch.opened
+    batch.code
+}
+
+fn holdEngineReply(mut eng:Engine,code:i64,mut info:BatchInfo,mut status:Status) -> i64 {
+    if eng.errors.len()+eng.checks.diagnostics.len()>67108864 {return 2}
+    eng.checks.diagnostics.push_str(eng.errors)
+    let reply=PendingReply {code,opened:if eng.opened {1} else {0}}
+    reply.diagnostic=std.mem.replace(mut eng.checks.diagnostics,std.bytes.Bytes.new())
+    reply.out=std.mem.replace(mut eng.out,std.bytes.Bytes.new())
+    if eng.saved && code<2 {reply.data=std.mem.replace(mut eng.data,std.bytes.Bytes.new())}
+    holdReply(move reply,mut info,mut status)
+}

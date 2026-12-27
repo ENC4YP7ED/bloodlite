@@ -1,0 +1,108 @@
+namespace bloodlite
+
+// Open the right edge of a one-level schema branch. Preserve the old
+// page numbers unless a new named root claims one of them.
+fn appendCatalogValue(mut image:std.bytes.Bytes,db:Database,row:Row) -> bool fails {std.Malformed,std.NotFound} {
+    let width=db.pageSize
+    let root=catalogNode(image,width,1,db.clearMode!=0)?
+    if root.page.byte(100)!=5 {return false}
+    let right=be(root.page,108,4)
+    if right<2 || right>image.len()/width {return false}
+    if image.byte((right-1)*width)==5 || root.state.top<130+2*root.state.entries.len() {
+        return appendDeepCatalog(mut image,db,row,mut root)?
+    }
+    let children=catalogChildren(image,width,root,db.clearMode!=0)?
+    let oldCount=children.len()
+    let last=oldCount-1
+    let roots=std.bytes.Bytes.zeroed(1)
+    if db.autoVac!=0 {roots.set(0,2)}
+    if addSchemaRecord(db.encoding,width,mut image,roots,mut children,row,false)?!="" {return false}
+    let balanced=children.len()!=oldCount
+    if !balanced && oldCount>1 {
+        let lower=children[last-1].state.entries
+        if lower.is_empty() {return false}
+        balanced=lower[lower.len()-1].key!=root.state.entries[last-1].key
+    }
+    if !balanced {
+        image.copy_from_slice(children[last].base,children[last].page,0,width)
+        return true
+    }
+    let count=std.num.min(oldCount,3u64)
+    let first=oldCount-count
+    let window:Vec<SchemaLeaf> = []
+    for i in first..children.len() {window.push(children[i].clone())}
+    storeCatalogWindow(mut image,mut root,mut window,first,count,width)?
+}
+
+// Build the new catalog from the previous directory when the only
+// non-root b-tree pages belong to sqlite_schema. The packed candidate
+// remains the source of all named table and index payloads.
+fn extendVacuumCatalog(db:Database,prior:[u8],mut image:std.bytes.Bytes) -> bool fails {std.Malformed,std.NotFound} {
+    let width=db.pageSize
+    let total=prior.len()/width
+    let high=be(prior,52,4)
+    let last=largestRoot(db)
+    if high>last || db.freepages.len()!=0 || be(prior,36,4)!=0 {return false}
+    if last==high && db.cookie!=be(prior,40,4) {return false}
+    let stage=std.bytes.Bytes.new()
+    stage.push_bytes(prior)
+    stage.copy_from_slice(0,image,0,100)
+    if last>total {stage.resize(last*width,0)}
+    let parent=catalogNode(prior,width,1,db.clearMode!=0)?
+    if parent.page.byte(100)!=5 {return false}
+    let oldRight=catalogLeafPage(prior,width,std.i64.MAX)?
+    let prev=catalogNode(prior,width,oldRight,false)?
+    let oldEntries=prev.state.entries
+    if oldEntries.is_empty() {return false}
+    let oldKey=oldEntries[oldEntries.len()-1].key
+    // A wide schema can own overflow chains as well as child leaves.
+    // Patch every incoming link before copying any displaced frame.
+    let links=VacuumLinks {width,kind:std.bytes.Bytes.zeroed(total+1)}
+    for _i in 0..total+1 {links.slot.push(0)}
+    if !traceVacuumPage(prior,1,0,mut links)? {return false}
+    for n in high+1..total+1 {
+        if reservedFrame(width,n) {continue}
+        if links.kind.byte(n)<3 {return false}
+    }
+    let moves:Vec<(u64,u64)> = []
+    let next=std.num.max(last,total)
+    for no in high+1..std.num.min(total,last)+1 {
+        if reservedFrame(width,no) {continue}
+        next=nextVacuumRoot(width,next)
+        stage.put_u32_be(links.slot[no],next.to_u32())
+        moves.push((no,next))
+    }
+    if stage.len()<next*width {stage.resize(next*width,0)}
+    for movePair in moves {stage.copy_within((movePair.1-1)*width,(movePair.0-1)*width,width)}
+    for n in 3..last+1 {
+        if reservedFrame(width,n) {continue}
+        let base=(n-1)*width
+        if base+width>image.len() {return false}
+        let node=catalogNode(image,width,n,false)?
+        if node.page.byte(0)!=13 && node.page.byte(0)!=10 {return false}
+        for c in node.state.entries {if c.spilled {return false}}
+        if n>high && db.clearMode==0 {
+            let end=8+node.state.entries.len()*2
+            let top=node.state.top
+            stage.copy_from_slice(base,image,base,end)
+            stage.copy_from_slice(base+top,image,base+top,width-top)
+        } else {stage.copy_from_slice(base,image,base,width)}
+    }
+    let rows=catalog(db).rows
+    for r in rows {
+        if r.id<=oldKey || r.cells[4].kind==0 {continue}
+        if r.cells[0].text=="table" {
+            let temp=Row {id:r.id,cells:[Value {},Value {},Value {},Value {},Value {}]}
+            if !appendCatalogValue(mut stage,db,temp)? {return false}
+            for o in rows {
+                if o.id>oldKey && o.cells[4].kind==0 && o.cells[2].text==r.cells[1].text {
+                    if !appendCatalogValue(mut stage,db,o)? {return false}
+                }
+            }
+        }
+        if !appendCatalogValue(mut stage,db,r)? {return false}
+    }
+    stage.put_u32_be(28,(stage.len()/width).to_u32())
+    image=stage
+    true
+}

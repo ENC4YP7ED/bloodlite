@@ -1,0 +1,52 @@
+namespace bloodlite
+
+test "compact append matches full record encoding around each integer width" {
+    let keys:Vec<i64> = [std.i64.MIN,-1,0,1,127,128,16383,16384,2097151,2097152,268435456,
+        34359738368,4398046511104,562949953421312,72057594037927936,std.i64.MAX]
+    let numbers:Vec<i64> = [std.i64.MIN,-140737488355329,-140737488355328,-2147483649,
+        -8388609,-32769,-129,-128,-1,0,1,2,127,128,32768,8388608,2147483648,140737488355328,std.i64.MAX]
+    let cols:Vec<Column> = [Column {name:"k",decl:"INTEGER",pk:true,required:false},
+        Column {name:"n",decl:"INT",pk:false,required:false},
+        Column {name:"label",decl:"TEXT",pk:false,required:false},
+        Column {name:"extra",decl:"",pk:false,required:false}]
+    let slot=AppendSlot {start:512,count:0,top:512,high:0,fragmented:false}
+    for key in keys {
+        for n in numbers {
+            let page=std.bytes.Bytes.zeroed(1024)
+            page_start(512,mut page,512,13)
+            let row=Row {id:key,cells:[intv(key),intv(n),txt("a λ 苗"),Value {}]}
+            let standard=std.bytes.Bytes.new()
+            let extra=std.bytes.Bytes.new()
+            assert pack_record(1,512,row,cols,mut standard,mut extra,[])==""
+            assert compactAppend(mut page,slot,row,cols,1)
+            let top=512-standard.len()
+            assert be(page,515,2)==1
+            assert be(page,517,2)==top
+            assert be(page,520,2)==top
+            assert std.bytes.eq(page.view_range(512+top,1024),standard.view_of())
+        }
+    }
+}
+
+test "compact append misses preserve the old page byte for byte" {
+    let slot=AppendSlot {start:0,count:3,top:80,high:3,fragmented:false}
+    let page=std.bytes.Bytes.zeroed(512)
+    page_start(512,mut page,0,13)
+    let before=std.bytes.Bytes.zeroed(512)
+    before.copy_from_slice(0,page,0,512)
+    let cols:Vec<Column> = [Column {name:"a",decl:"",pk:false,required:false}]
+    let complex=[realv(3.14),Value {kind:4,text:"FF00"},Value {kind:3,num: -1,text:"80FF"},
+        txt("012345678901234567890123456789012345678901234567890123456789")]
+    for v in complex {
+        let row=Row {id:5,cells:[v.clone()]}
+        assert !compactAppend(mut page,slot,row,cols,1)
+    }
+    let row=Row {id:5,cells:[txt("content")]}
+    assert !compactAppend(mut page,slot,row,cols,2)
+    slot.fragmented=true
+    assert !compactAppend(mut page,slot,row,cols,1)
+    slot.fragmented=false
+    slot.top=18
+    assert !compactAppend(mut page,slot,row,cols,1)
+    assert std.bytes.eq(page.view_of(),before.view_of())
+}

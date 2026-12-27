@@ -1,0 +1,116 @@
+namespace bloodlite
+
+// One-pass rowid scans used by UPDATE, DELETE and an INSERT producer.
+// Resolve local exits before appending the next phase of the statement.
+struct BCScan { start:u64, open:u64, first:i64, point:bool, plain:bool, cursor:i64=0, equal:bool=false, rowset:bool=false, cover:bool=false }
+fn bcScanStart(mut b:BCProgram,t:Table,whereExpr:Expr,write:bool) -> BCScan fails {Problem} {
+    let w=BCWhere {}
+    bcSplit(mut w,t,whereExpr,false)?
+    let start=b.ops.len()
+    for e in w.constants {bcFilter(mut b,e,t,-1)?}
+    let open=b.ops.len()
+    b.ops.push(BCOp {name:if write {"OpenWrite"} else {"OpenRead"},p2:t.root.to_i64(),p4:"${t.cols.len()}"})
+    let point=w.seek=="SeekRowid"
+    if point {
+        let reg=bcAlloc(mut b,1)
+        bcValue(mut b,w.start.val,reg)?
+        bcEmit(mut b,"SeekRowid",0,-1,reg)
+    } else if w.seek!="" {
+        let arg=bcArg(mut b,w.start,t,false)?
+        bcEmit(mut b,w.seek,0,-1,arg.reg)
+    } else {bcEmit(mut b,"Rewind",0,-1,0)}
+    let first=bcHere(b)
+    if w.stop!="" {
+        let bound=bcAlloc(mut b,2)
+        bcValue(mut b,w.end.val,bound)?
+        first=bcHere(b)
+        bcEmit(mut b,"Rowid",0,bound+1,0)
+        b.ops.push(BCOp {name:w.stop.clone(),p1:bound,p2:-1,p3:bound+1,p5:83})
+    }
+    for e in w.tests {bcFilter(mut b,e,t,-2)?}
+    BCScan {start,open,first,point,plain:w.seek=="" && w.stop==""}
+}
+fn bcScanClose(mut b:BCProgram,scan:BCScan) {
+    let skip=bcHere(b)
+    if !scan.point {
+        bcMarkLoop(mut b,scan.first)
+        if scan.rowset {bcEmit(mut b,"Goto",0,scan.first,0)}
+        else {b.ops.push(BCOp {name:"Next",p1:scan.cursor,p2:scan.first,p3:if scan.equal {1} else {0},p5:if scan.plain {1} else {0}})}
+    }
+    let end=bcHere(b)
+    for k in scan.start..b.ops.len() {
+        if b.ops[k].p2== -1 {b.ops[k].p2=end}
+        else if b.ops[k].p2== -2 {b.ops[k].p2=skip}
+    }
+}
+fn bcMutation(mut c:Cursor,db:Database,s:Session) -> BCProgram fails {Problem} {
+    let update=eat(mut c,"UPDATE")
+    let policy=""
+    if update {
+        if eat(mut c,"OR") {policy=readPolicy(mut c)?}
+    } else {need(mut c,"DELETE")?;need(mut c,"FROM")?}
+    let name=dbName(mut c)?
+    let ti=findTable(db,name)?
+    let t=db.tables[ti]
+    if t.without || !t.checks.is_empty() || (s.fk && !t.refs.is_empty()) {fail bcUnsupported()}
+    let sets:Vec<Expr> = []
+    let changed:Vec<bool> = []
+    for col in t.cols {
+        if col.generated!="" {fail bcUnsupported()}
+        sets.push(Expr {})
+        changed.push(false)
+    }
+    let rekey=false
+    let rowid=Expr {}
+    if update {
+        need(mut c,"SET")?
+        loop {
+            let field=ident(mut c)?
+            let j=targetIndex(t,field)
+            if j>t.cols.len() {fail Problem {message:"no such column: $field"}}
+            need(mut c,"=")?
+            let rhs=parseExpr(mut c,t,1,0)?
+            if j==t.cols.len() || t.cols[j].pk {
+                if t.auto {fail bcUnsupported()}
+                rekey=true
+                rowid=rhs
+            } else {
+                sets[j]=rhs
+                changed[j]=true
+            }
+            if !eat(mut c,",") {break}
+        }
+    }
+    let all=peek(c)!="WHERE"
+    let whereExpr=Expr {val:intv(1)}
+    if eat(mut c,"WHERE") {whereExpr=parseExpr(mut c,t,1,0)?}
+    let rs=ResultSet {}
+    let terms=returning(mut c,t,mut rs)?
+    finish(c)?
+    let key=t.cols.len()
+    for j in 0..t.cols.len() {if t.cols[j].pk {key=j}}
+    let plan=BCChange {update,policy,changed,sets,key,rekey,rowid,result:BCInsertInput {key,result:terms}}
+    let count=plan.result.result.len().to_i64()
+    let b=BCProgram {}
+    bcEmit(mut b,"Init",0,0,0)
+    bcChangePlan(mut b,t,db,mut plan)?
+    if !update && all && count==0 {
+        b.ops.push(BCOp {name:"Clear",p1:t.root.to_i64(),p3:-1,p4:t.name.clone()})
+        for i in plan.indexes {bcEmit(mut b,"Clear",db.objects[i].root.to_i64(),0,0)}
+    } else {
+        let path=bcWritePath(t,db,plan.indexes,whereExpr)?
+        let scan=bcChangeScan(mut b,t,db,mut plan,whereExpr,path)?
+        bcWriteChange(mut b,t,db,mut plan,scan)?
+        bcScanClose(mut b,scan)
+    }
+    if count!=0 {bcInsertOutput(mut b,count,plan.outBase,plan.outCursor)}
+    b.halt=bcHere(b)
+    bcEmit(mut b,"Halt",0,0,0)
+    b.ops[0].p2=b.halt+1
+    b.ops.push(BCOp {name:"Transaction",p2:1,p3:db.cookie.to_i64(),p4:"0",p5:1})
+    let init=b.init.clone()
+    for item in init {bcExpr(mut b,item.expr,t,item.reg,true,0)?}
+    if count!=0 {bcEmit(mut b,"OpenEphemeral",plan.outCursor,count,0)}
+    bcEmit(mut b,"Goto",0,1,0)
+    b
+}

@@ -1,0 +1,395 @@
+namespace bloodlite
+
+// A pointer-map page owns one five-byte record per following frame.
+// The pending-byte page is excluded from the b-tree address space.
+fn vacuumMapPage(width:u64,n:u64) -> u64 {
+    if n<2 {return 0}
+    let step=width/5+1
+    let at=2+(n-2)/step*step
+    if at==1073741824/width+1 {at+1} else {at}
+}
+fn reservedFrame(width:u64,n:u64) -> bool {
+    n>=2 && (n==1073741824/width+1 || n==vacuumMapPage(width,n))
+}
+fn nextVacuumRoot(width:u64,previous:u64) -> u64 {
+    let n=previous+1
+    while reservedFrame(width,n) {n+=1}
+    n
+}
+fn largestRoot(db:Database) -> u64 {
+    let n:u64=1
+    for t in db.tables {n=std.num.max(n,t.root)}
+    for o in db.objects {n=std.num.max(n,o.root)}
+    n
+}
+
+struct VacuumLinks {
+    width:u64, kind:std.bytes.Bytes, slot:Vec<u64> = []
+}
+fn registerFrame(mut links:VacuumLinks,n:u64,kind:u8,at:u64) -> bool {
+    if n<2 || n>=links.kind.len() || reservedFrame(links.width,n) || links.kind.byte(n)!=0 {return false}
+    links.kind.set(n,kind)
+    links.slot[n]=at
+    true
+}
+// Distinguish the first overflow link (in its record) from subsequent
+// links (at offset zero of the preceding overflow frame).
+fn traceVacuumPage(d:[u8],n:u64,depth:u64,mut links:VacuumLinks) -> bool fails {std.Malformed} {
+    let width=links.width
+    if depth>64 || n<1 || n>d.len()/width {return false}
+    let base=(n-1)*width
+    let h=if n==1 {100u64} else {0u64}
+    let page=d[base..base+width]
+    let branch=page[h]==5 || page[h]==2
+    let cells:Vec<PageCell> = []
+    let blocks:Vec<FreeBlock> = []
+    if inspect_leaf(page,h,mut cells,mut blocks)?!="" {return false}
+    for c in cells {
+        if branch {
+            let child=be(page,c.pos,4)
+            if !registerFrame(mut links,child,5,base+c.pos) || !traceVacuumPage(d,child,depth+1,mut links)? {return false}
+        }
+        if c.spilled {
+            let pos=base+c.pos+c.size-4
+            let kind:u8=3
+            let child=be(d,pos,4)
+            if child==0 {return false}
+            while child!=0 {
+                if !registerFrame(mut links,child,kind,pos) {return false}
+                kind=4
+                pos=(child-1)*width
+                child=be(d,pos,4)
+            }
+        }
+    }
+    if branch {
+        let child=be(page,h+8,4)
+        if !registerFrame(mut links,child,5,base+h+8) || !traceVacuumPage(d,child,depth+1,mut links)? {return false}
+    }
+    true
+}
+fn vacuumLinks(db:Database,d:[u8],mut links:VacuumLinks) -> bool fails {std.Malformed} {
+    let total=d.len()/db.pageSize
+    links.kind=std.bytes.Bytes.zeroed(total+1)
+    for _i in 0..total+1 {links.slot.push(0)}
+    if !traceVacuumPage(d,1,0,mut links)? {return false}
+    for t in db.tables {
+        if !registerFrame(mut links,t.root,1,0) || !traceVacuumPage(d,t.root,0,mut links)? {return false}
+    }
+    for o in db.objects {
+        if o.kind!="index" {continue}
+        if !registerFrame(mut links,o.root,1,0) || !traceVacuumPage(d,o.root,0,mut links)? {return false}
+    }
+    for n in db.freepages {if !registerFrame(mut links,n,2,0) {return false}}
+    for n in 2..total+1 {
+        if !reservedFrame(db.pageSize,n) && links.kind.byte(n)==0 {return false}
+    }
+    true
+}
+fn vacuumSlot(width:u64,n:u64) -> u64 {
+    let map=vacuumMapPage(width,n)
+    (map-1)*width+5*(n-map-1)
+}
+fn verifyVacuumMap(db:Database,d:[u8]) -> bool fails {std.Malformed} {
+    let links=VacuumLinks {width:db.pageSize,kind:std.bytes.Bytes.new()}
+    if be(d,52,4)!=largestRoot(db) || !vacuumLinks(db,d,mut links)? {return false}
+    for n in 2..links.kind.len() {
+        let kind=links.kind.byte(n)
+        if kind==0 {continue}
+        let at=vacuumSlot(db.pageSize,n)
+        let parent=if kind<3 {0u64} else {1+links.slot[n]/db.pageSize}
+        if d[at]!=kind || be(d,at+1,4)!=parent {return false}
+    }
+    true
+}
+fn writeVacuumMap(db:Database,prior:[u8],mut image:std.bytes.Bytes) -> str {
+    if db.autoVac==0 {return ""}
+    let width=db.pageSize
+    let links=VacuumLinks {width,kind:std.bytes.Bytes.new()}
+    if !(vacuumLinks(db,image,mut links) ?? false) {return "invalid page ownership during auto-vacuum"}
+    image.put_u32_be(52,largestRoot(db).to_u32())
+    image.put_u32_be(64,if db.autoVac==2 {1u32} else {0u32})
+    for n in 2..links.kind.len() {
+        let kind=links.kind.byte(n)
+        if kind==0 {
+            if prior.len()>=n*width && be(prior,52,4)!=0 {
+                image.copy_from_slice((n-1)*width,prior,(n-1)*width,width)
+            }
+            continue
+        }
+        let at=vacuumSlot(width,n)
+        let parent=if kind<3 {0u64} else {1+links.slot[n]/width}
+        image.set(at,kind)
+        image.put_u32_be(at+1,parent.to_u32())
+    }
+    ""
+}
+
+// Remove a specific free page, promoting the first leaf to trunk when
+// the trunk itself is taken. Last-leaf removal retains the unused word.
+fn takeVacuumFrame(mut db:Database,n:u64) -> bool {
+    let at=db.freepages.len()
+    for i in 0..db.freepages.len() {if db.freepages[i]==n {at=i;break}}
+    if at==db.freepages.len() {return false}
+    let start:u64=0
+    let end=db.freepages.len()
+    for s in db.trunkOffsets {
+        if s>at {end=s;break}
+        start=s
+    }
+    if at==start {
+        let _=db.freepages.remove(at) ?? 0
+    } else {
+        db.freepages[at]=db.freepages[end-1]
+        let _=db.freepages.remove(end-1) ?? 0
+    }
+    let updated:Vec<u64> = []
+    for s in db.trunkOffsets {
+        if end==start+1 && s==start {continue}
+        let j=if s>=end {s-1} else {s}
+        if j>0 {updated.push(j)}
+    }
+    db.trunkOffsets=updated
+    true
+}
+fn trimVacuum(mut db:Database,mut image:std.bytes.Bytes,limit:u64) -> str {
+    if limit==0 || db.freepages.is_empty() {return ""}
+    let width=db.pageSize
+    let total=image.len()/width
+    let links=VacuumLinks {width,kind:std.bytes.Bytes.new()}
+    if !(vacuumLinks(db,image,mut links) ?? false) {return "invalid page ownership during relocation"}
+    let last=total
+    let steps=std.num.min(limit,db.freepages.len())
+    // FULL discards free tail frames in bulk. Their entries remain in
+    // allocation order until a live page needs a lower destination.
+    let whole=db.autoVac==1 && steps==db.freepages.len()
+    let bound=total
+    if whole {
+        for _count in 0..steps {
+            if bound<=1 {return "invalid auto-vacuum size"}
+            bound-=1
+            while bound>1 && reservedFrame(width,bound) {bound-=1}
+        }
+    }
+    let destinations:Vec<(u64,u64)> = []
+    for _step in 0..steps {
+        if last<2 || (!whole && db.freepages.is_empty()) {return "invalid auto-vacuum size"}
+        let kind=links.kind.byte(last)
+        if kind==2 {
+            if !whole && !takeVacuumFrame(mut db,last) {return "invalid free page during relocation"}
+        } else {
+            if kind<3 {return "cannot relocate a root page"}
+            let chosen:u64=0
+            if db.autoVac==2 {
+                chosen=db.freepages[activeTrunk(db)]
+                if !takeVacuumFrame(mut db,chosen) {return "invalid trunk while relocating"}
+            } else {
+                if db.freepages.is_empty() {return "invalid relocation target"}
+                chosen=reservePage(mut db,0)
+                while whole && chosen>bound {
+                    if db.freepages.is_empty() {return "invalid relocation target"}
+                    chosen=reservePage(mut db,0)
+                }
+            }
+            if chosen>=last {return "invalid relocation target"}
+            image.put_u32_be(links.slot[last],chosen.to_u32())
+            destinations.push((last,chosen))
+            links.kind.set(chosen,kind)
+            links.slot[chosen]=links.slot[last]
+        }
+        last-=1
+        while last>1 && reservedFrame(width,last) {last-=1}
+    }
+    if whole {db.freepages=[];db.trunkOffsets=[]}
+    // Moving a parent updates each remaining child's pointer map
+    // immediately. A later move of that child can leave this entry
+    // beyond the final page count on a retained pointer-map page.
+    if !destinations.is_empty() {
+        let moved=Map.new<u64,u64>()
+        for pair in destinations {moved.insert(pair.0,pair.1)}
+        for n in 2..total+1 {
+            if links.kind.byte(n)<3 {continue}
+            let owner=links.slot[n]/width+1
+            if n>=owner {continue}
+            let target=moved.get(owner) ?? 0
+            if target!=0 {image.put_u32_be(vacuumSlot(width,n)+1,target.to_u32())}
+        }
+    }
+    for pair in destinations {image.copy_within((pair.1-1)*width,(pair.0-1)*width,width)}
+    image.truncate(last*width)
+    image.put_u32_be(28,last.to_u32())
+    db.pages=last
+    let msg=emitFree(db,mut image)
+    if msg!="" {return msg}
+    let empty=std.bytes.Bytes.new()
+    writeVacuumMap(db,empty,mut image)
+}
+
+// Named roots occupy a dense prefix. Dropping an interior root fills
+// its hole with the highest root and releases that former location.
+// The corresponding catalog update must preserve the old free blocks.
+fn foldVacuumRoots(mut db:Database,prior:[u8],mut image:std.bytes.Bytes) -> str {
+    let width=db.pageSize
+    let changed=false
+    let highest=largestRoot(db)
+    let relocated:Vec<u64> = []
+    for i in 0..db.freepages.len() {
+        let hole=db.freepages[i]
+        if hole>=highest {continue}
+        let from=(highest-1)*width
+        if from+width>image.len() {return "missing root during relocation"}
+        image.copy_within((hole-1)*width,from,width)
+        if db.clearMode==1 {for k in from..from+width {image.set(k,0)}}
+        for t in mut db.tables {
+            if t.root==highest {t.root=hole;if t.without {t.primary.root=hole}}
+        }
+        for o in mut db.objects {if o.root==highest {o.root=hole}}
+        relocated.push(hole)
+        db.freepages[i]=highest
+        highest=largestRoot(db)
+        changed=true
+    }
+    if !changed {return ""}
+    if image.byte(100)==5 {
+        // All released root positions must be resolved before an
+        // overflow rewrite can allocate from the updated free list.
+        for r in catalog(db).rows {
+            let moved=false
+            for hole in relocated {if hole==r.cells[3].num.to_u64() {moved=true;break}}
+            if moved && !(editCatalogRow(mut image,mut db,r,false) ?? false) {return "unable to update catalog root"}
+        }
+        image.put_u32_be(28,(image.len()/width).to_u32())
+    }
+    // A discarded non-trunk frame is not written back at commit.
+    if db.clearMode!=1 {
+        let trunk:u64=0
+        for j in 1..db.freepages.len() {
+            if trunk<db.trunkOffsets.len() && db.trunkOffsets[trunk]==j {trunk+=1;continue}
+            let start=(db.freepages[j]-1)*width
+            if start+width<=prior.len() {image.copy_from_slice(start,prior,start,width)}
+        }
+    }
+    if image.byte(100)==5 {return emitFree(db,mut image)}
+    let header=std.bytes.Bytes.new()
+    header.push_bytes(image.view_range(0,width))
+    for k in 100..width {header.set(k,0)}
+    let empty=std.bytes.Bytes.new()
+    let packed=emitCatalog(db.encoding,width,db.clearMode!=0,mut header,catalog(db).rows,empty)
+    if packed!="" {return packed}
+    let updated=std.bytes.Bytes.new()
+    if header.len()!=width || !(edit_leaf(image.view_range(0,width),header,mut updated,100,[],[],[],db.clearMode!=0) ?? false) {
+        return "unsupported catalog relocation"
+    }
+    image.copy_from_slice(0,updated,0,width)
+    emitFree(db,mut image)
+}
+
+// Reserving a new named root can displace an existing leaf, interior
+// node or overflow page. Move only that page, repairing its incoming
+// pointer before copying so both endpoints may move in the same step.
+fn expandVacuumRoots(db:Database,prior:[u8],mut image:std.bytes.Bytes) -> str {
+    let width=db.pageSize
+    if prior.len()<width || be(prior,52,4)==0 {return ""}
+    let high=be(prior,52,4)
+    let last=largestRoot(db)
+    let oldCount=prior.len()/width
+    if prior[100]==5 {
+        // A staged catalog append has already displaced the affected
+        // frames. The pointer map will be stamped after this pass.
+        if last>high && be(image,52,4)==high {return ""}
+        // Reinstalling every old non-root page would also overwrite
+        // edited catalog children. Preserve their live hierarchy first.
+        let _=extendVacuumCatalog(db,prior,mut image) ?? false
+        return ""
+    }
+    if last<=high || high>=oldCount {return ""}
+    let old=Database {tables:[]}
+    let msg=decode(prior,mut old)
+    if msg!="" {return msg}
+    if old.pageSize!=width || !old.freepages.is_empty() {return ""}
+    for t in old.tables {
+        let j=tableIndex(db,t.name)
+        if j>=db.tables.len() || t.sql!=db.tables[j].sql || t.rows.len()!=db.tables[j].rows.len() {return ""}
+        for r in 0..t.rows.len() {if !sameStoredRow(t.rows[r],db.tables[j].rows[r]) {return ""}}
+    }
+    let links=VacuumLinks {width,kind:std.bytes.Bytes.new()}
+    if !(vacuumLinks(old,prior,mut links) ?? false) {return "invalid old page map"}
+    let moved:Vec<(u64,u64)> = []
+    let work=std.bytes.Bytes.new()
+    work.push_bytes(prior)
+    let next=std.num.max(oldCount,last)
+    for n in high+1..std.num.min(last,oldCount)+1 {
+        if reservedFrame(width,n) {continue}
+        if links.kind.byte(n)<3 {return "invalid root allocation"}
+        next=nextVacuumRoot(width,next)
+        if next>image.len()/width {return "insufficient space to move existing page"}
+        work.put_u32_be(links.slot[n],next.to_u32())
+        moved.push((n,next))
+    }
+    if prior[100]==13 && image.byte(100)==13 {
+        // A catalog overflow link originates on page one. The packed
+        // candidate may have assigned a different first overflow page.
+        for pair in moved {
+            let pos=links.slot[pair.0]
+            if pos<width && be(image,pos,4)!=be(work,pos,4) {
+                let root=catalogNode(prior,width,1,false) ?? {return "invalid schema leaf"}
+                let target=catalogNode(image,width,1,false) ?? {return "invalid schema leaf"}
+                for c in root.state.entries {
+                    if !c.spilled || c.pos+c.size-4!=pos {continue}
+                    let j=locate_cell(target.state.entries,c.key)
+                    if j>=target.state.entries.len() {return "missing schema spill cell"}
+                    let cell=target.state.entries[j]
+                    if !cell.spilled {return "missing schema spill link"}
+                    image.put_u32_be(cell.pos+cell.size-4,pair.1.to_u32())
+                }
+            }
+        }
+    }
+    for n in 3..oldCount+1 {
+        if reservedFrame(width,n) || (n>high && n<=last) {continue}
+        let at=(n-1)*width
+        image.copy_from_slice(at,work,at,width)
+    }
+    for pair in moved {
+        let at=(pair.0-1)*width
+        image.copy_from_slice((pair.1-1)*width,work,at,width)
+        if db.clearMode!=0 {continue}
+        let kind=image.byte(at)
+        let count=be(image,at+3,2)
+        let start=if kind==2 || kind==5 {12u64} else {8u64}
+        let lower=start+2*count
+        let upper=contentTop(image.view_range(at,at+width),0)
+        if lower>=upper {continue}
+        if kind==10 || kind==13 {
+            image.copy_from_slice(at+lower,prior,at+lower,upper-lower)
+        } else if kind==2 {
+            // The first leaf reused the displaced frame before the
+            // split. Replay that stream to preserve its uncovered bytes.
+            for o in db.objects {
+                if o.kind!="index" || o.root!=pair.0 || derivedIndex(o) {continue}
+                let i=tableIndex(db,o.tbl)
+                if i>=db.tables.len() {return "missing index table"}
+                let t=db.tables[i]
+                let obj=storageKey(o,t)
+                let order=indexOrder(obj,t)
+                if order!=storageSorted(db.encoding,obj,t) {continue}
+                let scratch=std.bytes.Bytes.zeroed(next*width)
+                let roots=std.bytes.Bytes.zeroed(1)
+                roots.set(0,2)
+                let events:Vec<IndexAllocation> = []
+                if seededIndexStream(db.encoding,width,mut scratch,at,obj,t,order,roots,true,mut events,prior[at..at+width],db.clearMode!=0) ?? false {
+                    image.copy_from_slice(at+lower,scratch,at+lower,upper-lower)
+                }
+            }
+        }
+    }
+    ""
+}
+
+fn refreshVacuum(mut db:Database,prior:[u8],mut image:std.bytes.Bytes) -> str {
+    let folded=foldVacuumRoots(mut db,prior,mut image)
+    if folded!="" {return folded}
+    let expanded=expandVacuumRoots(db,prior,mut image)
+    if expanded!="" {return expanded}
+    writeVacuumMap(db,prior,mut image)
+}

@@ -1,0 +1,444 @@
+namespace bloodlite
+
+fn scalarArity(k:str,n:str,argc:u64,pos:i64) -> bool fails { Problem } {
+    if std.os.target_os()!=3u8 {
+        if k=="WRITEFILE" {return true}
+        if k=="USLEEP" || k=="REALPATH" || k=="SHELL_TEMP_FILENAME" || k=="READFILE" || k=="DISKUSED" {return argc==1}
+        if k=="RANDOM" {return argc==0}
+        if k=="RANDOMBLOB" {return argc==1}
+    }
+    if k=="SHELL_PUTSNL" {return argc==1}
+    if k=="STMTRAND" {return argc<=1}
+    if k=="->" || k=="->>" {return argc==2}
+    if k=="SHA1" || k=="SHA1B" || k=="SHA1_QUERY" {return argc==1}
+    if k=="SHA3" || k=="SHA3_QUERY" {return argc==1 || argc==2}
+    if k=="TRYEVAL" || k=="SHELL_PROMPT_TEST" {return true}
+    if k=="SHELL_FORMAT_SCHEMA" {return argc==2}
+    if k=="SHELL_MODULE_SCHEMA" || k=="CAPABLE" {return argc==1}
+    if k=="EXPIRE" || k=="SHELL_COMPLETE_SQL" {return argc==1 || argc==2}
+    if k=="SHELL_ADD_SCHEMA" {return argc==3}
+    if k=="STRDUP" || k=="LSMODE" {return argc==1}
+    if k=="BASE64" || k=="BASE85" || k=="IS_BASE85" || k=="IEEE754_MANTISSA" || k=="IEEE754_EXPONENT" || k=="IEEE754_TO_BLOB" || k=="IEEE754_FROM_BLOB" || k=="IEEE754_TO_INT" || k=="IEEE754_FROM_INT" {return argc==1}
+    if k=="IEEE754" {return argc==1 || argc==2}
+    if k=="IEEE754_INC" {return argc==2}
+    if k=="DECIMAL" || k=="DECIMAL_EXP" || k=="DTOSTR" {return argc==1 || argc==2}
+    if k=="DECIMAL_ADD" || k=="DECIMAL_SUB" || k=="DECIMAL_MUL" || k=="DECIMAL_CMP" {return argc==2}
+    if k=="DECIMAL_POW2" || k=="STRTOD" || k=="DUALREP" {return argc==1}
+    if dateFunction(k) {
+        if k.starts_with("CURRENT_") {return argc==0}
+        if k=="TIMEDIFF" {return argc==2}
+        return true
+    }
+    if k.starts_with("JSON") {return jsonArity(k,n,argc,pos)?}
+    if k=="SQLITE_SOURCE_ID" {return argc==0}
+    if k=="SQLITE_COMPILEOPTION_GET" || k=="SQLITE_COMPILEOPTION_USED" || k=="SUBTYPE" || k=="UNISTR" || k=="UNISTR_QUOTE" {return argc==1}
+    if k=="SQLITE_LOG" {return argc==2}
+    if k=="SQLITE_VERSION" || k=="CHANGES" || k=="TOTAL_CHANGES" || k=="LAST_INSERT_ROWID" { return argc==0 }
+    if k=="COALESCE" || k=="IIF" || k=="IF" {return argc>=2}
+    if k=="IFNULL" || k=="NULLIF" || k=="INSTR" || k=="GLOB" || k=="REGEXP" || k=="REGEXPI" || k=="MATCH" || k=="LIKELIHOOD" {return argc==2}
+    if k=="LIKE" || k=="SUBSTR" || k=="SUBSTRING" {return argc==2 || argc==3}
+    if k=="REPLACE" {return argc==3}
+    if k=="LTRIM" || k=="RTRIM" || k=="TRIM" || k=="UNHEX" || k=="ROUND" {return argc==1 || argc==2}
+    if k=="CONCAT" {return argc>=1}
+    if k=="CONCAT_WS" {return argc>=2}
+    if k=="CHAR" || k=="FORMAT" || k=="PRINTF" {return true}
+    if k=="LENGTH" || k=="OCTET_LENGTH" || k=="TYPEOF" || k=="UPPER" || k=="LOWER" || k=="HEX" || k=="UNICODE" || k=="ZEROBLOB" || k=="QUOTE" || k=="ABS" || k=="SIGN" || k=="LIKELY" || k=="UNLIKELY" {return argc==1}
+    fail Problem {message:"no such function: $n",pos}
+}
+
+fn beforeZero(s:str) -> str {
+    let n=loop (i:u64=0) {if i==s.len() || s.byte(i)==0 {break i}; continue(i+1)}
+    s[0..n].clone()
+}
+fn asScalars(s:str) -> Vec<u32> {
+    let out:Vec<u32> = []
+    loop (i:u64=0) {
+        if i>=s.len() || s.byte(i)==0 {break}
+        out.push(std.text.scalar_at(s,i))
+        continue(i+std.text.scalar_len(s.byte(i)))
+    }
+    out
+}
+// GLOB brackets accept ranges and literal ] at the start of the set.
+fn globBracket(p:Vec<u32>,start:u64,c:u32) -> u64 {
+    let inverse=start<p.len() && p[start]==94
+    let pos=start
+    if inverse {pos=pos+1}
+    let hit=false
+    loop (i:u64=pos) {
+        if i>=p.len() {return 0}
+        if i>pos && p[i]==93 {return if inverse!=hit {i+1} else {0}}
+        if i+2<p.len() && p[i+1]==45 && p[i+2]!=93 {
+            if p[i]<=c && c<=p[i+2] {hit=true}
+            continue(i+3)
+        }
+        if p[i]==c {hit=true}
+        continue(i+1)
+    }
+}
+fn foldMatch(cp:u32,glob:bool) -> u32 {
+    if !glob && cp>=97 && cp<=122 {return cp-32}
+    cp
+}
+// Remember the most recent wildcard to avoid recursive backtracking.
+fn matchesPattern(input:str,pattern:str,glob:bool,escape:u32) -> bool fails { Problem } {
+    matchCase(input,pattern,glob,escape,glob)?
+}
+fn matchCase(input:str,pattern:str,glob:bool,escape:u32,sensitive:bool) -> bool fails { Problem } {
+    if pattern.len()>50000 {fail Problem {message:"LIKE or GLOB pattern too complex",runtime:true}}
+    casePatternScalars(asScalars(input),asScalars(pattern),glob,escape,sensitive)
+}
+fn patternScalars(s:Vec<u32>,p:Vec<u32>,glob:bool,escape:u32) -> bool {
+    casePatternScalars(s,p,glob,escape,glob)
+}
+fn casePatternScalars(s:Vec<u32>,p:Vec<u32>,glob:bool,escape:u32,sensitive:bool) -> bool {
+    let any:u32=if glob {42} else {37}
+    let one:u32=if glob {63} else {95}
+    loop (i:u64=0,j:u64=0,star:u64=0,prev:u64=0) {
+        if j<p.len() && p[j]==any && p[j]!=escape {continue(i,j+1,j+1,i)}
+        if i==s.len() {return j==p.len()}
+        if j<p.len() {
+            if p[j]==escape {
+                if j+1<p.len() && foldMatch(s[i],sensitive)==foldMatch(p[j+1],sensitive) {continue(i+1,j+2,star,prev)}
+            } else if glob && p[j]==91 {
+                let end=globBracket(p,j+1,s[i])
+                if end!=0 {continue(i+1,end,star,prev)}
+            } else if p[j]==one || foldMatch(s[i],sensitive)==foldMatch(p[j],sensitive) {continue(i+1,j+1,star,prev)}
+        }
+        if star==0 || prev>=s.len() {return false}
+        continue(prev+1,star,star,prev+1)
+    }
+}
+fn like(a:str,pattern:str) -> bool { matchesPattern(a,pattern,false,0) ?? false }
+fn boundedInt(v:Value) -> i64 {
+    let n=integerValue(v)
+    if n< -2147483648 {return -2147483648}
+    if n>2147483647 {return 2147483647}
+    n
+}
+fn codePointOffset(s:str,n:i64) -> u64 {
+    if n<=0 {return 0}
+    loop (i:u64=0,count:i64=0) {
+        if i==s.len() || count==n {return i}
+        continue(i+std.text.scalar_len(s.byte(i)),count+1)
+    }
+}
+fn substringValue(a:Value,start:i64,count:i64) -> Value {
+    let bytes=if rawText(a) {valueBytes(a)} else {[]}
+    let s=if a.kind==4 {a.text.clone()} else if rawText(a) {""} else {beforeZero(plain(a))}
+    let size=if a.kind==4 {s.len().to_i64()/2} else if rawText(a) {decodedCount(bytes)} else {s.char_count().to_i64()}
+    let begin=if start>0 {start-1} else if start<0 {size+start} else {-1i64}
+    let end=begin+count
+    if count<0 {end=begin; begin=begin+count}
+    if begin<0 {begin=0}
+    if begin>size {begin=size}
+    if end<begin {end=begin}
+    if end>size {end=size}
+    if rawText(a) {
+        let lo=rawOffset(bytes,begin)
+        let hi=rawOffset(bytes,end)
+        return textFromBytes(bytes[lo..hi])
+    }
+    if a.kind==4 {return Value {kind:4,text:s[(begin*2).to_u64()..(end*2).to_u64()].clone()}}
+    txt(s[codePointOffset(s,begin)..codePointOffset(s,end)].clone())
+}
+fn trimValue(s:str,chars:str,left:bool,right:bool) -> Value {
+    let lo=loop (i:u64=0) {
+        if !left || i>=s.len() {break i}
+        let j=i+std.text.scalar_len(s.byte(i))
+        if !chars.contains(s[i..j]) {break i}
+        continue(j)
+    }
+    let hi=loop (i:u64=s.len()) {
+        if !right || i<=lo {break i}
+        let j=std.text.char_start_before(s,i)
+        if !chars.contains(s[j..i]) {break i}
+        continue(j)
+    }
+    txt(s[lo..hi].clone())
+}
+fn unhexValue(input:Value,skip:Value) -> Value {
+    let out=""
+    let ignore=matchScalars(skip)
+    for cp in matchScalars(input) {
+        if cp<128 && std.text.is_ascii_hexdigit(cp.to_u8()) {std.text.push_scalar(mut out,cp)}
+        else {
+            if out.len()%2!=0 {return Value {}}
+            let hit=false
+            for other in ignore {if cp==other {hit=true;break}}
+            if !hit {return Value {}}
+        }
+    }
+    if out.len()%2!=0 {return Value {}}
+    Value {kind:4,text:upper(out)}
+}
+fn sqlQuote(v:Value) -> str {
+    if v.kind==0 {return "NULL"}
+    if v.kind==4 {return "X'${v.text}'"}
+    if v.kind==3 { let s=beforeZero(v.text).replace("'","''"); return "'$s'" }
+    if v.kind==2 && v.real.is_infinite() {return if v.real<0.0 {"-9.0e+999"} else {"9.0e+999"}}
+    plain(v)
+}
+fn scalarCall(e:Expr,vals:Vec<Value>) -> Value fails { Problem } {
+    let op=e.op
+    let n=vals.len()
+    if op=="SHA1" || op=="SHA1B" || op=="SHA3" {return shellDigest(op,vals)?}
+    if op=="SHELL_FORMAT_SCHEMA" {return formatSchemaValue(vals[0],vals[1])}
+    if op=="SHELL_COMPLETE_SQL" {return shellCompleteSql(vals[0],if n==2 {integerValue(vals[1])} else {0i64})}
+    if op=="SHELL_ADD_SCHEMA" {return shellAddSchema(vals[0],vals[1])}
+    if op=="LSMODE" {return lsModeValue(vals[0])}
+    if op=="STRDUP" {
+        if vals[0].kind==0 || vals[0].kind==4 {return vals[0].clone()}
+        let source=valueBytes(vals[0])
+        return textFromBytes(source[0..rawEnd(source)])
+    }
+    if op=="BASE64" || op=="BASE85" || op=="IS_BASE85" {return radixCall(op,vals[0])?}
+    if op.starts_with("IEEE754") {return floatExtension(op,vals)}
+    if op.starts_with("DECIMAL") || op=="DTOSTR" || op=="STRTOD" || op=="DUALREP" {return decimalCall(op,vals)?}
+    if op=="SQLITE_SOURCE_ID" {return txt(profileSourceId())}
+    if op=="SQLITE_COMPILEOPTION_GET" || op=="SQLITE_COMPILEOPTION_USED" {return profileOption(op,vals[0])}
+    if op=="SQLITE_LOG" {return Value {}}
+    if op=="SUBTYPE" {return intv(if vals[0].kind==3 && vals[0].num==74 {74} else {0})}
+    if op=="UNISTR_QUOTE" {
+        if rawText(vals[0]) {return textFromBytes(rawOutputBytes(vals[0],3))}
+        if vals[0].kind==3 {return txt(quote(txt(beforeZero(vals[0].text))))}
+        return txt(sqlQuote(vals[0]))
+    }
+    if op=="UNISTR" && vals[0].kind!=0 {return unistrValue(vals[0])?}
+    if op.starts_with("JSON") || op=="->" || op=="->>" {return jsonCall(op,vals)?}
+    if op=="PRINTF" || op=="FORMAT" {return sqlFormat(vals)?}
+    if op=="CHAR" {
+        let out=std.bytes.Bytes.new()
+        for arg in vals {
+            let code=integerValue(arg)
+            let cp:u32=if code<0 || code>1114111 {65533} else {code.to_u32()}
+            appendSqlCode(mut out,cp)
+        }
+        return textFromBytes(out)
+    }
+    if op=="CONCAT" {return concatSqlValues(vals,0,Value {})}
+    if op=="CONCAT_WS" {
+        if n==0 || vals[0].kind==0 {return Value {}}
+        return concatSqlValues(vals,1,vals[0])
+    }
+    if n==0 {return Value {}}
+    let a=vals[0]
+    if op=="TYPEOF" {let names=["null","integer","real","text","blob"]; return txt(names[a.kind.to_u64()])}
+    if op=="QUOTE" {
+        if rawText(a) {return rawTextQuoted(a)}
+        return txt(sqlQuote(a))
+    }
+    if op=="HEX" {
+        if a.kind==4 || rawText(a) {return txt(a.text)}
+        return txt(upper(std.text.to_hex(std.bytes.of_str(plain(a)))))
+    }
+    if op=="ZEROBLOB" {
+        let len=integerValue(a)
+        if len>10000000 { fail Problem {message:"string or blob too big",runtime:true} }
+        return Value {kind:4,text:if len<=0 {""} else {std.text.repeat("00",len.to_u64())}}
+    }
+    if op=="LIKELY" || op=="UNLIKELY" || op=="LIKELIHOOD" {return a.clone()}
+    if op=="NULLIF" {
+        let seq=if e.args[0].collate!="" {e.args[0].collate.clone()} else {e.args[1].collate.clone()}
+        if compareCollated(a,vals[1],seq)==0 {return Value {}}
+        return a.clone()
+    }
+    for v in vals { if v.kind==0 {return Value {}} }
+    if op=="UNHEX" {return unhexValue(a,if n==2 {vals[1].clone()} else {Value {}})}
+    if (op=="UPPER" || op=="LOWER") && (rawText(a) || a.kind==4) {return rawCase(valueBytes(a),op=="UPPER")}
+    if op=="UPPER" {return txt(upper(plain(a)))}
+    if op=="LOWER" {return txt(std.text.ascii_lower_str(plain(a)))}
+    if op=="LENGTH" || op=="OCTET_LENGTH" {
+        if a.kind==4 || (op=="OCTET_LENGTH" && rawText(a)) {return intv(a.text.len().to_i64()/2)}
+        if rawText(a) {return intv(rawCount(valueBytes(a)))}
+        let s=plain(a)
+        if op=="OCTET_LENGTH" {return intv(s.len().to_i64())}
+        return intv(beforeZero(s).char_count().to_i64())
+    }
+    if op=="UNICODE" {
+        if rawText(a) || a.kind==4 {return rawUnicode(valueBytes(a))}
+        let s=beforeZero(plain(a))
+        if s=="" {return Value {}}
+        return intv(std.text.scalar_at(s,0).to_i64())
+    }
+    if op=="TRIM" || op=="LTRIM" || op=="RTRIM" {
+        if rawText(a) || a.kind==4 || (n==2 && (rawText(vals[1]) || vals[1].kind==4)) {
+            let charset=if n==1 {std.bytes.of_str(" ")} else {valueBytes(vals[1])}
+            return rawTrim(valueBytes(a),charset,op!="RTRIM",op!="LTRIM")
+        }
+        return trimValue(plain(a),if n==1 {" "} else {beforeZero(plain(vals[1]))},op!="RTRIM",op!="LTRIM")}
+    if op=="SUBSTR" || op=="SUBSTRING" {return substringValue(a,boundedInt(vals[1]),if n==3 {boundedInt(vals[2])} else {2147483647})}
+    if op=="INSTR" {return textInstr(a,vals[1])}
+    if op=="REPLACE" {
+        for v in vals {if rawText(v) || v.kind==4 {return byteReplace(a,vals[1],vals[2])}}
+        let from=plain(vals[1])
+        if ch(from,0)==0 {return txt(plain(a))}
+        return txt(plain(a).replace(from,plain(vals[2])))
+    }
+    if op=="REGEXP" || op=="REGEXPI" {return flag(reSearch(plain(a),plain(vals[1]),op=="REGEXPI")?)}
+    if op=="LIKE" || op=="GLOB" {
+        let esc:u32=0
+        if n==3 {
+            let s=plain(vals[2])
+            if s.char_count()!=1 {fail Problem {message:"ESCAPE expression must be a single character",runtime:true}}
+            esc=std.text.scalar_at(s,0)
+        }
+        if rawText(a) || a.kind==4 || rawText(vals[1]) || vals[1].kind==4 {
+            if valueBytes(a).len()>50000 {fail Problem {message:"LIKE or GLOB pattern too complex",runtime:true}}
+            return flag(patternScalars(matchScalars(vals[1]),matchScalars(a),op=="GLOB",esc))
+        }
+        return flag(matchesPattern(plain(vals[1]),plain(a),op=="GLOB",esc)?)
+    }
+    if op=="ABS" {
+        if a.kind==1 && a.num==std.i64.MIN { fail Problem {message:"integer overflow",runtime:true} }
+        if a.kind==1 { return intv(if a.num<0 { -a.num } else { a.num }) }
+        return realv(number(sqlNumeric(a)).abs())
+    }
+    if op=="ROUND" {
+        let f=number(sqlNumeric(a))
+        let places=if n==2 {boundedInt(vals[1])} else {0i64}
+        if f.abs()>4503599627370496.0 {return realv(f)}
+        // SQL round() emits positive zero at any precision, even for
+        // negative inputs. Raw REAL affinity retains its distinct rule.
+        if places<=0 {
+            let y=nearestScalar(f)
+            return realv(if y==0.0 {0.0} else {y})
+        }
+        let precision=if places>30 {30i64} else {places}
+        let s=formatReal(f.abs(),Conversion {kind:"f",precision,unicode:true})
+        let x=std.num.parse_f64(s) ?? f.abs()
+        return realv(if f<0.0 && x!=0.0 {-x} else {x})
+    }
+    if op=="SIGN" {
+        if a.kind==4 {return Value {}}
+        let value=if numeric(a) {a.clone()} else {parseNumber(beforeZero(plain(a)).trim())}
+        if value.kind==0 {return Value {}}
+        return intv(compare(value,intv(0)))
+    }
+    if op=="SCALAR_MIN" || op=="SCALAR_MAX" {
+        let coll=""
+        for arg in e.args {if arg.collate!="" {coll=arg.collate.clone();break}}
+        let best:u64=0
+        for i in 1..n {
+            let d=compareCollated(vals[i],vals[best],coll)
+            if (op=="SCALAR_MIN" && d<=0) || (op=="SCALAR_MAX" && d>0) {best=i}
+        }
+        return vals[best].clone()
+    }
+    fail Problem {message:"unsupported function"}
+}
+
+fn unicodeEscapeError() -> Problem {Problem {message:"invalid Unicode escape",runtime:true}}
+// UNISTR consumes fixed-width hex escapes and preserves uninterpreted
+// octets, including any input following an embedded NUL.
+fn unistrValue(a:Value) -> Value fails {Problem} {
+    let source=valueBytes(a)
+    let end=rawEnd(source)
+    let out=std.bytes.Bytes.new()
+    loop (i:u64=0) {
+        if i>=end {break}
+        if source[i]!=92 {out.push_byte(source[i]);continue(i+1)}
+        if i+1>=end {fail unicodeEscapeError()}
+        let kind=source[i+1]
+        if kind==92 {out.push_byte(92);continue(i+2)}
+        let start=if kind==43 || kind==117 || kind==85 {i+2} else {i+1}
+        let n:u64=if kind==43 {6} else if kind==85 {8} else {4}
+        if start+n>end {fail unicodeEscapeError()}
+        let cp:u32=0
+        for j in start..start+n {
+            let b=source[j]
+            if !std.text.is_ascii_hexdigit(b) {fail unicodeEscapeError()}
+            let hex=if digit(b) {b-48} else {(b & 31)+9}
+            cp=cp*16+hex.to_u32()
+        }
+        appendSqlCode(mut out,cp)
+        continue(start+n)
+    }
+    for i in end..source.len() {out.push_byte(source[i])}
+    textFromBytes(out)
+}
+fn appendSqlCode(mut out:std.bytes.Bytes,cp:u32) {
+    if cp<55296 || (cp>57343 && cp<=1114111) {
+        out.push_str(std.text.from_scalar(cp))
+        return
+    }
+    if cp>=65536 {
+        out.push_byte(240+((cp>>18) & 7).to_u8())
+        out.push_byte(128+((cp>>12) & 63).to_u8())
+    } else {out.push_byte(237)}
+    out.push_byte(128+((cp>>6) & 63).to_u8())
+    out.push_byte(128+(cp & 63).to_u8())
+}
+fn lsModeValue(a:Value) -> Value {
+    let bits=integerValue(a).to_u64()
+    let kind=(bits>>12) & 15
+    let out=if kind==8 {"-"} else if kind==4 {"d"} else if kind==10 {"l"} else {"?"}
+    let flags="rwxrwxrwx"
+    for i in 0u64..9 {
+        if (bits & (1u64<<(8-i)))!=0 {out.push(flags[i..i+1])} else {out.push("-")}
+    }
+    txt(out)
+}
+
+// The SQL introspection surface describes the pinned compatibility profile.
+// This project's engine is implemented independently in Blood.
+fn profileSourceId() -> str {
+    "2026-12-07 14:18:39 c63252be05c68d554991a6c822b67595ea358916c16f2c27d1c611000e56a985"
+}
+fn compileOptions() -> Vec<str> {
+    [
+        "ATOMIC_INTRINSICS=1",
+        "COMPILER=gcc-15.2.0",
+        "DEFAULT_AUTOVACUUM",
+        "DEFAULT_CACHE_SIZE=-2000",
+        "DEFAULT_FILE_FORMAT=4",
+        "DEFAULT_JOURNAL_SIZE_LIMIT=-1",
+        "DEFAULT_MMAP_SIZE=0",
+        "DEFAULT_PAGE_SIZE=4096",
+        "DEFAULT_PCACHE_INITSZ=20",
+        "DEFAULT_RECURSIVE_TRIGGERS",
+        "DEFAULT_SECTOR_SIZE=4096",
+        "DEFAULT_SYNCHRONOUS=2",
+        "DEFAULT_WAL_AUTOCHECKPOINT=1000",
+        "DEFAULT_WAL_SYNCHRONOUS=2",
+        "DEFAULT_WORKER_THREADS=0",
+        "DIRECT_OVERFLOW_READ",
+        "MALLOC_SOFT_LIMIT=1024",
+        "MAX_ATTACHED=10",
+        "MAX_COLUMN=2000",
+        "MAX_COMPOUND_SELECT=500",
+        "MAX_DEFAULT_PAGE_SIZE=8192",
+        "MAX_EXPR_DEPTH=1000",
+        "MAX_FUNCTION_ARG=1000",
+        "MAX_LENGTH=1000000000",
+        "MAX_LIKE_PATTERN_LENGTH=50000",
+        "MAX_MMAP_SIZE=0x1000000000",
+        "MAX_PAGE_COUNT=0xfffffffe",
+        "MAX_PAGE_SIZE=65536",
+        "MAX_SCHEMA=10000000",
+        "MAX_SQL_LENGTH=1000000000",
+        "MAX_TRIGGER_DEPTH=1000",
+        "MAX_VARIABLE_NUMBER=32766",
+        "MAX_VDBE_OP=250000000",
+        "MAX_WORKER_THREADS=8",
+        "MUTEX_PTHREADS",
+        "SYSTEM_MALLOC",
+        "TEMP_STORE=1",
+        "THREADSAFE=1"
+    ]
+}
+fn profileOption(op:str,arg:Value) -> Value {
+    let options=compileOptions()
+    if op=="SQLITE_COMPILEOPTION_GET" {
+        let i=integerValue(arg)
+        if i<0 || i.to_u64()>=options.len() {return Value {}}
+        return txt(options[i.to_u64()])
+    }
+    if arg.kind==0 {return Value {}}
+    let s=upper(plain(arg))
+    if s.starts_with("SQLITE_") {s=s[7..s.len()].clone()}
+    for opt in options {
+        if same(opt,s) || (opt.starts_with(s) && ch(opt,s.len())==61) {return intv(1)}
+    }
+    intv(0)
+}

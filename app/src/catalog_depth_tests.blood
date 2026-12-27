@@ -1,0 +1,22 @@
+namespace bloodlite
+
+test "wide catalog crosses the page-one header and splits its interior child" {
+    let db=Database {tables:[],pageSize:512,changes:1,cookie:75}
+    let body=""
+    for _i in 0..28 {body.push("abcdefghij")}
+    for i in 0..75 {
+        let sql="CREATE TABLE item_${i}(v TEXT DEFAULT '$body')"
+        assert schema(sql,mut db)==""
+        db.tables[i].root=i+2
+        db.tables[i].seq=i+1
+    }
+    let bytes=std.bytes.Bytes.new()
+    assert encode(db,mut bytes)==""
+    assert bytes.byte(100)==5 && be(bytes,103,2)>0
+    let child=be(bytes,108,4)
+    assert child>1 && bytes.byte((child-1)*512)==5
+    let opened=Database {tables:[]}
+    assert decode(bytes,mut opened)==""
+    assert opened.tables.len()==75
+    assert opened.tables[74].sql==db.tables[74].sql
+}

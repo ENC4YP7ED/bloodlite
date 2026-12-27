@@ -1,0 +1,103 @@
+namespace bloodlite
+
+// The destination goes through the normal single-database write path.
+// A statement-scoped, read-only snapshot supplies SELECT, including
+// self-references. It is never serialized into the target database.
+struct InsertInput {source:Database, target:str}
+
+fn insertSelectTarget(mut c:Cursor,eng:Engine) -> u64 fails {Problem} {
+    if peek(c)!="INSERT" && peek(c)!="REPLACE" {return schemaTarget(mut c,eng.aux,eng.db)?}
+    let at=c.at+1
+    if c.ts[at].key=="OR" {at+=2}
+    if at+2>=c.ts.len() || c.ts[at].key!="INTO" {return schemaTarget(mut c,eng.aux,eng.db)?}
+    at+=1
+    let scope=""
+    if c.ts[at+1].key=="." && at+3<c.ts.len() {scope=c.ts[at].value.clone();at+=2}
+    let name=c.ts[at].value
+    let label=if scope=="" {name.clone()} else {"$scope.$name"}
+    at+=1
+    if c.ts[at].key=="(" {at=qClose(c,at)?+1}
+    if c.ts[at].key!="SELECT" && c.ts[at].key!="WITH" {
+        return schemaTarget(mut c,eng.aux,eng.db)?
+    }
+    if scope!="" && !same(scope,"main") && attachmentIndex(eng.aux,scope)==eng.aux.len() {
+        fail Problem {message:"no such table: $label"}
+    }
+    let head=qSlice(c,c.at,at)
+    let slot=schemaTarget(mut head,eng.aux,eng.db)?
+    let db=if slot==eng.aux.len() {eng.db} else {eng.aux[slot].db}
+    if tableIndex(db,name)==db.tables.len() && !hasObject(db,"view",name) {
+        fail Problem {message:"no such table: $label"}
+    }
+    let stop=at
+    while stop+1<c.ts.len() {
+        let k=c.ts[stop].key
+        if k=="RETURNING" || (k=="ON" && c.ts[stop+1].key=="CONFLICT") {break}
+        if k=="(" {stop=qClose(c,stop)?+1} else {stop+=1}
+    }
+    let select=qSlice(c,at,stop)
+    qualifyInsertSource(mut select,eng.aux)?
+    let source=attachedSources(mut select,eng)?
+    let _=head.ts.pop() ?? Token {}
+    let _=select.ts.pop() ?? Token {}
+    for t in move select.ts {head.ts.push(t)}
+    for j in stop..c.ts.len() {head.ts.push(c.ts[j].clone())}
+    head.input.push(InsertInput {source,target:label})
+    c=head
+    slot
+}
+
+// Resolve schema.table.column without conflating tables that share a
+// name. Preserve byte offsets for any later parser diagnostic.
+fn qualifyInsertSource(mut c:Cursor,items:Vec<AttachedDb>) fails {Problem} {
+    let used=Set.new<str>()
+    let next:Vec<Token> = []
+    let i:u64=0
+    while i<c.ts.len() {
+        let t=c.ts[i]
+        if i+4<c.ts.len() && c.ts[i+1].key=="." && c.ts[i+3].key=="." {
+            let full="${t.value}.${c.ts[i+2].value}"
+            let _=used.insert(upper(full))
+            next.push(Token {tag:3,key:"'",value:full,start:t.start,end:c.ts[i+2].end})
+            i+=3
+            continue
+        }
+        next.push(t.clone())
+        i+=1
+    }
+    c.ts=next
+    let out:Vec<Token> = []
+    i=0
+    while i<c.ts.len() {
+        let t=c.ts[i]
+        out.push(t.clone())
+        if (t.key=="FROM" || t.key=="JOIN" || t.key==",") && i+4<c.ts.len() && c.ts[i+2].key=="." {
+            let db=c.ts[i+1].value
+            let full="$db.${c.ts[i+3].value}"
+            if t.key!="," && !same(db,"main") && attachmentIndex(items,db)==items.len() {
+                fail Problem {message:"no such table: $full"}
+            }
+            if used.contains(upper(full)) {
+                let q=c.clone()
+                q.at=i+4
+                if qAlias(mut q)?=="" {
+                    for j in i+1..i+4 {out.push(c.ts[j].clone())}
+                    let pos=c.ts[i+3].end
+                    out.push(Token {tag:1,key:"AS",value:"AS",start:pos,end:pos})
+                    out.push(Token {tag:3,key:"'",value:full,start:pos,end:pos})
+                    i+=4
+                    continue
+                }
+            }
+        }
+        i+=1
+    }
+    c.ts=out
+}
+fn attachedRelation(db:Database,n:str,scope:str,s:Session) -> Table fails {Problem} {
+    if hasObject(db,"view",n) {
+        let sql=cursorOf("SELECT * FROM ${quotedName(n)}")
+        return materialized(n,[],runQuery(mut sql,db,s,0)?)?
+    }
+    readNamed(db,n,scope)?
+}

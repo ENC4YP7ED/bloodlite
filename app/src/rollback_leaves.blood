@@ -1,0 +1,89 @@
+namespace bloodlite
+
+// Reuse rows only when the catalog and the entire interior tree are
+// unchanged. Every non-root frame must be a child of this one table,
+// ruling out overflow chains, freelists and auxiliary b-trees.
+struct RestoredLeaf {first:u64,limit:u64,rows:Vec<Row> = []}
+fn rollbackLeaves(mut eng:Engine) -> bool fails {std.Malformed} {
+    // No row metadata has changed since this transaction began. The
+    // journal still restores every modified page and both header counters.
+    if !eng.deferredDeletes.is_empty() {
+        eng.deferredDeletes=[]
+        eng.db.changes=be(eng.snapshot.view_of(),24,4)
+        eng.db.clearMode=0
+        eng.db.identicalUpdate=false
+        return true
+    }
+    let width=eng.db.pageSize
+    if !eng.dirty || eng.memoryOnly || eng.db.autoVac!=0 || eng.db.wal || !eng.db.objects.is_empty() ||
+       eng.db.tables.len()!=1 || !eng.db.freepages.is_empty() || eng.db.pages<4 ||
+       eng.data.len()!=eng.snapshot.len() || eng.data.len()!=width*eng.db.pages {return false}
+    let prior=eng.snapshot.view_of()
+    let now=eng.data.view_of()
+    if prior[width]!=5 || !std.bytes.eq(prior[0..24],now[0..24]) ||
+       !std.bytes.eq(prior[28..92],now[28..92]) || !std.bytes.eq(prior[100..2*width],now[100..2*width]) {return false}
+    let t=eng.db.tables[0]
+    if t.root!=2 || t.without || !t.refs.is_empty() || upper(t.name).starts_with("SQLITE_") {return false}
+    for col in t.cols {if !col.generated.is_empty() {return false}}
+    let children=be(prior,width+3,2)+1
+    if children+2!=eng.db.pages {return false}
+    // Reopened tables retain physical insertion order. Do not reuse
+    // ranges whose rowids are out of sequence in memory.
+    for j in 1..t.rows.len() {
+        if t.rows[j-1].id>=t.rows[j].id {return false}
+    }
+    let used=std.bytes.Bytes.zeroed(eng.db.pages)
+    let edits:Vec<RestoredLeaf> = []
+    let offset:u64=0
+    for i in 0..children {
+        let ptr=if i+1==children {8u64} else {be(prior,width+12+2*i,2)}
+        let no=be(prior,width+ptr,4)
+        if no<3 || no>eng.db.pages || used.byte(no-1)!=0 {return false}
+        used.set(no-1,1)
+        let base=(no-1)*width
+        let old=prior[base..base+width]
+        let active=now[base..base+width]
+        if old[0]!=13 || active[0]!=13 {return false}
+        let n=be(active,3,2)
+        if n==0 || n+offset>t.rows.len() {return false}
+        let samePage=std.bytes.eq(old,active)
+        if samePage {
+            let prev=width
+            for k in 0..n {
+                let pos=be(old,8+2*k,2)
+                if pos>=prev {samePage=false;break}
+                prev=pos
+            }
+        }
+        if !samePage {
+            let edit=RestoredLeaf {first:offset,limit:offset+n}
+            let keys=LeafRange {}
+            // A deferred connection only holds rowids. Restore changed
+            // packed leaves in the same representation. Fragmented pages
+            // from earlier commits still use the full record decoder.
+            if eng.keysOnly && eng.db.encoding==1 && old[7]==0 && be(old,1,2)==0 {
+                if !readKeyLeaf(old,t.cols,mut edit.rows,mut keys)? {return false}
+            } else if extract_leaf(eng.db.encoding,prior,old,0,t.cols,mut edit.rows,mut used,mut keys)?!="" {return false}
+            edits.push(edit)
+        }
+        offset+=n
+    }
+    if offset!=t.rows.len() {return false}
+    // Nothing above modified live data. Move unaffected ranges once
+    // and splice back the rows decoded from changed snapshot leaves.
+    let size=offset
+    for edit in edits {size=size-(edit.limit-edit.first)+edit.rows.len()}
+    let restored=Vec.with_capacity<Row>(size)
+    let cursor:u64=0
+    for edit in mut edits {
+        for j in cursor..edit.first {restored.push(std.mem.replace(mut eng.db.tables[0].rows[j],emptyRow()))}
+        for row in mut edit.rows {restored.push(std.mem.replace(mut row,emptyRow()))}
+        cursor=edit.limit
+    }
+    for j in cursor..offset {restored.push(std.mem.replace(mut eng.db.tables[0].rows[j],emptyRow()))}
+    eng.db.tables[0].rows=restored
+    eng.db.changes=be(prior,24,4)
+    eng.db.clearMode=0
+    eng.db.identicalUpdate=false
+    true
+}

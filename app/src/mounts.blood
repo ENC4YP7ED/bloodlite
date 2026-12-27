@@ -1,0 +1,131 @@
+namespace bloodlite
+
+// The CLI host gives Blood immutable copies of closed files. No system
+// calls or external access are available to the script API or Studio.
+struct Mounted {
+    path:str, full:str, exists:bool, image:std.bytes.Bytes
+    dirty:bool=false, active:bool=false
+}
+@repr(C) @derive(Copy)
+pub struct MountInfo {enabled:i64=0, size:i64=0}
+fn readMounts(raw:[u8],mut files:Vec<Mounted>) -> bool {
+    let pos:u64=0
+    while pos<raw.len() {
+        if raw.len()-pos<16 || files.len()>=10 {return false}
+        let n=be(raw,pos,4)
+        let pathSize=be(raw,pos+4,4)
+        let m=be(raw,pos+8,4)
+        let exists=be(raw,pos+12,4)!=0
+        pos+=16
+        if n==0 || raw.len()-pos<n+pathSize+m {return false}
+        let path=std.text.from_utf8_slice(raw[pos..pos+n]) ?? {return false}
+        pos+=n
+        let full=std.text.from_utf8_slice(raw[pos..pos+pathSize]) ?? {return false}
+        pos+=pathSize
+        let image=std.bytes.Bytes.new()
+        image.push_bytes(raw[pos..pos+m])
+        pos+=m
+        files.push(Mounted {path,full,exists,image})
+    }
+    true
+}
+fn mountIndex(mut eng:Engine,path:str) -> u64 fails {Problem} {
+    if !eng.mountsEnabled {fail Problem {message:"only temporary in-memory attachments are available",runtime:true}}
+    if path.contains("\0") || path.starts_with("file:") {fail Problem {message:"unsupported database path",runtime:true}}
+    for j in 0..eng.mounts.len() {
+        if eng.mounts[j].path==path {return j}
+    }
+    if eng.mounts.len()>=10 {fail Problem {message:"too many attached databases - max 10",runtime:true}}
+    eng.requestPath=path.clone()
+    eng.halt=true
+    eng.mounts.len()
+}
+fn mountTable(mut eng:Engine,path:str,name:str) fails {Problem} {
+    if path==":memory:" || path=="" {eng.aux.push(AttachedDb {name:name.clone()});return}
+    let id=mountIndex(mut eng,path)?
+    if id==eng.mounts.len() {return}
+    if eng.mounts[id].active {fail Problem {message:"database is already attached",runtime:true}}
+    let aux=AttachedDb {name:name.clone(),mount:id+1,path:eng.mounts[id].full.clone()}
+    aux.image.push_bytes(eng.mounts[id].image.view_of())
+    let msg=decode(aux.image.view_of(),mut aux.db)
+    if msg!="" {fail Problem {message:msg,runtime:true}}
+    if !eng.mounts[id].exists && eng.opt.readonly!=0 {fail Problem {message:"unable to open database: $path",runtime:true}}
+    if !eng.mounts[id].exists {eng.mounts[id].dirty=true;eng.mounts[id].exists=true}
+    eng.mounts[id].active=true
+    eng.aux.push(aux)
+}
+fn syncMounted(mut eng:Engine,slot:u64) {
+    if eng.aux[slot].mount==0 {return}
+    let k=eng.aux[slot].mount-1
+    let data=eng.aux[slot].image.view_of()
+    if !std.bytes.eq(data,eng.mounts[k].image.view_of()) {
+        eng.mounts[k].image.clear()
+        eng.mounts[k].image.push_bytes(data)
+        eng.mounts[k].dirty=true
+    }
+}
+fn encodeMounts(mut eng:Engine,mut out:[u8]) -> i64 {
+    if !eng.tx {
+        for j in 0..eng.aux.len() {syncMounted(mut eng,j)}
+    }
+    let pos:u64=0
+    for j in 0..eng.mounts.len() {
+        let file=eng.mounts[j]
+        if !file.dirty {continue}
+        let n=file.image.len()
+        if out.len()-pos<8+n {return -1}
+        let record=std.bytes.Bytes.zeroed(8)
+        record.put_u32_be(0,j.to_u32())
+        record.put_u32_be(4,n.to_u32())
+        for i in 0..8 {out[pos+i]=record.byte(i)}
+        pos+=8
+        for i in 0..n {out[pos+i]=file.image.byte(i)}
+        pos+=n
+    }
+    pos.to_i64()
+}
+fn cloneToMount(c:Cursor,mut eng:Engine) fails {Problem} {
+    let args=shellDotArgs(c.sql)
+    eng.opened=true
+    if args.len()!=1 {
+        let loc=if eng.opt.source>0 {"argv[${eng.opt.source}]"} else {"line ${c.line}"}
+        eng.errors.push("$loc: missing FILE argument\n")
+        eng.shellStatus=1
+        return
+    }
+    let path=args[0]
+    let id=mountIndex(mut eng,path)?
+    if id==eng.mounts.len() {return}
+    if eng.mounts[id].exists || eng.opt.readonly!=0 {
+        eng.errors.push("Error: cannot clone into \"$path\"\n")
+        eng.shellStatus=1
+        return
+    }
+    let image=cloneDatabase(eng.db)?
+    eng.mounts[id].image.push_bytes(image)
+    eng.mounts[id].dirty=true
+    eng.mounts[id].exists=true
+}
+
+// Attach/detach belongs to a connection. Roll back page state for databases
+// still attached but keep their current aliases and newly opened handles.
+fn restoreAttached(mut eng:Engine,prior:Vec<AttachedDb>,savepoint:bool) fails {Problem} {
+    for slot in 0..eng.aux.len() {
+        let cur=eng.aux[slot].clone()
+        let previous=attachmentIndex(prior,cur.name)
+        let old=AttachedDb {name:cur.name.clone(),mount:cur.mount,path:cur.path.clone()}
+        if previous<prior.len() && prior[previous].mount==cur.mount {old=prior[previous].clone()}
+        else if cur.mount!=0 {
+            old.image.push_bytes(eng.mounts[cur.mount-1].image.view_of())
+            let msg=decode(old.image.view_of(),mut old.db)
+            if msg!="" {fail Problem {message:msg,runtime:true}}
+        }
+        if savepoint && cur.dirty && !old.dirty && old.image.len()>=100 && !old.db.wal {
+            old.dirty=true
+            old.db.changes=(old.db.changes+1)%4294967296
+            old.image.put_u32_be(24,old.db.changes.to_u32())
+            old.image.put_u32_be(92,old.db.changes.to_u32())
+        }
+        eng.aux[slot]=old
+    }
+}

@@ -1,0 +1,151 @@
+namespace bloodlite
+
+// Form an ephemeral lookup on equality predicates. Both sides use the same
+// comparison affinity and collation. An ON clause still checks each candidate.
+struct QProbe { a:Expr,b:Expr,seq:str,aType:i64=0,bType:i64=0 }
+fn qProbeCondition(e:Expr,split:u64,mut keys:Vec<QProbe>) {
+    if e.op=="AND" {
+        qProbeCondition(e.args[0],split,mut keys)
+        qProbeCondition(e.args[1],split,mut keys)
+        return
+    }
+    if e.op!="=" && e.op!="==" {return}
+    let x=e.args[0]
+    let y=e.args[1]
+    if x.op!="COL" || y.op!="COL" || (x.index<split)==(y.index<split) {return}
+    let a=if x.index<split {x.clone()} else {y.clone()}
+    let b=if x.index<split {y.clone()} else {x.clone()}
+    b.index=b.index-split
+    let seq=if x.explicitCollate || (!y.explicitCollate && x.collate!="") {x.collate.clone()} else {y.collate.clone()}
+    keys.push(QProbe {a,b,seq})
+}
+fn qProbeKey(row:Row,keys:Vec<QProbe>,left:bool) -> str {
+    let result=""
+    for key in keys {
+        let col=if left {key.a.index} else {key.b.index}
+        let v=row.cells[col]
+        if v.kind==0 {return ""}
+        let other=if left {key.bType} else {key.aType}
+        let own=if left {key.aType} else {key.bType}
+        if v.kind==1 && !(other==3 && own==0) {result.push(qKey(v));continue}
+        let val=if (other==1 || other==2) && own!=1 && own!=2 {affinity(v,"NUMERIC")}
+            else if other==3 && own==0 {affinity(v,"TEXT")}
+            else {v.clone()}
+        result.push(qKey(qOrderVal(val,key.seq)))
+    }
+    result
+}
+fn qSelectivity(e:Expr,keys:Vec<QProbe>,split:u64,right:bool) -> i64 {
+    if e.op=="AND" {
+        return qSelectivity(e.args[0],keys,split,right)+qSelectivity(e.args[1],keys,split,right)
+    }
+    if e.args.is_empty() || e.args[0].op!="COL" {return 0}
+    let idx=e.args[0].index
+    if (idx>=split)!=right {return 0}
+    for key in keys {
+        if idx==key.a.index || idx==key.b.index+split {return 0}
+    }
+    if e.args.len()>1 && e.args[1].op=="COL" {return 0}
+    if e.op=="=" || e.op=="==" || e.op=="IN" {return 2}
+    if e.op=="<" || e.op=="<=" || e.op==">" || e.op==">=" || e.op=="BETWEEN" || (e.op=="IS NOT" && e.args[1].op=="" && e.args[1].val.kind==0) || e.op=="NOTNULL" {return 1}
+    0
+}
+fn qProbeIndex(t:Table,db:Database,col:u64) -> u64 {
+    if t.name=="" || t.sql=="" {return db.objects.len()}
+    let source=t.name.clone()
+    for tab in db.tables {if tab.sql==t.sql {source=tab.name.clone();break}}
+    for j in 0..db.objects.len() {
+        let obj=db.objects[j]
+        if obj.kind=="index" && !derivedIndex(obj) && same(obj.tbl,source) && !obj.columns.is_empty() && obj.columns[0]==col {return j}
+    }
+    db.objects.len()
+}
+// Ordered integer inputs with unique keys need neither a temporary hash
+// table nor a second comparison of each matching pair. Verify physical
+// order first because indexes, edits and derived tables can change it.
+fn qIncreasingIntegers(t:Table,col:u64) -> bool {
+    let last:i64=0
+    for i in 0..t.rows.len() {
+        let row=t.rows[i]
+        if col>=row.cells.len() || row.cells[col].kind!=1 {return false}
+        let v=row.cells[col].num
+        if i!=0 && v<=last {return false}
+        last=v
+    }
+    true
+}
+fn qMergeRows(mut t:Table,a:Table,b:Table,on:Expr,key:QProbe,kind:QJoin,flip:bool) -> bool fails {Problem} {
+    if kind.keepRight || (kind.keepLeft && flip) {return false}
+    if (key.aType==3 && key.bType==0) || (key.aType==0 && key.bType==3) {return false}
+    let ai=key.a.index
+    let bi=key.b.index
+    if on.op=="=" || on.op=="==" {
+        let x=on.args[0]
+        let y=on.args[1]
+        if x.op!="COL" || y.op!="COL" {return false}
+        let right=bi+a.cols.len()
+        if !(x.index==ai && y.index==right) && !(x.index==right && y.index==ai) {return false}
+    } else if on.op!="" || !truth(on.val) {return false}
+    if !qIncreasingIntegers(a,ai) || !qIncreasingIntegers(b,bi) {return false}
+    let blank=qNullRow(b)
+    let size:u64=0
+    let j:u64=0
+    for l in a.rows {
+        let v=l.cells[ai].num
+        while j<b.rows.len() && b.rows[j].cells[bi].num<v {j+=1}
+        if j<b.rows.len() && b.rows[j].cells[bi].num==v {
+            qAddPair(mut t,qPair(l,b.rows[j]),mut size)?
+            j+=1
+        } else if kind.keepLeft {
+            qAddPair(mut t,qPair(l,blank),mut size)?
+        }
+    }
+    true
+}
+fn qProbeRows(mut t:Table,a:Table,b:Table,on:Expr,keys:Vec<QProbe>,kind:QJoin,flip:bool,indexed:bool,s:Session) fails {Problem} {
+    if keys.len()==1 && qMergeRows(mut t,a,b,on,keys[0],kind,flip)? {return}
+    let leftMissing=qNullRow(a)
+    let rightMissing=qNullRow(b)
+    let groups:Vec<QGroup> = []
+    let slots=Map.new<str,u64>()
+    let n=if flip {a.rows.len()} else {b.rows.len()}
+    for j in 0..n {
+        let key=if flip {qProbeKey(a.rows[j],keys,true)} else {qProbeKey(b.rows[j],keys,false)}
+        if key=="" {continue}
+        let slot=slots.get(key) ?? groups.len()
+        if slot==groups.len() {slots.insert(key,slot);groups.push(QGroup {})}
+        groups[slot].ids.push(j)
+    }
+    if !kind.keepRight && !indexed {
+        for g in mut groups {
+            if g.ids.len()<2 {continue}
+            if flip {g.ids.sort_by {i,j=>qCompareTuple(a.rows[i].cells,a.rows[j].cells)}}
+            else {g.ids.sort_by {i,j=>qCompareTuple(b.rows[i].cells,b.rows[j].cells)}}
+        }
+    }
+    let size:u64=0
+    let matched=Set.new<u64>()
+    let count=if flip {b.rows.len()} else {a.rows.len()}
+    for i in 0..count {
+        let key=if flip {qProbeKey(b.rows[i],keys,false)} else {qProbeKey(a.rows[i],keys,true)}
+        let slot=slots.get(key) ?? groups.len()
+        let any=false
+        if slot<groups.len() {
+            for j in groups[slot].ids {
+                let li=if flip {j} else {i}
+                let ri=if flip {i} else {j}
+                let pair=qPair(a.rows[li],b.rows[ri])
+                if !truth(evalExpr(on,pair,s)?) {continue}
+                qAddPair(mut t,pair,mut size)?
+                if kind.keepRight {let _=matched.insert(ri)}
+                any=true
+            }
+        }
+        if !flip && !any && kind.keepLeft {qAddPair(mut t,qPair(a.rows[i],rightMissing),mut size)?}
+    }
+    if kind.keepRight {
+        for i in 0..b.rows.len() {
+            if !matched.contains(i) {qAddPair(mut t,qPair(leftMissing,b.rows[i]),mut size)?}
+        }
+    }
+}

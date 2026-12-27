@@ -1,0 +1,170 @@
+namespace bloodlite
+
+fn catalogArgError(c:Cursor,i:u64,label:str,mut eng:Engine) {
+    let offsets=dotWords(c.sql)
+    let pos=offsets[i+1]
+    let prefix=if eng.startup {"line 0: "} else if eng.opt.source==0 {"line ${c.line}: "} else {"argv[${eng.opt.source}]: "}
+    let reverse=pos>label.len()+5
+    let gap=std.text.repeat(" ",if reverse {pos-label.len()-4} else {pos})
+    let arrow=if reverse {"$label ---^"} else {"^--- $label"}
+    shellDotError("$prefix${c.sql}\n$prefix$gap$arrow\n",mut eng)
+}
+
+fn catalogNames(c:Cursor,indexes:bool,mut eng:Engine) {
+    let args=shellDotArgs(c.sql)
+    let pattern="%"
+    let sys=false
+    let allNames=false
+    let expr=false
+    let hasPattern=false
+    for i in 0..args.len() {
+        let arg=args[i]
+        if indexes && arg.starts_with("-") {
+            if arg=="--all" || arg=="-all" || arg=="-a" || arg=="--a" {allNames=true}
+            else if arg=="--sys" || arg=="-sys" {sys=true}
+            else if arg=="--expr" || arg=="-expr" {expr=true}
+            else {catalogArgError(c,i,"unknown option",mut eng);return}
+        } else if !hasPattern {
+            hasPattern=true
+            pattern=if indexes {"%$arg%"} else {arg.clone()}
+        } else if indexes {catalogArgError(c,i,"unknown argument",mut eng);return}
+    }
+    let names:Vec<str> = []
+    for j in 0..eng.aux.len()+1 {
+        let db=if j==0 {eng.db.clone()} else {eng.aux[j-1].db.clone()}
+        let prefix=if j==0 {""} else {"${eng.aux[j-1].name}."}
+        for o in db.objects {
+            if (indexes && o.kind=="index") || (!indexes && o.kind=="view") {
+                let internal=upper(o.name).starts_with("SQLITE_")
+                if internal && !sys && !allNames {continue}
+                if sys && !internal {continue}
+                if expr && o.expressions.is_empty() {continue}
+                if like(o.name,pattern) {names.push("$prefix${o.name}")}
+            }
+        }
+        for t in db.tables {
+            if !indexes {
+                if !upper(t.name).starts_with("SQLITE_") && like(t.name,pattern) {names.push("$prefix${t.name}")}
+            } else if t.without && (allNames || sys) && !expr && like(t.primary.name,pattern) {
+                // WITHOUT ROWID stores the primary key in the table tree.
+                names.push("$prefix${t.primary.name}")
+            }
+        }
+    }
+    names.sort()
+    namesGrid(names,mut eng.out)
+}
+
+fn catalogMatch(patterns:Vec<str>,target:str,schema:bool) -> bool {
+    if patterns.is_empty() {return true}
+    for pat in patterns {
+        if like(target,pat) {return true}
+        if schema && (matchesPattern(std.text.ascii_lower_str(target),pat,true,0) ?? false) {return true}
+    }
+    false
+}
+
+// Preserve quoted tokens and only normalize intervening whitespace. Nested
+// expressions and type arguments are not column delimiters.
+fn schemaIndent(input:str) -> str {
+    let source=cursorOf(input)
+    let sql=""
+    let previous:u64=0
+    for tok in source.ts {
+        if tok.start==tok.end {break}
+        if tok.start>previous && tok.key!="(" && tok.key!=")" && (previous==0 || input.byte(previous-1)!=40) {
+            let gap=input[previous..tok.start]
+            if !gap.trim().is_empty() {sql.push(gap)}
+            else if gap.contains("\n") {sql.push("\n")} else {sql.push(" ")}
+        }
+        sql.push(input[tok.start..tok.end])
+        previous=tok.end
+    }
+    let q=cursorOf(sql)
+    let first:u64=0
+    let depth:u64=0
+    let parts:Vec<str> = []
+    let head=""
+    for i in 0..q.ts.len()-1 {
+        let key=q.ts[i].key
+        if key=="(" {
+            if depth==0 {head=sliceSql(q,0,i);first=i+1}
+            depth+=1
+        } else if depth>0 && key==")" {
+            depth-=1
+            if depth==0 {
+                parts.push(sliceSql(q,first,i))
+                let tail=sql[q.ts[i].start..sql.len()]
+                if input.len()>=78 {
+                    let body=std.text.join(parts,",\n  ")
+                    return "$head(\n  $body\n$tail"
+                }
+                break
+            }
+        } else if key=="," && depth==1 {
+            if first<i {parts.push(sql[q.ts[first].start..q.ts[i].start].clone())}
+            first=i+1
+        }
+    }
+    sql.clone()
+}
+
+fn shellSchema(c:Cursor,mut eng:Engine) {
+    let patterns:Vec<str> = []
+    let indent=false
+    let noSys=false
+    for arg in shellDotArgs(c.sql) {
+        if arg=="--indent" || arg=="-indent" {indent=true}
+        else if arg=="--nosys" || arg=="-nosys" {noSys=true}
+        else if arg.starts_with("-") {shellDotError("Unknown option: \"$arg\"\n",mut eng);return}
+        else if !patterns.is_empty() {shellDotError("Usage: .schema ?--indent? ?--nosys? ?LIKE-PATTERN?\n",mut eng);return}
+        else {patterns.push(arg.clone())}
+    }
+    if !patterns.is_empty() {
+        let pat=patterns[0]
+        let normal=like("sqlite_schema",pat) || like("sqlite_master",pat)
+        if normal || like("sqlite_temp_schema",pat) || like("sqlite_temp_master",pat) {
+            let prefix=if normal {""} else {"temp."}
+            eng.out.push_str("CREATE TABLE ${prefix}sqlite_schema (\n  type text,\n  name text,\n  tbl_name text,\n  rootpage integer,\n  sql text\n);\n")
+        }
+    }
+    for i in 0..eng.aux.len()+1 {
+        let db=if i==0 {eng.db.clone()} else {eng.aux[i-1].db.clone()}
+        let scope=if i==0 {Value {}} else {txt(eng.aux[i-1].name)}
+        let schema=catalog(db)
+        for entry in schema.rows {
+            let n=entry.cells[1].text
+            if noSys && upper(n).starts_with("SQLITE_") {continue}
+            if !catalogMatch(patterns,entry.cells[2].text,true) {continue}
+            let def=entry.cells[4]
+            if def.kind==0 {if indent {eng.out.push_byte(10)};continue}
+            let typ=entry.cells[0].text
+            let sql=if indent && (typ=="table" || typ=="index") {schemaIndent(def.text)} else {def.text.clone()}
+            eng.out.push_str(shellAddSchema(txt(sql),scope).text)
+            eng.out.push_byte(10)
+            if typ=="view" {
+                let safe=quotedName(n)
+                let query=cursorOf("SELECT * FROM $safe LIMIT 0")
+                let rs=try {runQuery(mut query,db,eng.state,0)?} catch {_=>ResultSet {}}
+                if !rs.names.is_empty() {
+                    let names:Vec<str> = []
+                    for field in rs.names {names.push(shellIdent(field))}
+                    let list=std.text.join(names,",")
+                    let v=shellIdent(n)
+                    let prefix=if i==0 {""} else {"${eng.aux[i-1].name}."}
+                    eng.out.push_str("/* $prefix$v($list) */\n")
+                }
+            }
+        }
+    }
+    // The pinned CLI profile also describes its built-in eponymous
+    // table signatures when an explicit pattern requests them.
+    if !patterns.is_empty() {
+        for signature in ["completion(candidate)","fsdir(name,mode,mtime,data,level)","generate_series(value)","pragma_module_list(name)"] {
+            let end:u64=0
+            while end<signature.len() && signature.byte(end)!=40 {end+=1}
+            if catalogMatch(patterns,signature[0..end],true) {eng.out.push_str("/* $signature */\n")}
+        }
+    }
+}
+

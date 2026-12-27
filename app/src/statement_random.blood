@@ -1,0 +1,173 @@
+namespace bloodlite
+
+// The shell's reproducible SQL test sequence has no dependency on the
+// caller's random()/randomblob() source. It belongs to one execution.
+// Only the first invocation supplies a seed. All invocations evaluate
+// their arguments, including those whose seed will be ignored.
+struct StatementRandom {
+    expiry:ExpireState=ExpireState {}
+    prints:PrintStream=PrintStream {}
+    initialized:bool=false,linear:u64=0,shift:u64=0
+    scalars:Vec<Value> = []
+    reads:Vec<DeferredRead> = [],readBytes:u64=0
+}
+fn openStatementRandom() -> u64 {
+    let source=StatementRandom {}
+    std.hot.box_new_shared(move source)
+}
+fn closeStatementRandom(id:u64) {
+    if id!=0 {let _=std.hot.try_box_drop<StatementRandom>(id)}
+}
+fn statementRandom(s:Session,seed:i64) -> Value fails {Problem} {
+    if s.describe {return Value {}}
+    let n=std.hot.try_with_box_mut<StatementRandom,i64>(s.statementSource,|mut stream|{
+        if !stream.initialized {
+            stream.initialized=true
+            stream.linear=seed.to_u64() & 0xffffffff
+            stream.shift=stream.linear | 1
+        }
+        // Keep both registers at 32 bits even though only 31 output
+        // bits are visible. A high bit can shift into the next sample.
+        stream.linear=(stream.linear*1103515245+12345) & 0xffffffff
+        let tap=if (stream.shift & 1)!=0 {0xd0000001u64} else {0u64}
+        stream.shift=(stream.shift>>1) ^ tap
+        ((stream.linear ^ stream.shift) & 0x7fffffff).to_i64()
+    }) ?? {fail Problem {message:"statement context unavailable",runtime:true}}
+    intv(n)
+}
+fn statementRandomToken(t:Token) -> bool {
+    t.key=="STMTRAND" || (t.tag==3 && same(t.value,"stmtrand"))
+}
+fn checkSafeRandom(c:Cursor) fails {Problem} {
+    for k in c.at..c.ts.len() {
+        if k+1<c.ts.len() && c.ts[k+1].key=="(" {checkHostScalar(c.ts[k])?}
+        if expireToken(c.ts[k]) && k+1<c.ts.len() && c.ts[k+1].key=="(" {
+            fail Problem {message:"unsafe use of expire()"}
+        }
+        if shellPrintToken(c.ts[k]) && k+1<c.ts.len() && c.ts[k+1].key=="(" {
+            fail Problem {message:"unsafe use of shell_putsnl()"}
+        }
+        if statementRandomToken(c.ts[k]) && k+1<c.ts.len() && c.ts[k+1].key=="(" {
+            fail Problem {message:"unsafe use of stmtrand()"}
+        }
+    }
+}
+fn usesStatementRandom(sql:str) -> bool {
+    let input=std.bytes.of_str(sql)
+    let at:u64=0
+    while at+8<=input.len() {
+        at=std.bytes.find_byte2(input,at,input.len(),83,115)
+        if at+8>input.len() {return false}
+        if at+12<=input.len() && (input[at+1]==104 || input[at+1]==72) && std.bytes.eq_ignore_ascii_case(input,at,at+12,"shell_putsnl") {return true}
+        if std.bytes.eq_ignore_ascii_case(input,at,at+8,"stmtrand") {return true}
+        at+=1
+    }
+    false
+}
+fn storedStatementRandom(db:Database) -> bool {
+    for t in db.tables {if usesStatementRandom(t.sql) || usesExpire(t.sql) {return true}}
+    for o in db.objects {if usesStatementRandom(o.sql) || usesExpire(o.sql) {return true}}
+    false
+}
+fn needsStatementContext(c:Cursor,eng:Engine) -> bool {
+    if eng.state.describe {return false}
+    if usesStatementRandom(c.sql) || usesExpire(c.sql) {return true}
+    if peek(c)=="SELECT" || peek(c)=="VALUES" || peek(c)=="WITH" {
+        if hasNestedSelect(c) {return true}
+    }
+    if !eng.state.settings.trusted {return false}
+    if storedStatementRandom(eng.db) {return true}
+    for aux in eng.aux {if storedStatementRandom(aux.db) {return true}}
+    false
+}
+// Keep a single handle across row scans and scalar subexpressions, and
+// restore any enclosing SQL statement even when the nested execution fails.
+fn apply(mut c:Cursor,mut eng:Engine) fails {Problem} {
+    if !needsStatementContext(c,eng) {applyScoped(mut c,mut eng)?;return}
+    let prior=eng.state.statementSource
+    let id=openStatementRandom()
+    let outerExpiry=eng.state.expirySource
+    eng.state.expirySource=id
+    initExpiry(id,eng.aux.len()+1)
+    eng.state.statementSource=id
+    try {applyScoped(mut c,mut eng)?}
+    catch {p=>{
+        eng.state.expirySource=outerExpiry
+        eng.state.statementSource=prior
+        if !eng.capture {shellPrintDrain(id,std.u64.MAX,mut eng.out)}
+        closeStatementRandom(id)
+        fail p
+    }}
+    eng.state.expirySource=outerExpiry
+    eng.state.statementSource=prior
+    if !eng.capture {shellPrintDrain(id,std.u64.MAX,mut eng.out)}
+    closeStatementRandom(id)
+}
+
+// A direct (SELECT expression) has no source of its own. Evaluating it
+// during planning would initialize the stream too early, even if a CASE
+// would skip that expression. Bind it at its original position and cache
+// the first value only when independent of the outer row.
+fn sequenceScalarShape(e:Expr,mut correlated:bool,mut sequence:bool) -> bool {
+    if aggregation(e.op) {return false}
+    if e.op=="COL" || e.op=="ROWID" {correlated=true}
+    if e.op=="WRITEFILE" || e.op=="STMTRAND" || e.op=="EXPIRE" {sequence=true}
+    for arg in e.args {if !sequenceScalarShape(arg,mut correlated,mut sequence) {return false}}
+    true
+}
+fn deferSequenceScalar(inner:Cursor,t:Table,s:Session,exists:bool,start:u64,end:u64,mut out:Vec<Token>) -> bool {
+    if peek(inner)!="SELECT" {return false}
+    let q=inner.clone()
+    q.at+=1
+    let first=q.at
+    let term=parseExpr(mut q,t,1,0) ?? {return false}
+    let stop=q.at
+    if eat(mut q,"AS") {let _=ident(mut q) ?? {return false}}
+    if !done(q) {return false}
+    let correlated=false
+    let sequence=false
+    if !sequenceScalarShape(term,mut correlated,mut sequence) || !sequence {return false}
+    if exists {qLiteral(mut out,intv(1),start,end);return true}
+    if !correlated {
+        let slot=std.hot.try_with_box_mut<StatementRandom,i64>(s.statementSource,|mut stream|{
+            let index=stream.scalars.len().to_i64()
+            stream.scalars.push(Value {kind: -1})
+            index
+        }) ?? {return false}
+        out.push(Token {key:"#SCALAR",tag:10,bound:intv(slot),start,end:start})
+    }
+    out.push(Token {key:"(",value:"(",start,end:start})
+    for i in first..stop {out.push(q.ts[i].clone())}
+    out.push(Token {key:")",value:")",start:end-1,end})
+    true
+}
+fn sequenceScalar(e:Expr,r:Row,s:Session) -> Value fails {Problem} {
+    let v=std.hot.try_with_box_mut<StatementRandom,Value>(s.statementSource,|mut stream|{
+        stream.scalars[e.index].clone()
+    }) ?? {fail Problem {message:"statement context unavailable",runtime:true}}
+    if v.kind>=0 {return v}
+    // Release the borrow before the expression consumes the same stream.
+    let result=evalExpr(e.args[0],r,s)?
+    let _=std.hot.try_with_box_mut<StatementRandom,bool>(s.statementSource,|mut stream|{
+        stream.scalars[e.index]=result.clone()
+        true
+    })
+    result
+}
+
+test "statement sequence restarts on reset and failures release the handle" {
+    let cx=Connection.new()
+    let st=cx.prepare("SELECT stmtrand(?1),stmtrand(),stmtrand(777)")?
+    for i in 0..3 {
+        st.reset()
+        st.bind(1,intv(if i==1 {-1i64} else {1i64}))?
+        assert st.step(mut cx)?
+        assert st.column(0)?.num==(if i==1 {298196530i64} else {298221223i64})
+        assert st.column(1)?.num==(if i==1 {1187415018i64} else {780054758i64})
+        assert st.column(2)?.num==(if i==1 {1568249044i64} else {729932949i64})
+        assert !st.step(mut cx)?
+        assert cx.engine.state.statementSource==0
+    }
+    let failed=try {cx.exec("SELECT stmtrand(5),abs(-9223372036854775808)")?;false} catch {_=>true}
+    assert failed && cx.engine.state.statementSource==0
+}

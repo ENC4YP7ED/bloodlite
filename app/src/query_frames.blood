@@ -1,0 +1,204 @@
+namespace bloodlite
+
+// peer maps each position to an ORDER BY tie group. edges contains the
+// starting position of each tie group plus one sentinel for the partition.
+struct QSeries {
+    data:Table=Table {name:"",sql:"",cols:[],rows:[]}
+    peer:Vec<u64> = [], edges:Vec<u64> = [], order:Vec<Value> = []
+}
+fn qEqualKeys(a:QItem,b:QItem,n:u64) -> bool {
+    for k in 0..n { if compare(a.keys[k],b.keys[k])!=0 { return false } }
+    true
+}
+fn qWArg(e:Expr,t:Table,g:QGroup,s:Session) -> Value fails {Problem} {
+    let chosen=g.ids[0]
+    if qAggregate(e) {
+        let term=e.clone()
+        if g.synthetic {qFold(mut term,t,[],s,mut chosen)?} else {qFold(mut term,t,g.ids,s,mut chosen)?}
+        return evalExpr(term,t.rows[chosen],s)?
+    }
+    evalExpr(e,t.rows[chosen],s)?
+}
+fn qSeries(t:Table,groups:Vec<QGroup>,w:QWindow,items:Vec<QItem>,lo:u64,hi:u64,s:Session) -> QSeries fails {Problem} {
+    let series=QSeries {}
+    for j in lo..hi {
+        let g=groups[items[j].row.id.to_u64()]
+        let r=Row {id:(j-lo).to_i64()+1,cells:[]}
+        for e in w.call.args { r.cells.push(qWArg(e,t,g,s)?) }
+        for e in w.call.filter { r.cells.push(qWArg(e,t,g,s)?) }
+        series.data.rows.push(r)
+        if j==lo || !qEqualKeys(items[j-1],items[j],w.sorts.len()) { series.edges.push(j-lo) }
+        series.peer.push(series.edges.len()-1)
+        if w.sorts.len()>w.partition { series.order.push(items[j].keys[w.partition].clone()) }
+    }
+    series.edges.push(hi-lo)
+    series
+}
+fn qEdge(series:QSeries,w:QWindow,i:u64,b:QBound,lower:bool) -> u64 fails {Problem} {
+    let n=series.peer.len()
+    if b.side== -2 { return 0 }
+    if b.side==2 { return n }
+    let peer=series.peer[i]
+    let add:u64=if lower {0} else {1}
+    if w.unit=="RANGE" {
+        if b.side==0 || !numeric(series.order[i]) { return series.edges[peer+add] }
+        // Offset arithmetic is directional. Keep integers intact past 2^53
+        // and promote to REAL only for floating offsets or signed overflow.
+        let desc=w.sorts[w.partition].desc
+        let addToCurrent=(b.side>0)!=desc
+        let key=series.order[i]
+        let end=if addToCurrent {arithmetic("+",key,b.distance)?} else {key.clone()}
+        let first=n
+        for j in 0..n {
+            if !numeric(series.order[j]) {continue}
+            let x=if !addToCurrent {arithmetic("+",series.order[j],b.distance)?} else {series.order[j].clone()}
+            let cmp=if desc {compare(end,x)} else {compare(x,end)}
+            if cmp>0 || (lower && cmp==0) {first=j;break}
+            first=j+1
+        }
+        if b.side<0 {return std.num.min(first,series.edges[peer+add])}
+        if !lower && b.side>0 {return std.num.max(first,series.edges[peer+1])}
+        return first
+    }
+    let at=if w.unit=="ROWS" {i} else {peer}
+    let len=if w.unit=="ROWS" {n} else {series.edges.len()-1}
+    let edge=(at+add).to_f64()+b.side.to_f64()*number(b.distance)
+    if edge<=0.0 { return 0 }
+    if edge>=len.to_f64() { return n }
+    if w.unit=="ROWS" { return edge.to_u64() }
+    series.edges[edge.to_u64()]
+}
+fn qNthIndex(series:QSeries,i:u64) -> u64 fails {Problem} {
+    let k=affinity(series.data.rows[i].cells[1],"INTEGER")
+    if k.kind!=1 || k.num<=0 {fail Problem {message:"second argument to nth_value must be a positive integer",runtime:true}}
+    k.num.to_u64()
+}
+fn qWValue(series:QSeries,w:QWindow,i:u64,call:Expr,mut cache:Value,s:Session) -> Value fails {Problem} {
+    let n=series.peer.len()
+    let peer=series.peer[i]
+    let rank=series.edges[peer]
+    let op=call.op
+    if op=="ROW_NUMBER" { return intv(i.to_i64()+1) }
+    if op=="RANK" { return intv(rank.to_i64()+1) }
+    if op=="DENSE_RANK" { return intv(peer.to_i64()+1) }
+    if op=="PERCENT_RANK" { return realv(if n==1 {0.0} else {rank.to_f64()/(n-1).to_f64()}) }
+    if op=="CUME_DIST" { return realv(series.edges[peer+1].to_f64()/n.to_f64()) }
+    if op=="NTILE" {
+        let bins=integerValue(series.data.rows[0].cells[0])
+        if bins<1 {fail Problem {message:"argument of ntile must be a positive integer",runtime:true}}
+        if bins.to_u64()>=n {return intv(i.to_i64()+1)}
+        let width=n/bins.to_u64()
+        let extra=n%bins.to_u64()
+        let stop=(width+1)*extra
+        if i<stop {return intv((i/(width+1)).to_i64()+1)}
+        return intv((extra+(i-stop)/width).to_i64()+1)
+    }
+    if op=="LEAD" || op=="LAG" {
+        let row=series.data.rows[i]
+        let delta=if row.cells.len()>1 {affinity(row.cells[1],"INTEGER")} else {intv(1)}
+        let pos=if op=="LEAD" {i.to_f64()+number(delta)} else {i.to_f64()-number(delta)}
+        if delta.kind==1 && pos>=0.0 && pos<n.to_f64() {return series.data.rows[pos.to_u64()].cells[0].clone()}
+        if row.cells.len()>2 {return row.cells[2].clone()}
+        return Value {}
+    }
+    let low=qEdge(series,w,i,w.lower,true)?
+    let high=qEdge(series,w,i,w.upper,false)?
+    let nth:u64=1
+    if w.exclude=="" {
+        if op=="NTH_VALUE" {nth=qNthIndex(series,i)?}
+        if op=="FIRST_VALUE" || op=="LAST_VALUE" || op=="NTH_VALUE" {
+            if low>=high || nth>high-low {return Value {}}
+            let idx=if op=="LAST_VALUE" {high-1} else {low+nth-1}
+            return series.data.rows[idx].cells[0].clone()
+        }
+        if i>0 && low==qEdge(series,w,i-1,w.lower,true)? && high==qEdge(series,w,i-1,w.upper,false)? { return cache.clone() }
+    }
+    let ids:Vec<u64> = []
+    if low<high {
+        for j in low..high {
+            if w.exclude=="ROW" && i==j {continue}
+            if w.exclude=="GROUP" && series.peer[j]==peer {continue}
+            if w.exclude=="TIES" && series.peer[j]==peer && i!=j {continue}
+            ids.push(j)
+        }
+    }
+    if op=="FIRST_VALUE" || op=="LAST_VALUE" || op=="NTH_VALUE" {
+        // Explicit EXCLUDE frames only consume arguments on retained rows.
+        if ids.is_empty() {return Value {}}
+        if op=="NTH_VALUE" {nth=qNthIndex(series,i)?}
+        if nth>ids.len() { return Value {} }
+        let idx=if op=="LAST_VALUE" {ids[ids.len()-1]} else {ids[nth-1]}
+        return series.data.rows[idx].cells[0].clone()
+    }
+    let chosen:u64=0
+    let updated=aggregate(call,series.data,ids,s,mut chosen)?
+    if op=="DECIMAL_SUM" && w.exclude=="" && cache.kind==3 && updated.kind==3 {
+        cache=preserveDecimalScale(cache,updated)
+    } else {cache=updated}
+    cache.clone()
+}
+fn qWindowPass(mut t:Table,mut groups:Vec<QGroup>,w:QWindow,s:Session,mut pending:Problem) fails {Problem} {
+    // Ranking, distribution and lag/lead ignore user-provided frames.
+    if aggregation(w.call.op) || w.call.op=="FIRST_VALUE" || w.call.op=="LAST_VALUE" || w.call.op=="NTH_VALUE" {
+        qCheckOffset(w.lower,w.unit,"starting")?
+        qCheckOffset(w.upper,w.unit,"ending")?
+    }
+    let items:Vec<QItem> = []
+    for i in 0..groups.len() {
+        let item=QItem {row:Row {id:i.to_i64(),cells:[]}}
+        for term in w.sorts {
+            item.keys.push(qOrderVal(qWArg(term.expr,t,groups[i],s)?,term.collate))
+        }
+        items.push(item)
+    }
+    items.sort_by {a,b=>qOrder(a,b,w.sorts)}
+    let ordered:Vec<QGroup> = []
+    let call=Expr {op:w.call.op.clone()}
+    for k in 0..w.call.args.len() {call.args.push(Expr {op:"COL",index:k,collate:w.call.args[k].collate.clone()})}
+    if !w.call.filter.is_empty() {call.filter.push(Expr {op:"COL",index:w.call.args.len()})}
+    let size:u64=0
+    loop (start:u64=0) {
+        if start==items.len() {break}
+        let stop=loop (j:u64=start+1) {
+            if j==items.len() || !qEqualKeys(items[start],items[j],w.partition) {break j}
+            continue(j+1)
+        }
+        let series=qSeries(t,groups,w,items,start,stop,s)?
+        let cache=Value {}
+        for j in start..stop {
+            let g=groups[items[j].row.id.to_u64()]
+            let result=try {qWValue(series,w,j-start,call,mut cache,s)?} catch {p=>{
+                if !p.runtime || p.message.is_empty() || p.skipped || p.keep || p.rollback || ordered.is_empty() {fail p}
+                // Only complete groups can be projected by the caller.
+                pending=p
+                groups=ordered
+                return
+            }}
+            for k in g.ids {
+                size=size+result.text.len()+48
+                if size>67108864 {fail Problem {message:"window result exceeds limit",runtime:true}}
+                t.rows[k].cells[w.slot]=result.clone()
+            }
+            ordered.push(g.clone())
+        }
+        continue(stop)
+    }
+    groups=ordered
+}
+fn qWindowData(mut t:Table,mut groups:Vec<QGroup>,windows:Vec<QWindow>,s:Session,mut pending:Problem) fails {Problem} {
+    if groups.is_empty() {return}
+    if groups[0].ids.is_empty() {
+        groups[0].synthetic=true
+        groups[0].ids.push(t.rows.len())
+        t.rows.push(qNullRow(t))
+    }
+    for g in groups {
+        for k in g.ids {
+            for j in t.rows[k].cells.len()..t.cols.len() {t.rows[k].cells.push(Value {})}
+        }
+    }
+    for i in 0..windows.len() {
+        qWindowPass(mut t,mut groups,windows[windows.len()-1-i],s,mut pending)?
+        if !pending.message.is_empty() && i+1<windows.len() {fail pending.clone()}
+    }
+}

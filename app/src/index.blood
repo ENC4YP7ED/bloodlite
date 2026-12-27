@@ -1,0 +1,169 @@
+namespace bloodlite
+
+// SQLite schema row numbers and b-tree page numbers advance independently.
+// Schema roots take the nearest available leaf on the active trunk.
+pub fn nextSeq(db:Database) -> u64 {
+    let n:u64=0
+    for i in 0..db.tables.len() { n=std.num.max(n,if db.tables[i].seq==0 { i+1 } else { db.tables[i].seq }) }
+    for o in db.objects { n=std.num.max(n,o.seq) }
+    n+1
+}
+pub fn nextRoot(db:Database) -> u64 {
+    if db.autoVac!=0 {return nextVacuumRoot(db.pageSize,largestRoot(db))}
+    if !db.freepages.is_empty() { return db.freepages[closestPage(db,1)] }
+    let n=std.num.max(1u64,db.pages)
+    for i in 0..db.tables.len() { n=std.num.max(n,if db.tables[i].root==0 { i+2 } else { db.tables[i].root }) }
+    for o in db.objects { n=std.num.max(n,o.root) }
+    n+1
+}
+pub fn takeRoot(mut db:Database) -> u64 {
+    if db.autoVac!=0 {
+        let n=nextRoot(db)
+        let _=takeVacuumFrame(mut db,n)
+        return n
+    }
+    if !db.freepages.is_empty() { return reservePage(mut db,1) }
+    nextRoot(db)
+}
+priv fn idxTrim(s:str) -> str {
+    let n=s.len()
+    while n>0 && s.byte(n-1)==32 { n-=1 }
+    s[0..n].clone()
+}
+priv fn idxCmp(a:Value,b:Value,coll:str) -> i64 {
+    if a.kind==3 && b.kind==3 {
+        if same(coll,"UINT") || same(coll,"DECIMAL") {return compareCollated(a,b,coll)}
+        if same(coll,"NOCASE") {
+            let x=std.text.ascii_lower_str(a.text)
+            let y=std.text.ascii_lower_str(b.text)
+            if x<y { return -1 }; if x>y { return 1 }; return 0
+        }
+        if same(coll,"RTRIM") {
+            let x=idxTrim(a.text)
+            let y=idxTrim(b.text)
+            if x<y { return -1 }; if x>y { return 1 }; return 0
+        }
+    }
+    compare(a,b)
+}
+fn indexCompare(obj:SchemaObject,a:Row,b:Row) -> i64 {
+    for k in 0..obj.columns.len() {
+        let j=obj.columns[k]
+        let d=if k<obj.collations.len() { idxCmp(a.cells[j],b.cells[j],obj.collations[k]) } else { compare(a.cells[j],b.cells[j]) }
+        if d!=0 { if k<obj.descending.len() && obj.descending[k] { return -d }; return d }
+    }
+    if a.id<b.id { return -1 }; if a.id>b.id { return 1 }; 0
+}
+fn sortedIndex(obj:SchemaObject, t:Table) -> Vec<u64> {
+    let ord:Vec<u64> = []
+    for i in 0..t.rows.len() { ord.push(i) }
+    ord.sort_by { a,b => indexCompare(obj,t.rows[a],t.rows[b]).cmp(0) }
+    ord
+}
+pub fn sameIndexKey(obj:SchemaObject,a:Row,b:Row) -> bool {
+    for k in 0..obj.columns.len() {
+        let j=obj.columns[k]
+        if a.cells[j].kind==0 || b.cells[j].kind==0 { return false }
+        let d=if k<obj.collations.len() { idxCmp(a.cells[j],b.cells[j],obj.collations[k]) } else { compare(a.cells[j],b.cells[j]) }
+        if d!=0 { return false }
+    }
+    true
+}
+pub fn checkIndexes(db:Database) fails { Problem } {
+    for o in db.objects {
+        if o.kind!="index" { continue }
+        let ti=findTable(db,o.tbl)?
+        if !o.unique {continue}
+        if derivedIndex(o) {
+            let derived=indexTable(o,db.tables[ti])?
+            checkUnique(o,derived)?
+        } else {checkUnique(o,db.tables[ti])?}
+    }
+}
+fn checkUnique(o:SchemaObject,t:Table) fails { Problem } {
+    if o.columns.is_empty() {fail Problem {message:"empty index key"}}
+    for j in o.columns {if j>=t.cols.len() {fail Problem {message:"invalid index column"}}}
+    if t.rows.len()<2 {return}
+    let ord=sortedIndex(o,t)
+    for k in 1..ord.len() {
+        if sameIndexKey(o,t.rows[ord[k-1]],t.rows[ord[k]]) {
+            let key=keyError(o,t)
+            fail Problem {runtime:true,message:"UNIQUE constraint failed: $key"}
+        }
+    }
+}
+pub fn createIndex(mut c:Cursor,mut db:Database) -> bool fails { Problem } {
+    let unique=eat(mut c,"UNIQUE")
+    need(mut c,"INDEX")?
+    let quiet=eat(mut c,"IF")
+    if quiet { need(mut c,"NOT")?;need(mut c,"EXISTS")? }
+    let name=creationObjectName(mut c)?
+    let begin=c.ts[c.at-1].start
+    if upper(name).starts_with("SQLITE_") { fail Problem {message:"object name reserved for internal use: $name"} }
+    need(mut c,"ON")?
+    let source=ident(mut c)?
+    if peek(c)=="." {fail syntax(c)}
+    let ti=tableIndex(db,source)
+    if ti>=db.tables.len() && hasObject(db,"view",source) {fail Problem {message:"views may not be indexed"}}
+    if ti>=db.tables.len() { fail Problem {message:"no such table: main.$source"} }
+    if tableIndex(db,name)<db.tables.len() { fail Problem {message:"there is already a table named $name"} }
+    for o in db.objects {
+        if o.kind!="trigger" && same(o.name,name) {
+            if o.kind=="view" { fail Problem {message:"there is already a table named $name"} }
+            if quiet { return false }
+            fail Problem {message:"index $name already exists"}
+        }
+    }
+    let t=db.tables[ti]
+    let obj=SchemaObject {kind:"index",name:name.clone(),tbl:t.name.clone(),unique,seq:nextSeq(db),sql:if unique {"CREATE UNIQUE INDEX "} else {"CREATE INDEX "}}
+    need(mut c,"(")?
+    loop (i:u64=0) {
+        let first=c.at
+        let e=parseExpr(mut c,t,1,0)?
+        forbidParameters(c,first,"index expressions")?
+        checkComputed(e,"index expressions",c.trustedSchema,c.replaySchema)?
+        let j=e.index
+        if e.op!="COL" {
+            j=t.cols.len()+obj.expressions.len()
+            obj.expressions.push(sliceSql(c,first,c.at))
+        }
+        let coll=if c.at>=first+2 && c.ts[c.at-2].key=="COLLATE" {c.ts[c.at-1].value.clone()} else {e.collate.clone()}
+        let _=resolvedCollation(coll)?
+        let desc=eat(mut c,"DESC")
+        if !desc { let _=eat(mut c,"ASC") }
+        obj.columns.push(j)
+        obj.collations.push(if coll=="" {"BINARY"} else {coll.clone()})
+        obj.descending.push(desc)
+        if !eat(mut c,",") { break }
+        continue(i+1)
+    }
+    need(mut c,")")?
+    if eat(mut c,"WHERE") {
+        let start=c.at
+        let expr=parseExpr(mut c,t,1,0)?
+        forbidParameters(c,start,"partial index WHERE clauses")?
+        checkComputed(expr,"partial index WHERE clauses",c.trustedSchema,c.replaySchema)?
+        obj.predicate=sliceSql(c,start,c.at)
+    }
+    finish(c)?
+    obj.sql.push(c.sql[begin..c.ts[c.at-1].end])
+    // Creating an index scans existing rows in sorted key order.
+    if derivedIndex(obj) {
+        let active=Session {expirySource:c.expirySource}
+        let projected=indexTableDuring(obj,t,active)?
+        checkExpired(active,"",true)?
+        if c.replaySchema && db.pendingExpiry.is_empty() {
+            if expiryCall(obj.predicate) {db.pendingExpiry=name.clone()}
+            for sql in obj.expressions {if expiryCall(sql) {db.pendingExpiry=name.clone()}}
+        }
+        let sorted=storageSorted(db.encoding,storageKey(obj,projected),projected)
+        for ix in sorted {obj.physical.push(projected.rows[ix].id)}
+    } else {
+        let sorted=storageSorted(db.encoding,storageKey(obj,t),t)
+        for ix in sorted {obj.physical.push(t.rows[ix].id)}
+    }
+    obj.root=takeRoot(mut db)
+    db.objects.push(obj)
+    checkIndexes(db)?
+    true
+}

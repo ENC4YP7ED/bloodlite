@@ -1,0 +1,168 @@
+namespace bloodlite
+
+// Scan order affects ties, aggregates and unordered projections. Use the same
+// key comparator as persisted indexes, including collations and the rowid tail.
+fn qIndexScan(mut t:Table,obj:SchemaObject,reverse:bool) {
+    if derivedIndex(obj) {return}
+    for key in obj.columns {if key>=t.cols.len() {return}}
+    if reverse {t.rows.sort_by {a,b=>indexCompare(obj,b,a).cmp(0)}}
+    else {t.rows.sort_by {a,b=>indexCompare(obj,a,b).cmp(0)}}
+}
+fn qIndexHint(mut c:Cursor,mut t:Table,db:Database,source:str) fails {Problem} {
+    if eat(mut c,"NOT") {need(mut c,"INDEXED")?;return}
+    if !eat(mut c,"INDEXED") {return}
+    need(mut c,"BY")?
+    let name=ident(mut c)?
+    for obj in db.objects {
+        if obj.kind=="index" && same(obj.tbl,source) && same(obj.name,name) {
+            qIndexScan(mut t,obj,false)
+            return
+        }
+    }
+    fail Problem {message:"no such index: $name"}
+}
+fn qIndexKey(e:Expr,obj:SchemaObject,key:u64)->bool {
+    if e.op!="COL" || key>=obj.columns.len() || e.index!=obj.columns[key] {return false}
+    let seq=if key<obj.collations.len() && obj.collations[key]!="" {obj.collations[key].clone()} else {"BINARY"}
+    same(seq,if e.collate=="" {"BINARY"} else {e.collate.clone()})
+}
+fn qConstraint(e:Expr,obj:SchemaObject,covered:bool) -> i64 {
+    // IS TRUE / IS FALSE is a truth test, not a single-key lookup.
+    if e.op=="IS" && e.args.len()==2 && e.args[1].boolean {return 0}
+    if e.op=="AND" || e.op=="OR" {
+        let a=qConstraint(e.args[0],obj,covered)
+        let b=qConstraint(e.args[1],obj,covered)
+        return if e.op=="AND" {std.num.max(a,b)} else {std.num.min(a,b)}
+    }
+    if e.args.len()==2 && e.args[0].op=="" && qIndexKey(e.args[1],obj,0) {
+        if e.op=="=" || e.op=="==" || e.op=="IS" {return 40}
+        if e.op=="<" || e.op==">" || e.op=="<=" || e.op==">=" {return 25}
+    }
+    if e.args.is_empty() || !qIndexKey(e.args[0],obj,0) {return 0}
+    if e.op=="=" || e.op=="==" || e.op=="IS" || e.op=="IN" || e.op=="ISNULL" {return 40}
+    if e.op=="<" || e.op==">" || e.op=="<=" || e.op==">=" || e.op=="BETWEEN" {return 25}
+    if covered && (e.op=="NOTNULL" || (e.op=="IS NOT" && e.args[1].op=="" && e.args[1].val.kind==0)) {return 10}
+    0
+}
+fn qNeeds(e:Expr,mut used:Set<u64>) {
+    if e.op=="COL" {let _=used.insert(e.index)}
+    for term in e.args {qNeeds(term,mut used)}
+    for term in e.filter {qNeeds(term,mut used)}
+    for term in e.order {qNeeds(term,mut used)}
+}
+// Separate index searches contribute their rows in predicate order. A set of
+// visited rowids prevents overlaps from duplicating an output row.
+fn qOrArms(e:Expr,mut arms:Vec<Expr>) {
+    if e.op=="OR" {for child in e.args {qOrArms(child,mut arms)}}
+    else {arms.push(e.clone())}
+}
+fn qOrScan(mut t:Table,e:Expr,db:Database,source:str,s:Session) -> bool fails {Problem} {
+    if e.op!="OR" || t.without {return false}
+    let choices:Vec<u64> = []
+    let arms:Vec<Expr> = []
+    qOrArms(e,mut arms)
+    let oneKey=true
+    for arm in arms {
+        let choice=db.objects.len()
+        for k in 0..db.objects.len() {
+            let obj=db.objects[k]
+            if obj.kind=="index" && !derivedIndex(obj) && same(obj.tbl,source) && qConstraint(arm,obj,false)>0 {choice=k}
+        }
+        if choice>=db.objects.len() {return false}
+        if (arm.op!="=" && arm.op!="==") || (!choices.is_empty() && choices[0]!=choice) {oneKey=false}
+        choices.push(choice)
+    }
+    if oneKey {return false}
+    let seen=Set.new<i64>()
+    let rows:Vec<Row> = []
+    for i in 0..choices.len() {
+        let obj=db.objects[choices[i]]
+        let order=sortedIndex(obj,t)
+        for k in order {
+            let r=t.rows[k]
+            if truth(evalExpr(arms[i],r,s)?) && seen.insert(r.id) {rows.push(r.clone())}
+        }
+    }
+    t.rows=rows
+    true
+}
+fn qChooseScan(mut t:Table,db:Database,source:str,hint:str,mut plan:QPlan,s:Session) fails {Problem} {
+    if source=="" || t.name=="" || hint=="-" {return}
+    if db.objects.is_empty() && tableIndex(db,"sqlite_stat1")==db.tables.len() {return}
+    let used=Set.new<u64>()
+    for e in plan.terms {qNeeds(e,mut used)}
+    for e in plan.groups {qNeeds(e,mut used)}
+    for e in plan.sorts {qNeeds(e.expr,mut used)}
+    for w in plan.windows {
+        qNeeds(w.call,mut used)
+        for e in w.sorts {qNeeds(e.expr,mut used)}
+    }
+    qNeeds(plan.having,mut used)
+    qNeeds(plan.filters,mut used)
+    if qsSelect(mut t,db,mut plan,used,s)? {return}
+    if hint=="" && qOrScan(mut t,plan.filters,db,source,s)? {return}
+    let extreme=Expr {}
+    if plan.groups.is_empty() && plan.windows.is_empty() {
+        for term in plan.terms {
+            if !qAggregate(term) {continue}
+            if extreme.op!="" || (term.op!="MIN" && term.op!="MAX") || !term.filter.is_empty() {extreme=Expr {};break}
+            extreme=term.clone()
+        }
+    }
+    let selected=db.objects.len()
+    let score:i64=0
+    let invert=false
+    let grouped=false
+    for j in 0..db.objects.len() {
+        let obj=db.objects[j]
+        if derivedIndex(obj) {continue}
+        if obj.kind!="index" || !same(source,obj.tbl) || obj.columns.is_empty() || (hint!="" && !same(hint,obj.name)) {continue}
+        let covered=true
+        let width:u64=0
+        for i in 0..t.cols.len() {
+            if t.cols[i].hidden {continue}
+            if !t.cols[i].pk {width+=1}
+            if !used.contains(i) || t.cols[i].pk {continue}
+            let found=false
+            for k in obj.columns {if k==i {found=true;break}}
+            if !found {covered=false;break}
+        }
+        let cost=qConstraint(plan.filters,obj,covered)
+        if covered && obj.columns.len()<width && cost==0 {cost=2}
+        if covered && cost>0 {cost=cost+1}
+        let group=!plan.groups.is_empty() && plan.groups.len()<=obj.columns.len()
+        for i in 0..plan.groups.len() {if !qIndexKey(plan.groups[i],obj,i) {group=false;break}}
+        if group {cost=cost+12}
+        if plan.terms.len()==1 {
+            let term=plan.terms[0]
+            if plan.distinct && qIndexKey(term,obj,0) {cost+=10}
+            if !term.args.is_empty() && (term.op=="MIN" || term.op=="MAX" || term.distinct) && qIndexKey(term.args[0],obj,0) {cost+=10}
+        }
+        let reverse=false
+        if !extreme.args.is_empty() && qIndexKey(extreme.args[0],obj,0) {
+            // MIN starts at the low end and MAX at the high end. Scan
+            // direction also decides which row supplies bare columns on ties.
+            reverse=(extreme.op=="MAX")!=(!obj.descending.is_empty() && obj.descending[0])
+            cost+=10
+        } else if !plan.sorts.is_empty() {
+            let order=qIndexOrder(t,obj,plan.filters,plan.sorts)
+            reverse=order.reverse
+            if order.prefix>0 {
+                cost=cost+10
+            } else if plan.sorts[0].expr.op=="ROWID" && cost<=3 {cost=0}
+        }
+        if hint!="" {cost=cost+100}
+        if cost>0 && cost>=score {
+            plan.covering=covered
+            selected=j
+            score=cost
+            invert=reverse
+            grouped=group
+        }
+    }
+    if selected<db.objects.len() {
+        qIndexScan(mut t,db.objects[selected],invert)
+        plan.groupScan=grouped
+        plan.index=selected
+    }
+}

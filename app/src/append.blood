@@ -1,0 +1,301 @@
+namespace bloodlite
+
+// Inspect the right edge of a rowid tree without copying or decoding the table.
+// The cell directory, unlike the physical cells, is in signed key order.
+struct AppendSlot {start:u64, count:u64, top:u64, high:i64, fragmented:bool}
+fn appendSlot(data:[u8],width:u64,root:u64) -> Option<AppendSlot> fails {std.Malformed} {
+    let n=root
+    for level in 0..64 {
+        if n<2 || n>data.len()/width {return .None}
+        let at=(n-1)*width
+        let page=data[at..at+width]
+        if page[0]==5 {
+            n=be(page,8,4)
+        } else {
+            if page[0]!=13 {return .None}
+            let fragmented=be(page,1,2)!=0 || page[7]!=0
+            let count=be(page,3,2)
+            let top=contentTop(page,0)
+            if top>width || 8+count*2>top {return .None}
+            let high:i64=0
+            if count!=0 {
+                let p=be(page,6+count*2,2)
+                if p<top || p>=width {return .None}
+                let _=read_var(page,mut p)?
+                high=read_var(page,mut p)?.to_i64()
+            } else if level!=0 {return .None}
+            return .Some(AppendSlot {start:at,count,top,high,fragmented})
+        }
+    }
+    .None
+}
+
+// Accept a single VALUES tuple. Skip SELECT, UPSERT, RETURNING and lists
+// before evaluating any expression or copying a potentially large cursor.
+fn appendTuple(c:Cursor) -> bool {
+    if c.ts.len()>128 || !c.input.is_empty() {return false}
+    let depth:i64=0
+    let values=false
+    for j in c.at..c.ts.len()-1 {
+        let k=c.ts[j].key
+        if k=="(" {depth+=1}
+        if k==")" {
+            depth-=1
+            if values && depth==0 {return j+2==c.ts.len()}
+        }
+        if depth==0 && k=="VALUES" {values=true}
+        if k=="SELECT" || k=="RETURNING" || k=="ON" {return false}
+    }
+    false
+}
+
+fn appendSchema(t:Table,slot:AppendSlot) -> Table {
+    let probe=Table {name:t.name.clone(),cols:t.cols.clone(),sql:t.sql.clone(),
+        strict:t.strict,checks:t.checks.clone(),rows:[]}
+    // One sentinel supplies the rowid allocator with the true maximum even if
+    // earlier statements inserted rows out of key order.
+    if slot.count>0 {probe.rows.push(Row {id:slot.high,cells:[]})}
+    probe
+}
+
+fn appendSimple(mut c:Cursor,mut eng:Engine) -> bool fails {Problem} {
+    if eng.state.describe || eng.state.fk || eng.state.inTrigger || eng.state.settings.countRows {return false}
+    if eng.db.wal || eng.db.autoVac!=0 || !eng.db.objects.is_empty() || eng.db.blankFormat {return false}
+    if eng.db.pages<2 || eng.db.pages.to_i64()>eng.state.settings.maxPages || eng.db.pages*eng.db.pageSize!=eng.data.len() {return false}
+    if !appendTuple(c) {return false}
+    let q=c.clone()
+    need(mut q,"INSERT")?
+    if !eat(mut q,"INTO") {return false}
+    let name=dbName(mut q)?
+    if upper(name).starts_with("SQLITE_") {return false}
+    let ti=findTable(eng.db,name)?
+    let width=eng.db.pageSize
+    let root=eng.db.tables[ti].root
+    if eng.db.tables[ti].without || eng.db.tables[ti].auto || !eng.db.tables[ti].refs.is_empty() {return false}
+    let place=appendSlot(eng.data.view_of(),width,root) ?? .None
+    let slot=place ?? {return false}
+    if (slot.count==0)!=eng.db.tables[ti].rows.is_empty() {return false}
+    let t=appendSchema(eng.db.tables[ti],slot)
+    let session=eng.state
+    let output=ResultSet {}
+    let events:Vec<Mutation> = []
+    let high=slot.high
+    insertRows(mut q,mut t,eng.db,mut session,"",mut output,mut events,mut high)?
+    if !done(q) || !output.names.is_empty() || events.len()!=1 {return false}
+    let row=t.rows.pop() ?? {return false}
+    if !storeAppend(mut eng,ti,slot,move row,session.settings.secure) {return false}
+    eng.state=session
+    finishAppend(mut eng)
+    c.at=q.at
+    true
+}
+
+// A strictly increasing key never displaces a record from the current
+// rightmost leaf. Add its maximum key to the parent and give the incoming
+// row a new page. For the first split the root page number must stay put.
+fn splitAppend(mut eng:Engine,root:u64,slot:AppendSlot,secure:i64) -> bool {
+    let width=eng.db.pageSize
+    if slot.count==0 || !eng.db.freepages.is_empty() || eng.db.autoVac!=0 {return false}
+    let base=(root-1)*width
+    let promote=base==slot.start
+    let pages=eng.db.pages+if promote {2u64} else {1u64}
+    // Avoid the pending-byte page, and let the normal writer produce
+    // the correct error and transaction outcome at a configured limit.
+    if pages.to_i64()>eng.state.settings.maxPages || pages>1073741824/width {return false}
+    let left=if promote {pages-1} else {slot.start/width+1}
+    let count:u64=0
+    let top=width
+    if !promote {
+        let page=eng.data.view_range(base,base+width)
+        if page[0]!=5 || be(page,8,4)!=left || be(page,1,2)!=0 || page[7]!=0 {return false}
+        count=be(page,3,2)
+        top=contentTop(page,0)
+    }
+    let key=slot.high.to_u64()
+    let bytes=var_size(key)
+    if top>width || 18+count*2+bytes>top {return false}
+    top-=4+bytes
+
+    // All checks precede mutation. Only the live directory and cell
+    // tail transfer to the new child. Unallocated root bytes survive
+    // reuse unless secure deletion is enabled.
+    eng.data.resize(pages*width,0)
+    if promote {
+        let child=(left-1)*width
+        eng.data.copy_within(child,base,8+slot.count*2)
+        eng.data.copy_within(child+slot.top,base+slot.top,width-slot.top)
+        if secure!=0 {eng.data.copy_from_slice(base,std.bytes.Bytes.zeroed(width),0,width)}
+        page_start(width,mut eng.data,base,5)
+    }
+    eng.data.put_u32_be(base+top,left.to_u32())
+    putSizedVar(mut eng.data,base+top+4,key,bytes)
+    eng.data.put_u16_be(base+12+count*2,top.to_u16())
+    eng.data.put_u32_be(base+3,(((count+1)<<16)|top).to_u32())
+    eng.data.put_u32_be(base+8,pages.to_u32())
+    // resize supplied an empty frame, including a zero pointer count.
+    eng.data.set((pages-1)*width,13)
+    eng.data.put_u16_be((pages-1)*width+5,width.to_u16())
+    eng.db.pages=pages
+    eng.data.put_u32_be(28,pages.to_u32())
+    true
+}
+
+// An append can consume a hole before the contiguous free area. Return
+// Some(false) only when the leaf genuinely needs another page. Unsupported
+// edits return None and leave the caller's image untouched.
+fn appendWithHoles(mut data:std.bytes.Bytes,width:u64,slot:AppendSlot,key:i64,cell:[u8]) -> Option<bool> fails {std.Malformed,std.NotFound} {
+    let source=data.view_range(slot.start,slot.start+width)
+    let state=PageEdit {entries:[],free:[],top:slot.top,fragments:source[7].to_u64(),h:0}
+    if inspect_leaf(source,0,mut state.entries,mut state.free)?!="" {return .None}
+    let space=slot.top-8-2*slot.count+state.fragments
+    for gap in state.free {space+=gap.size}
+    if cell.len()+2>space {return .Some(false)}
+    let leaf=std.bytes.Bytes.new()
+    leaf.push_bytes(source)
+    let want=PageCell {key,pos:0,size:cell.len(),spilled:false}
+    if !add_cell(mut leaf,mut state,cell,want)? {return .None}
+    data.copy_from_slice(slot.start,leaf,0,width)
+    .Some(true)
+}
+
+// Small rowid records whose serial types and payload sizes fit in a
+// single byte can be emitted straight into contiguous leaf space. Prove
+// all offsets first. Large, fragmented, spilled and unusual records keep
+// the general record writer and split path.
+fn compactSize(slot:AppendSlot,row:Row,cols:Vec<Column>,encoding:u64) -> u64 {
+    if slot.fragmented || row.legacy || row.stored!=0 || row.cells.len()!=cols.len() || cols.len()>=127 {return 0}
+    let header=cols.len()+1
+    let size=header
+    for i in 0..cols.len() {
+        let v=row.cells[i]
+        if cols[i].virtual {return 0}
+        if cols[i].pk {
+            if v.kind!=1 || v.num!=row.id {return 0}
+        } else if v.kind==1 {size+=serial_width(integer_tag(v.num))}
+        else if v.kind==3 && encoding==1 && !rawText(v) && v.text.len()<=57 {size+=v.text.len()}
+        else if v.kind!=0 {return 0}
+    }
+    if size>127 {0u64} else {size}
+}
+
+fn compactAppend(mut data:std.bytes.Bytes,slot:AppendSlot,row:Row,cols:Vec<Column>,encoding:u64) -> bool {
+    let size=compactSize(slot,row,cols,encoding)
+    size!=0 && compactCell(mut data,slot,row,cols,size)
+}
+
+// Caller has checked every serial type and its exact payload width.
+fn compactCell(mut data:std.bytes.Bytes,slot:AppendSlot,row:Row,cols:Vec<Column>,size:u64) -> bool {
+    let header=cols.len()+1
+    let id=row.id.to_u64()
+    let n=if id<128 {1u64} else if id<16384 {2u64} else {var_size(id)}
+    if size>127 || size+n+11+slot.count*2>slot.top {return false}
+    let top=slot.top-(size+n+1)
+    let cell=slot.start+top
+    let base=cell+1+n
+    if n==1 {
+        data.put_u16_be(cell,((size<<8)|id).to_u16())
+        data.set(base,header.to_u8())
+    } else if n==2 {
+        data.put_u32_be(cell,((size<<24)|8388608|((id>>7)<<16)|((id&127)<<8)|header).to_u32())
+    } else {
+        data.set(cell,size.to_u8())
+        putSizedVar(mut data,cell+1,id,n)
+        data.set(base,header.to_u8())
+    }
+    let dest=base+header
+    for i in 0..cols.len() {
+        let v=row.cells[i]
+        let tag:u64=0
+        if !cols[i].pk && v.kind==1 {
+            tag=integer_tag(v.num)
+            if tag==1 {data.set(dest,v.num.to_u8());dest+=1}
+            else if tag==2 {data.put_u16_be(dest,v.num.to_u16());dest+=2}
+            else if tag<7 {
+                let width=serial_width(tag)
+                for k in 0..width {data.set(dest+k,(v.num.to_u64() >> ((width-1-k)*8)).to_u8())}
+                dest+=width
+            }
+        } else if v.kind==3 {
+            tag=13+2*v.text.len()
+            data.copy_from_str(dest,v.text,0,v.text.len())
+            dest+=v.text.len()
+        }
+        data.set(base+1+i,tag.to_u8())
+    }
+    data.put_u16_be(slot.start+8+slot.count*2,top.to_u16())
+    data.put_u32_be(slot.start+3,(((slot.count+1)<<16)|top).to_u32())
+    true
+}
+
+fn appendPacked(mut eng:Engine,ti:u64,slot:AppendSlot,row:Row,secure:i64,width:u64) -> bool {
+    let cell=std.bytes.Bytes.new()
+    let extra=std.bytes.Bytes.new()
+    let problem=pack_record(eng.db.encoding,width,row,eng.db.tables[ti].cols,mut cell,mut extra,[])
+    if !problem.is_empty() || !extra.is_empty() || cell.len()+10>width {return false}
+    let placed=false
+    if slot.fragmented {
+        let fit=appendWithHoles(mut eng.data,width,slot,row.id,cell) ?? .None
+        placed=fit ?? {return false}
+    }
+    if !placed {
+        let at=slot.start
+        let top=slot.top
+        let count=slot.count
+        if cell.len()+10+count*2>top {
+            let root=eng.db.tables[ti].root
+            if !splitAppend(mut eng,root,slot,secure) {return false}
+            at=eng.data.len()-width
+            top=width
+            count=0
+        }
+        // All fallible checks are complete. No free blocks are consumed here.
+        // The existing BEGIN and SAVEPOINT snapshots still own their old images.
+        top-=cell.len()
+        eng.data.copy_from_slice(at+top,cell,0,cell.len())
+        eng.data.put_u16_be(at+8+count*2,top.to_u16())
+        eng.data.put_u16_be(at+3,(count+1).to_u16())
+        eng.data.put_u16_be(at+5,top.to_u16())
+    }
+    true
+}
+
+// A validated compact cell always fits an empty leaf, even at the
+// minimum page size. Reserve the next leaf before emitting its bytes.
+fn compactSplit(mut eng:Engine,ti:u64,slot:AppendSlot,row:Row,size:u64,secure:i64) -> bool {
+    let root=eng.db.tables[ti].root
+    if size==0 || size>127 || slot.fragmented || !splitAppend(mut eng,root,slot,secure) {return false}
+    let width=eng.db.pageSize
+    let next=AppendSlot {start:eng.data.len()-width,count:0,top:width,high:0,fragmented:false}
+    compactCell(mut eng.data,next,row,eng.db.tables[ti].cols,size)
+}
+
+// Commit only after the row and its page slot have passed validation.
+fn storeAppend(mut eng:Engine,ti:u64,slot:AppendSlot,move row:Row,secure:i64) -> bool {
+    let width=eng.db.pageSize
+    if slot.count!=0 && row.id<=slot.high {return false}
+    let size=compactSize(slot,row,eng.db.tables[ti].cols,eng.db.encoding)
+    if size!=0 {
+        if !compactCell(mut eng.data,slot,row,eng.db.tables[ti].cols,size) && !compactSplit(mut eng,ti,slot,row,size,secure) {return false}
+    } else if !appendPacked(mut eng,ti,slot,row,secure,width) {return false}
+    publishAppend(mut eng,ti,move row,secure)
+    true
+}
+fn publishAppend(mut eng:Engine,ti:u64,move row:Row,secure:i64) {
+    eng.db.tables[ti].rows.push(row)
+    if !eng.tx || !eng.dirty {eng.db.changes=(eng.db.changes+1)%4294967296}
+    eng.db.memoryJournal=eng.memoryOnly
+    eng.db.clearMode=secure
+    if !eng.memoryOnly {
+        eng.data.put_u32_be(24,eng.db.changes.to_u32())
+        eng.data.put_u32_be(92,eng.db.changes.to_u32())
+        eng.data.put_u32_be(96,FORMAT_VERSION)
+    }
+}
+
+// Publish counters only after every page and row mutation succeeded.
+fn finishAppend(mut eng:Engine) {
+    if eng.tx {eng.dirty=true} else {eng.saved=true;eng.state.settings.deferFk=false}
+    eng.priorCheckpoint=0
+    eng.state.changes=1
+    eng.state.total+=1
+}

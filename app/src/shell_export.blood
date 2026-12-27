@@ -1,0 +1,191 @@
+namespace bloodlite
+
+// Shell-only regular-file side effects. Keep the work list outside the
+// SQL journal. A rollback undoes database changes, not completed exports.
+// Only run OS operations once input files and mount requests have settled.
+struct ShellExport {
+    name:str, key:str, bytes:Vec<u8>, mode:u32, mtime:i64
+    failed:bool=false
+}
+struct ExportLog {
+    writes:Vec<ShellExport> = []
+    committed:u64=0, next:u64=0, start:u64=0, bytes:u64=0
+    direct:bool=false, explain:bool=false, changed:bool=false
+}
+
+fn writeFileToken(t:Token) -> bool {
+    t.key=="WRITEFILE" || (t.tag==3 && same(t.value,"writefile"))
+}
+
+// Only direct reads can initiate an export. The ordinary binders handle
+// schema restrictions. A planner, nested query, trigger or reentrant
+// evaluator must not schedule an external effect on a discarded branch.
+fn beginShellExports(c:Cursor,s:Session) {
+    let _=std.hot.try_with_box_mut<ShellServices,bool>(s.hostSource,|mut service|{
+        service.log.start=service.log.next
+        service.log.explain=peek(c)=="EXPLAIN"
+        service.log.direct=false
+        if peek(c)!="SELECT" && peek(c)!="WITH" && peek(c)!="VALUES" {return false}
+        let calls=false
+        let selects:u64=0
+        for k in 0..c.ts.len() {
+            if c.ts[k].key=="SELECT" {selects+=1}
+            if writeFileToken(c.ts[k]) && k+1<c.ts.len() && c.ts[k+1].key=="(" {calls=true}
+        }
+        service.log.direct=calls && selects<=1
+        true
+    })
+}
+fn cancelShellExports(s:Session) {
+    let _=std.hot.try_with_box_mut<ShellServices,bool>(s.hostSource,|mut service|{
+        if service.log.start<service.log.committed && service.log.next>service.log.start {
+            service.log.changed=true
+            return false
+        }
+        while service.log.next>service.log.start {
+            let item=service.log.writes.pop() ?? {return false}
+            service.log.bytes-=item.bytes.len()
+            service.log.next-=1
+        }
+        true
+    })
+}
+
+fn shellOverlay(log:ExportLog,key:str) -> Option<Value> {
+    if log.next==0 {return .None}
+    let input=if key.starts_with("2E2F") {key[4..key.len()].clone()} else {key.clone()}
+    let i=log.next
+    while i!=0 {
+        i-=1
+        let entry=log.writes[i]
+        if !entry.failed && entry.key==input {return .Some(Value.from_blob(entry.bytes))}
+    }
+    .None
+}
+
+fn recordExport(mut log:ExportLog,name:str,data:[u8],mode:u32,mtime:i64) -> i64 {
+    if log.explain {return -1}
+    if !log.direct {return -2}
+    let pos=log.next
+    if pos<log.committed {
+        let saved=log.writes[pos]
+        if saved.name!=name || saved.mode!=mode || saved.mtime!=mtime || !std.bytes.eq(saved.bytes,data) {
+            log.changed=true
+            return -2
+        }
+        log.next+=1
+        if saved.failed {return -1}
+    } else {
+        if pos>=4096 || data.len()>10000000 || data.len()>67108864-log.bytes {return -3}
+        let key=std.enc.hex_str_in(std.bytes.of_str(name),.Upper)
+        let bytes=Vec.with_capacity<u8>(data.len())
+        for b in data {bytes.push(b)}
+        log.writes.push(ShellExport {name:name.clone(),key,bytes,mode,mtime})
+        log.bytes+=data.len()
+        log.next+=1
+    }
+    data.len().to_i64()
+}
+
+fn shellWriteFile(args:Vec<Value>,s:Session) -> Value fails {Problem} {
+    if s.inTrigger {fail Problem {message:"unsafe use of writefile()"}}
+    if s.describe {return Value {}}
+    if s.hostSource==0 || s.hostSource==std.u64.MAX {fail Problem {message:"no such function: writefile"}}
+    if s.evalSnapshot || s.digestCalls!=0 {fail Problem {message:"unsafe use of writefile()"}}
+    if args.len()<2 || args.len()>4 {fail Problem {message:"wrong number of arguments to function writefile()",runtime:true}}
+    if args[0].kind==0 {return Value {}}
+    let raw=valueBytes(args[0])
+    let original=std.text.from_utf8_slice(raw[0..rawEnd(raw)]) ?? {return Value {}}
+    let name=if original.starts_with("./") {original[2..original.len()].clone()} else {original.clone()}
+    let data=if args[1].kind==0 {[]} else {valueBytes(args[1])}
+    let mode=if args.len()>=3 {integerValue(args[2]).to_u32()} else {0u32}
+    let mtime=if args.len()>=4 {integerValue(args[3])} else {-1i64}
+    let n=std.hot.try_with_box_mut<ShellServices,i64>(s.hostSource,|mut service|{
+        recordExport(mut service.log,name,data,mode,mtime)
+    }) ?? (-2i64)
+    if n== -2 {fail Problem {message:"unsafe use of writefile()"}}
+    if n== -3 {fail Problem {message:"string or blob too big",code:18,runtime:true}}
+    if n<0 {
+        if args.len()>2 {fail Problem {message:"failed to write file: $original",runtime:true}}
+        return Value {}
+    }
+    intv(n)
+}
+
+fn exportConflicts(full:str,db:str) -> bool {
+    if db.is_empty() {return false}
+    let base=std.path.normalize(db)
+    same(full,base) || same(full,"$base-journal") || same(full,"$base-wal") || same(full,"$base-shm")
+}
+fn allowedExport(w:ShellExport,eng:Engine) -> bool needs {std.sys.Fs} {
+    let name=w.name
+    if name=="" || name=="." || name==".." || name.contains("/") || name.contains("\\") || name.contains(":") {return false}
+    if (w.mode&61440u32)!=0 && (w.mode&61440u32)!=32768u32 {return false}
+    if w.mtime>9223372036 {return false}
+    if std.os.target() is .Windows {
+        if name.ends_with(" ") || name.ends_with(".") {return false}
+        let stem=upper(name)
+        let stop:u64=0
+        while stop<stem.len() && stem.byte(stop)!=46 && stem.byte(stop)!=32 {stop+=1}
+        let leaf=stem[0..stop].clone()
+        if leaf=="CON" || leaf=="AUX" || leaf=="NUL" || leaf=="PRN" || leaf=="CONIN$" || leaf=="CONOUT$" ||
+           (leaf.len()==4 && (leaf.starts_with("COM") || leaf.starts_with("LPT"))) {return false}
+    }
+    let wd=std.path.resolve(".") ?? {return false}
+    let full=std.path.join(wd,name)
+    if exportConflicts(full,eng.mainPath) || exportConflicts(name,eng.displayPath) {return false}
+    for m in eng.mounts {if exportConflicts(full,m.full) || exportConflicts(name,m.path) {return false}}
+    true
+}
+
+fn fillShellFile(fd:std.os.Fd,w:ShellExport) -> bool needs {std.sys.Fs} {
+    let st=std.sys.Fs.stat_fd(fd) ?? {return false}
+    if !(st.kind is .File) || st.nlink!=1 {return false}
+    std.sys.Fs.truncate(fd,0) ?? {return false}
+    std.sys.Fs.write_all(fd,w.bytes) ?? {return false}
+    if w.mode!=0 {std.sys.set_file_mode(fd,w.mode&511u32) ?? {return false}}
+    if w.mtime>=0 {
+        let t=std.time.Timestamp {ns:w.mtime*1000000000}
+        std.sys.Fs.set_times_fd(fd,.Omit,.At {value:t}) ?? {return false}
+    }
+    true
+}
+fn writeShellFile(w:ShellExport,eng:Engine) -> bool needs {std.sys.Fs} {
+    if !allowedExport(w,eng) {return false}
+    let path=std.path.OsPath.from_str(w.name)
+    let create=try {let prior=std.sys.Fs.stat_os(path)?
+        if !(prior.kind is .File) || prior.nlink!=1 {return false}
+        false
+    } catch {_=>true}
+    let how=if create {std.sys.OpenHow.CreateNew} else {std.sys.OpenHow.ReadWriteNoFollow}
+    let mode=if w.mode==0 {438u32} else {w.mode&511u32}
+    let fd=std.sys.Fs.open_mode_os(path,how,mode) ?? {return false}
+    let ok=fillShellFile(fd,w)
+    std.sys.Fs.close(move fd) ?? {return false}
+    ok
+}
+
+// Verify every recorded operation when a failure changes SQL control flow.
+// Only the unissued suffix is discarded. Never repeat a completed operation.
+fn publishShellExports(mut log:ExportLog,eng:Engine) -> bool needs {std.sys.Fs} {
+    while log.committed<log.next {
+        let i=log.committed
+        let ok=writeShellFile(log.writes[i],eng)
+        log.committed+=1
+        if !ok {
+            log.writes[i].failed=true
+            return false
+        }
+    }
+    true
+}
+fn rewindShellExports(mut log:ExportLog) {
+    while log.writes.len()>log.committed {
+        let item=log.writes.pop() ?? {return}
+        log.bytes-=item.bytes.len()
+    }
+    log.next=0
+    log.start=0
+    log.direct=false
+    log.explain=false
+}

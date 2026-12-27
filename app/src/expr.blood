@@ -1,0 +1,603 @@
+namespace bloodlite
+
+// Column references are resolved once, before scanning any rows.
+struct Expr {
+    op:str="", val:Value=Value {}, index:u64=0, args:Vec<Expr> = [], label:str="", decl:str=""
+    filter:Vec<Expr> = [], order:Vec<Expr> = [], orderFlags:Vec<i64> = [], distinct:bool=false, collate:str="", explicitCollate:bool=false, boolean:bool=false
+}
+@derive(Copy)
+pub struct Session { hostSource:u64=0, expirySource:u64=0, statementSource:u64=0, randomSource:u64=0, schemaSource:u64=0, promptSource:u64=0, describe:bool=false, inTrigger:bool=false, digestCalls:u8=0, evalDepth:u8=0, evalHost:u64=0, evalSnapshot:bool=false, settings:Settings=Settings {}, queryOnly:bool=false, changes:i64=0, last:i64=0, fk:bool=false, total:i64=0, nowMs:i64=0, encoding:u64=1 }
+
+fn precedence(k:str) -> i64 {
+    if k=="OR" { return 1 }
+    if k=="AND" { return 2 }
+    if k=="=" || k=="==" || k=="!=" || k=="<>" || k=="IS" || k=="ISNULL" || k=="NOTNULL" || k=="IN" || k=="LIKE" || k=="GLOB" || k=="REGEXP" || k=="MATCH" || k=="BETWEEN" || k=="NOT" { return 4 }
+    if k=="<" || k=="<=" || k==">" || k==">=" { return 5 }
+    if k=="&" || k=="|" || k=="<<" || k==">>" { return 6 }
+    if k=="+" || k=="-" { return 7 }
+    if k=="*" || k=="/" || k=="%" { return 8 }
+    if k=="||" || k=="->" || k=="->>" { return 9 }
+    if k=="COLLATE" { return 10 }
+    0
+}
+fn aggregation(op:str) -> bool {
+    op=="SHA3_AGG" || op=="DECIMAL_SUM" || op=="COUNT" || op=="SUM" || op=="MIN" || op=="MAX" || op=="AVG" || op=="TOTAL" || op=="GROUP_CONCAT" || op=="STRING_AGG" || op=="JSON_GROUP_ARRAY" || op=="JSON_GROUP_OBJECT" || op=="JSONB_GROUP_ARRAY" || op=="JSONB_GROUP_OBJECT"
+}
+fn callArity(k:str,n:str,argc:u64,pos:i64) -> bool fails {Problem} {
+    if k=="COUNT" {argc<=1} else if k=="GROUP_CONCAT" || k=="SHA3_AGG" {argc==1 || argc==2}
+            else if k=="STRING_AGG" || k=="JSON_GROUP_OBJECT" || k=="JSONB_GROUP_OBJECT" {argc==2}
+            else if k=="MIN" || k=="MAX" {argc>=1}
+            else if aggregation(k) {argc==1}
+            else {scalarArity(k,n,argc,pos)?}
+}
+fn colExpr(t:Table,idx:u64) -> Expr {
+    Expr {op:"COL",index:idx,label:t.cols[idx].name.clone(),decl:t.cols[idx].decl.clone(),collate:t.cols[idx].collate.clone()}
+}
+fn bindCol(t:Table,scope:str,name:str,pos:i64) -> Expr fails { Problem } {
+    let full=if scope!="" {"$scope.$name"} else {name.clone()}
+    let row= same(name,"ROWID") || same(name,"_ROWID_") || same(name,"OID")
+    let idx=t.cols.len()
+    let found=false
+    for j in 0..t.cols.len() {
+        let col=t.cols[j]
+        let rightScope=scope=="" || same(scope,col.qualifier) || (col.qualifier=="" && same(scope,t.name))
+        if rightScope && (!col.hidden || scope!="") {
+            found=true
+            if same(col.name,name) || (row && col.hidden && same(col.name,"rowid")) {
+                if idx<t.cols.len() {
+                    if col.hidden { continue }
+                    fail Problem {message:"ambiguous column name: $full",pos}
+                }
+                idx=j
+            }
+        }
+    }
+    if idx<t.cols.len() { return colExpr(t,idx) }
+    if row && scope=="" && t.name=="" {
+        let count:u64=0
+        for col in t.cols {if col.hidden && same(col.name,"rowid") {count=count+1}}
+        if count>1 {fail Problem {message:"ambiguous column name: $full",pos}}
+    }
+    if row && t.name!="" && !t.without && found {
+        let e=Expr {op:"ROWID",label:"rowid",decl:"INTEGER"}
+        for col in t.cols { if col.pk { e.label=col.name.clone() } }
+        return e
+    }
+    fail Problem {message:"no such column: $full",pos}
+}
+
+fn parseCall(mut c:Cursor,t:Table,depth:u64,n:str,pos:i64) -> Expr fails { Problem } {
+    let k=upper(n)
+    let e=Expr {op:k.clone()}
+    if k=="RAISE" {
+        if peek(c)=="REPLACE" {fail syntax(c)}
+        let action=readPolicy(mut c)?
+        e.val=txt(action)
+        if action!="IGNORE" {
+            need(mut c,",")?
+            e.args.push(parseExpr(mut c,t,1,depth+1)?)
+        }
+        need(mut c,")")?
+        return e
+    }
+    if k=="CAST" {
+        e.args.push(parseExpr(mut c,t,1,depth+1)?)
+        need(mut c,"AS")?
+        let start=c.ts[c.at].start
+        loop (i:u64=0) {
+            if c.ts[c.at].tag!=1 && c.ts[c.at].tag!=3 {break}
+            c.at=c.at+1
+            continue(i+1)
+        }
+        if eat(mut c,"(") {
+            loop (i:u64=0) {
+                if !eat(mut c,"-") {let _=eat(mut c,"+")}
+                if c.ts[c.at].tag!=4 {fail syntax(c)}
+                c.at=c.at+1
+                if i==1 || !eat(mut c,",") {break}
+                continue(i+1)
+            }
+            need(mut c,")")?
+        }
+        if c.ts[c.at-1].end>start {e.decl=c.sql[start..c.ts[c.at-1].end].clone()}
+        need(mut c,")")?
+        e.collate=e.args[0].collate.clone()
+        return e
+    }
+    if !eat(mut c,"*") && peek(c)!=")" {
+        e.distinct=eat(mut c,"DISTINCT")
+        if !e.distinct {let _=eat(mut c,"ALL")}
+        loop (a:u64=0) {
+            e.args.push(parseExpr(mut c,t,1,depth+1)?)
+            if !eat(mut c,",") { break }; continue(a+1)
+        }
+    }
+    if aggregation(k) && eat(mut c,"ORDER") {
+        need(mut c,"BY")?
+        loop (i:u64=0) {
+            let orderTerm=parseExpr(mut c,t,1,depth+1)?
+            let _=resolvedCollation(orderTerm.collate)?
+            e.order.push(orderTerm)
+            let flags:i64=0
+            if eat(mut c,"DESC") {flags=1} else {let _=eat(mut c,"ASC")}
+            if eat(mut c,"NULLS") {
+                if eat(mut c,"FIRST") {flags=flags+2} else {need(mut c,"LAST")?;flags=flags+4}
+            }
+            e.orderFlags.push(flags)
+            if !eat(mut c,",") {break}
+            continue(i+1)
+        }
+    }
+    need(mut c,")")?
+    let argc=e.args.len()
+    if !c.syntaxOnly {
+        let ok=callArity(k,n,argc,pos)?
+        if !ok { fail Problem {message:"wrong number of arguments to function $n()",pos} }
+        if (e.distinct && aggregation(k)) || k=="MIN" || k=="MAX" || k=="NULLIF" {
+            for arg in e.args {
+                if arg.collate!="" {let _=resolvedCollation(arg.collate)?;break}
+            }
+        }
+        if k=="LIKELIHOOD" {
+            let p=e.args[1]
+            if p.op!="" || p.val.kind!=2 || p.val.real<0.0 || p.val.real>1.0 {
+                fail Problem {message:"second argument to likelihood() must be a constant between 0.0 and 1.0",pos}
+            }
+        }
+        if e.distinct && aggregation(k) && argc!=1 {fail Problem {message:"DISTINCT aggregates must have exactly one argument"}}
+        if (k=="MIN" || k=="MAX") && argc>1 {e.op="SCALAR_$k"}
+    }
+    if peek(c)=="FILTER" && c.ts[c.at+1].key=="(" {
+        c.at=c.at+2
+        need(mut c,"WHERE")?
+        e.filter.push(parseExpr(mut c,t,1,depth+1)?)
+        need(mut c,")")?
+        if !c.syntaxOnly && !aggregation(e.op) {
+            fail Problem {message:"FILTER may not be used with non-aggregate $n()",pos}
+        }
+    }
+    e
+}
+fn parseExpr(mut c:Cursor,t:Table,level:i64,depth:u64) -> Expr fails { Problem } {
+    if depth>100 { fail Problem {message:"Expression tree is too large (maximum depth 1000)"} }
+    let off=c.ts[c.at].start
+    let token=c.ts[c.at].clone()
+    let k=token.key.clone()
+    let e=Expr {}
+    if k=="SELECT" || k=="FROM" || k=="WHERE" || k=="THEN" || k=="WHEN" || k=="ELSE" || k=="AND" || k=="OR" || k=="AS" || k=="LIMIT" || k=="UNION" || k=="GROUP" || k=="ORDER" || k=="HAVING" {fail syntax(c)}
+    if eat(mut c,"(") {
+        e=parseExpr(mut c,t,1,depth+1)?
+        if eat(mut c,",") {
+            let terms:Vec<Expr> = []
+            terms.push(e)
+            loop (i:u64=0) {
+                terms.push(parseExpr(mut c,t,1,depth+1)?)
+                if !eat(mut c,",") {break}
+                continue(i+1)
+            }
+            e=Expr {op:"ROW_VALUE",args:terms}
+        }
+        need(mut c,")")?
+    } else if eat(mut c,"CASE") {
+        e.op="CASE"
+        if peek(c)!="WHEN" {
+            e.op="BASECASE"
+            e.args.push(parseExpr(mut c,t,1,depth+1)?)
+        }
+        need(mut c,"WHEN")?
+        loop (i:u64=0) {
+            e.args.push(parseExpr(mut c,t,1,depth+1)?)
+            need(mut c,"THEN")?
+            e.args.push(parseExpr(mut c,t,1,depth+1)?)
+            if !eat(mut c,"WHEN") { break }; continue(i+1)
+        }
+        if eat(mut c,"ELSE") {e.args.push(parseExpr(mut c,t,1,depth+1)?)}
+        need(mut c,"END")?
+    } else if k=="NOT" || k=="~" || ((k=="-" || k=="+") && c.ts[c.at+1].tag!=4) {
+        c.at=c.at+1
+        e.op="UNARY$k"
+        let bind:i64=if k=="NOT" {3} else {11}
+        e.args.push(parseExpr(mut c,t,bind,depth+1)?)
+        if k=="+" {e.collate=e.args[0].collate.clone()}
+    } else if k=="CURRENT_DATE" || k=="CURRENT_TIME" || k=="CURRENT_TIMESTAMP" {
+        e.op=k.clone()
+        c.at=c.at+1
+    } else if token.tag==11 && k=="#SUBQUERY" {
+        c.at+=1
+        e.op="#SUBQUERY"
+        e.index=token.bound.num.to_u64()
+        e.decl=token.value.clone()
+    } else if token.tag==10 && k=="#SCALAR" {
+        c.at+=1
+        need(mut c,"(")?
+        e.op="#SCALAR"
+        e.index=token.bound.num.to_u64()
+        e.args.push(parseExpr(mut c,t,1,depth+1)?)
+        need(mut c,")")?
+        e.decl=e.args[0].decl.clone()
+        e.collate=e.args[0].collate.clone()
+    } else if token.tag==6 {
+        e.val=token.bound.clone()
+        if token.value.starts_with("?") && token.value.len()>1 {
+            let param=std.num.parse_u64(token.value[1..token.value.len()]) ?? 0
+            if param==0 || param>32766 {fail Problem {message:"variable number must be between ?1 and ?32766"}}
+        }
+        c.at=c.at+1
+    } else if (token.tag==1 || token.tag==3) && k!="NULL" && ((k!="TRUE" && k!="FALSE") || colIndex(t,k)<t.cols.len()) && !(k=="X" && c.ts[c.at+1].tag==2 && c.ts[c.at+1].start==token.end) {
+        let n=ident(mut c)?
+        if eat(mut c,"(") {
+            e=parseCall(mut c,t,depth,n,off.to_i64())?
+        } else {
+            let scope=""
+            if eat(mut c,".") {scope=n; n=ident(mut c)?}
+            if eat(mut c,".") {scope=n; n=ident(mut c)?}
+            if c.syntaxOnly {e=Expr {label:n}}
+            else {
+                e=try {bindCol(t,scope,n,off.to_i64())?} catch {
+                    problem=>{
+                        if token.tag!=3 || scope!="" || ch(c.sql,off)!=34 || !problem.message.starts_with("no such column:") {fail problem}
+                        Expr {val:txt(n)}
+                    }
+                }
+            }
+        }
+    } else { e.boolean=k=="TRUE" || k=="FALSE"; e.val=literal(mut c)? }
+    loop (i:u64=0) {
+        let p=precedence(peek(c))
+        if p<level { break }
+        if i>=999 { fail Problem {message:"Expression tree is too large (maximum depth 1000)"} }
+        if peek(c)=="NOT" {
+            let next=c.ts[c.at+1].key
+            if next!="NULL" && next!="GLOB" && next!="REGEXP" && next!="MATCH" && next!="LIKE" && next!="IN" && next!="BETWEEN" {break}
+        }
+        let neg=eat(mut c,"NOT")
+        let op=peek(c).to_owned()
+        c.at=c.at+1
+        if op=="COLLATE" {
+            let n=ident(mut c)?
+            let coll=upper(n)
+            e.collate=if coll=="NOCASE" || coll=="BINARY" || coll=="RTRIM" || coll=="DECIMAL" || coll=="UINT" {coll.clone()} else {n.clone()}
+            e.explicitCollate=true
+            e.label=""
+            continue(i+1)
+        }
+        if op=="IS" {
+            let inverse=eat(mut c,"NOT")
+            if eat(mut c,"DISTINCT") { need(mut c,"FROM")?; inverse=!inverse }
+            if inverse {op="IS NOT"}
+        }
+        let args:Vec<Expr> = []
+        args.push(e)
+        if op=="ISNULL" || op=="NOTNULL" || op=="NULL" {
+            if op=="NULL" {op="ISNULL"}
+        } else if op=="IN" {
+            need(mut c,"(")?
+            if !eat(mut c,")") {
+                loop (a:u64=0) {
+                    args.push(parseExpr(mut c,t,1,depth+1)?)
+                    if !eat(mut c,",") { break }; continue(a+1)
+                }
+                need(mut c,")")?
+            }
+        } else {
+            args.push(parseExpr(mut c,t,p+1,depth+1)?)
+            if op=="BETWEEN" {
+                need(mut c,"AND")?
+                args.push(parseExpr(mut c,t,p+1,depth+1)?)
+            } else if op=="LIKE" && eat(mut c,"ESCAPE") {
+                args.push(parseExpr(mut c,t,6,depth+1)?)
+            }
+        }
+        if op=="LIKE" || op=="GLOB" || op=="REGEXP" {
+            let reverse:Vec<Expr> = []
+            reverse.push(args[1].clone())
+            reverse.push(args[0].clone())
+            if args.len()==3 {reverse.push(args[2].clone())}
+            args=reverse
+        }
+        if (p==4 || p==5) && args.len()>=2 && op!="LIKE" && op!="GLOB" && op!="REGEXP" && op!="MATCH" {
+            let isNull=(op=="IS" || op=="IS NOT") && args[1].op=="" && args[1].val.kind==0
+            if !isNull {
+                if args[0].explicitCollate {let _=resolvedCollation(args[0].collate)?}
+                else if op!="IN" {
+                    for arg in args {if arg.explicitCollate {let _=resolvedCollation(arg.collate)?}}
+                }
+            }
+        }
+        e=Expr {op,args}
+        if neg {
+            let one:Vec<Expr> = []
+            one.push(e)
+            e=Expr {op:"UNARYNOT",args:one}
+        }
+        continue(i+1)
+    }
+    if e.label=="" { e.label=c.sql[off..c.ts[c.at-1].end].clone() }
+    e
+}
+
+fn sqlAnd(a:Value,b:Value) -> Value {
+    if (a.kind!=0 && !truth(a)) || (b.kind!=0 && !truth(b)) { return intv(0) }
+    if a.kind==0 || b.kind==0 { return Value {} }
+    intv(1)
+}
+fn arithmetic(op:str,a:Value,b:Value) -> Value fails { Problem } {
+    let x=sqlNumeric(a)
+    let y=sqlNumeric(b)
+    if op=="&" || op=="|" || op=="<<" || op==">>" || op=="%" {
+        let u=integerValue(a)
+        let v=integerValue(b)
+        if op=="&" {return intv(u & v)}
+        if op=="|" {return intv(u | v)}
+        if op=="%" {
+            if v==0 { return Value {} }
+            let rem=if v== -1 {0i64} else {u%v}
+            if x.kind==1 && y.kind==1 { return intv(rem) }
+            return realv(rem.to_f64())
+        }
+        let left=(op=="<<")==(v>=0)
+        if v>=64 || v<= -64 {return intv(if !left && u<0 {-1} else {0})}
+        let shift=if v<0 {-v} else {v}
+        if left {return intv(u<<shift)}
+        return intv(u>>shift)
+    }
+    if op=="/" && number(y)==0.0 { return Value {} }
+    if x.kind==1 && y.kind==1 {
+        let u=x.num
+        let v=y.num
+        if op=="+" && !((v>0 && u>std.i64.MAX-v)||(v<0 && u<std.i64.MIN-v)) { return intv(u+v) }
+        if op=="-" && !((v<0 && u>std.i64.MAX+v)||(v>0 && u<std.i64.MIN+v)) { return intv(u-v) }
+        if op=="*" { return try { intv(u.checked_mul(v)?) } catch { _=>realv(number(x)*number(y)) } }
+        if op=="/" && !(u==std.i64.MIN && v== -1) { return intv(u/v) }
+    }
+    if op=="+" { return realv(number(x)+number(y)) }
+    if op=="-" { return realv(number(x)-number(y)) }
+    if op=="*" { return realv(number(x)*number(y)) }
+    if op=="/" { return realv(number(x)/number(y)) }
+    fail Problem {message:"unsupported expression"}
+}
+fn evalExpr(e:Expr,r:Row,session:Session) -> Value fails { Problem } {
+    let op=e.op
+    if op=="" { return e.val.clone() }
+    if op=="RAISE" {
+        if !session.inTrigger {fail Problem {message:"RAISE() may only be used within a trigger-program"}}
+        let action=e.val.text
+        if action=="IGNORE" {fail Problem {message:"",runtime:true,skipped:true}}
+        let msg=plain(evalExpr(e.args[0],r,session)?)
+        fail Problem {message:msg,code:1811,runtime:true,keep:action=="FAIL",rollback:action=="ROLLBACK"}
+    }
+    if op=="MATCH" {fail Problem {message:"unable to use function MATCH in the requested context",runtime:true}}
+    if op=="AND" || op=="OR" {
+        for arg in e.args {
+            if arg.op=="" && arg.val.kind==1 && (arg.val.num!=0)==(op=="OR") {return flag(op=="OR")}
+        }
+    }
+    if op=="ROW_VALUE" {fail Problem {message:"row value misused"}}
+    if op=="COL" {
+        if e.index>=r.cells.len() {return Value {}}
+        return r.cells[e.index].clone()
+    }
+    if op=="ROWID" { return intv(r.id) }
+    if dateFunction(op) {
+        let dates:Vec<Value> = []
+        for arg in e.args {dates.push(evalExpr(arg,r,session)?)}
+        return dateCall(op,dates,session.nowMs)
+    }
+    if op=="EXPIRE" {
+        if session.inTrigger && !session.settings.trusted {fail Problem {message:"unsafe use of expire()"}}
+        let value=evalExpr(e.args[0],r,session)?
+        let slot=if e.args.len()==1 {0xffffffffu64} else {integerValue(evalExpr(e.args[1],r,session)?).to_u64() & 0xffffffff}
+        markExpired(session,slot)
+        return value
+    }
+    if op=="WRITEFILE" && std.os.target_os()!=3u8 {
+        let args:Vec<Value> = []
+        for term in e.args {args.push(evalExpr(term,r,session)?)}
+        return shellWriteFile(args,session)?
+    }
+    if (op=="USLEEP" || op=="REALPATH" || op=="SHELL_TEMP_FILENAME" || op=="READFILE" || op=="DISKUSED") && std.os.target_os()!=3u8 {
+        return hostScalar(op,evalExpr(e.args[0],r,session)?,session)?
+    }
+    if op=="SHELL_PUTSNL" {
+        if session.inTrigger && !session.settings.trusted {fail Problem {message:"unsafe use of shell_putsnl()"}}
+        let v=evalExpr(e.args[0],r,session)?
+        return shellPrintValue(v,session)?
+    }
+    if op=="SHELL_PROMPT_TEST" {
+        if session.inTrigger && !session.settings.trusted {fail Problem {message:"unsafe use of shell_prompt_test()"}}
+        let args:Vec<Value> = []
+        for term in e.args {args.push(evalExpr(term,r,session)?)}
+        return promptTest(args,session.promptSource)?
+    }
+    if op=="TRYEVAL" {
+        if session.inTrigger && !session.settings.trusted {fail Problem {message:"unsafe use of tryeval()"}}
+        let input=Value {}
+        for j in 0..e.args.len() {
+            let v=evalExpr(e.args[j],r,session)?
+            if j==0 {input=v}
+        }
+        return tryEvalQuery(input,session)?
+    }
+    if op=="SHA1_QUERY" || op=="SHA3_QUERY" {
+        let args:Vec<Value> = []
+        for arg in e.args {args.push(evalExpr(arg,r,session)?)}
+        return digestQuery(op,args,session)?
+    }
+    if op=="CAPABLE" || op=="SHELL_MODULE_SCHEMA" {
+        return shellLookup(op,evalExpr(e.args[0],r,session)?,session.schemaSource)
+    }
+    if op=="#SUBQUERY" {return readDeferred(e.index,session)?}
+    if op=="#SCALAR" {return sequenceScalar(e,r,session)?}
+    if op=="STMTRAND" {
+        if session.inTrigger && !session.settings.trusted {fail Problem {message:"unsafe use of stmtrand()"}}
+        let seed=if e.args.is_empty() {0i64} else {integerValue(evalExpr(e.args[0],r,session)?)}
+        return statementRandom(session,seed)?
+    }
+    if op=="RANDOM" {return sqlRandomValue(session.randomSource,0,false)?}
+    if op=="RANDOMBLOB" {
+        let n=integerValue(evalExpr(e.args[0],r,session)?)
+        return sqlRandomValue(session.randomSource,n,true)?
+    }
+    if op=="CHANGES" { return intv(evalCounters(session).changes) }
+    if op=="TOTAL_CHANGES" { return intv(evalCounters(session).total) }
+    if op=="LAST_INSERT_ROWID" { return intv(evalCounters(session).last) }
+    if op=="SQLITE_VERSION" { return txt("3.55.0") }
+    if aggregation(op) { fail Problem {message:"misuse of aggregate function $op()"} }
+    if op=="COALESCE" || op=="IFNULL" {
+        for arg in e.args { let v=evalExpr(arg,r,session)?; if v.kind!=0 { return v } }
+        return Value {}
+    }
+    let n=e.args.len()
+    if n>0 && e.args[0].op=="ROW_VALUE" {return evalTuple(e,r,session)?}
+    if op=="CASE" || op=="BASECASE" || op=="IIF" || op=="IF" {
+        let base=if op=="BASECASE" {evalExpr(e.args[0],r,session)?} else {Value {}}
+        let start:u64=if op=="BASECASE" {1} else {0}
+        loop (i:u64=start) {
+            if i>=n {return Value {}}
+            if i+1==n {return evalExpr(e.args[i],r,session)?}
+            let x=evalExpr(e.args[i],r,session)?
+            let hit=if op=="BASECASE" { base.kind!=0 && x.kind!=0 && comparison(base,x,e.args[0],e.args[i])==0 } else { truth(x) }
+            if hit {return evalExpr(e.args[i+1],r,session)?}
+            continue(i+2)
+        }
+    }
+    if op=="IN" && n==1 { return intv(0) }
+    if n==0 {return scalarCall(e,[])?}
+    let a=evalExpr(e.args[0],r,session)?
+    if op=="CAST" {return castEncoded(a,e.decl,session.encoding)}
+    if op=="ISNULL" || op=="NOTNULL" {return flag((a.kind==0)==(op=="ISNULL"))}
+    if op=="UNARY+" {return a}
+    if op=="UNARY-" || op=="UNARYNOT" || op=="UNARY~" {
+        if a.kind==0 {return Value {}}
+        if op=="UNARYNOT" {return flag(!truth(a))}
+        if op=="UNARY~" {return intv(-1i64 ^ integerValue(a))}
+        return arithmetic("-",intv(0),a)?
+    }
+    if op=="IN" {
+        if a.kind==0 {return Value {}}
+        let nil=false
+        for i in 1..n {
+            let item=evalExpr(e.args[i],r,session)?
+            if item.kind==0 {nil=true}
+            else if comparison(a,item,e.args[0],Expr {})==0 {return intv(1)}
+        }
+        return if nil {Value {}} else {intv(0)}
+    }
+    if op=="BETWEEN" {
+        let low=evalExpr(e.args[1],r,session)?
+        let high=evalExpr(e.args[2],r,session)?
+        if a.kind==0 {return Value {}}
+        let l=if low.kind==0 {Value {}} else {flag(comparison(a,low,e.args[0],e.args[1])>=0)}
+        let h=if high.kind==0 {Value {}} else {flag(comparison(a,high,e.args[0],e.args[2])<=0)}
+        return sqlAnd(l,h)
+    }
+    if precedence(op)==0 && op!="IS NOT" || op=="LIKE" || op=="GLOB" || op=="REGEXP" || op=="->" || op=="->>" {
+        let vals:Vec<Value> = []
+        vals.push(a)
+        for i in 1..n {vals.push(evalExpr(e.args[i],r,session)?)}
+        if op=="LIKE" && session.settings.sensitive {
+            for v in vals { if v.kind==0 {return Value {}} }
+            let esc:u32=0
+            if vals.len()==3 {
+                let pattern=plain(vals[2])
+                if pattern.char_count()!=1 {fail Problem {message:"ESCAPE expression must be a single character",runtime:true}}
+                esc=std.text.scalar_at(pattern,0)
+            }
+            return flag(matchCase(plain(vals[1]),plain(vals[0]),false,esc,true)?)
+        }
+        if session.encoding==2 || session.encoding==3 {return scalarEncoded(e,vals,session.encoding)?}
+        return scalarCall(e,vals)?
+    }
+    let b=evalExpr(e.args[1],r,session)?
+    if op=="IS" || op=="IS NOT" {
+        let eq=if e.args[1].boolean {a.kind!=0 && truth(a)==truth(b)} else {comparison(a,b,e.args[0],e.args[1])==0}
+        return flag(eq==(op=="IS"))
+    }
+    if op=="AND" {return sqlAnd(a,b)}
+    if op=="OR" && (truth(a) || truth(b)) { return intv(1) }
+    if a.kind==0 || b.kind==0 { return Value {} }
+    if op=="OR" { return intv(0) }
+    if op=="||" {
+        if session.encoding!=1 && (a.kind==4 || b.kind==4) {
+            let lhs=castEncoded(a,"TEXT",session.encoding)
+            let rhs=castEncoded(b,"TEXT",session.encoding)
+            return concatSqlValues([lhs,rhs],0,Value {})
+        }
+        if rawText(a) || rawText(b) || a.kind==4 || b.kind==4 {return concatSqlValues([a,b],0,Value {})}
+        let s=plain(a); s.push(plain(b)); return txt(s)
+    }
+    if precedence(op)==4 || precedence(op)==5 {
+        let d=comparison(a,b,e.args[0],e.args[1])
+        if op=="=" || op=="==" { return flag(d==0) }
+        if op=="<>" || op=="!=" { return flag(d!=0) }
+        if op=="<" { return flag(d<0) }
+        if op=="<=" { return flag(d<=0) }
+        if op==">" { return flag(d>0) }
+        return flag(d>=0)
+    }
+    arithmetic(op,a,b)?
+}
+
+// Equality checks every component until a mismatch is proven. Ordered
+// comparisons need only the first unequal component, and NULL stops them.
+fn compareTuples(left:Expr,right:Expr,op:str,r:Row,s:Session) -> Value fails {Problem} {
+    let n=left.args.len()
+    let width=if right.op=="ROW_VALUE" {right.args.len()} else {1u64}
+    if n!=width {
+        if op=="IN" {
+            let term=if width==1 {"term"} else {"terms"}
+            fail Problem {message:"IN(...) element has $width $term - expected $n"}
+        }
+        fail Problem {message:"row value misused"}
+    }
+    let equality=op=="=" || op=="==" || op=="!=" || op=="<>" || op=="IN" || op=="IS" || op=="IS NOT"
+    let positive=op!="!=" && op!="<>" && op!="IS NOT"
+    let unknown=false
+    for i in 0..n {
+        let a=evalExpr(left.args[i],r,s)?
+        let b=evalExpr(right.args[i],r,s)?
+        if (a.kind==0 || b.kind==0) && op!="IS" && op!="IS NOT" {
+            if !equality {return Value {}}
+            unknown=true
+        } else {
+            let d=if op=="IN" {comparison(a,b,left.args[i],Expr {})} else {comparison(a,b,left.args[i],right.args[i])}
+            if d!=0 {
+                if equality {return flag(!positive)}
+                if op=="<" || op=="<=" {return flag(d<0)}
+                return flag(d>0)
+            }
+        }
+    }
+    if unknown {return Value {}}
+    if equality {return flag(positive)}
+    flag(op==">=" || op=="<=")
+}
+fn evalTuple(e:Expr,r:Row,s:Session) -> Value fails {Problem} {
+    let op=e.op
+    let lhs=e.args[0]
+    let n=e.args.len()
+    if op=="BASECASE" {
+        loop (i:u64=1) {
+            if i>=n {return Value {}}
+            if i+1==n {return evalExpr(e.args[i],r,s)?}
+            if truth(compareTuples(lhs,e.args[i],"=",r,s)?) {return evalExpr(e.args[i+1],r,s)?}
+            continue(i+2)
+        }
+    }
+    if op=="IN" {
+        let unknown=false
+        for i in 1..n {
+            let hit=compareTuples(lhs,e.args[i],"IN",r,s)?
+            if truth(hit) {return intv(1)}
+            if hit.kind==0 {unknown=true}
+        }
+        return if unknown {Value {}} else {intv(0)}
+    }
+    if op=="BETWEEN" {
+        return sqlAnd(compareTuples(lhs,e.args[1],">=",r,s)?,compareTuples(lhs,e.args[2],"<=",r,s)?)
+    }
+    if n==2 && (op=="=" || op=="==" || op=="!=" || op=="<>" || op=="IS" || op=="IS NOT" || precedence(op)==5) {
+        return compareTuples(lhs,e.args[1],op,r,s)?
+    }
+    fail Problem {message:"row value misused"}
+}

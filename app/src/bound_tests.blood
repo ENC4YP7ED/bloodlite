@@ -1,0 +1,44 @@
+namespace bloodlite
+
+test "Prepared key reads observe changes, rollback and renames" {
+    let db=Connection.new()
+    db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY,x TEXT)")?
+    let ins=db.prepare("INSERT INTO t VALUES(?1,?2)")?
+    assert ins.compiled.kind==3
+    ins.bind(1,Value.from_int(7))?
+    ins.bind(2,Value.from_text("seven"))?
+    assert !ins.step(mut db)?
+    ins.reset()
+    let get=db.prepare("SELECT x FROM t WHERE id=?1")?
+    assert get.compiled.kind==2
+    get.bind(1,Value.from_int(7))?
+    assert get.step(mut db)?
+    assert get.column(0)?.text=="seven"
+    get.reset()
+    db.exec("BEGIN")?
+    db.exec("UPDATE t SET x='changed'")?
+    assert get.step(mut db)?
+    assert get.column(0)?.text=="changed"
+    get.reset()
+    db.exec("ROLLBACK")?
+    assert get.step(mut db)?
+    assert get.column(0)?.text=="seven"
+    get.reset()
+    db.exec("ALTER TABLE t RENAME COLUMN x TO y")?
+    let rejected=try {let _=get.step(mut db)?;false} catch {_=>true}
+    assert rejected
+}
+test "Repeated parameters and quoted string predicates" {
+    let db=Connection.new()
+    let s=db.prepare("SELECT ?1 AS a, ?1 AS b")?
+    assert s.compiled.kind==1 && s.parameter_count()==1
+    s.bind(1,Value.from_text("again"))?
+    assert s.step(mut db)?
+    assert s.column(0)?.text=="again" && s.column(1)?.text=="again"
+    db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY,x TEXT)")?
+    db.exec("INSERT INTO t VALUES(7,'seven')")?
+    let q=db.prepare("SELECT x FROM t WHERE 'id'=?1")?
+    assert q.compiled.kind==0
+    q.bind(1,Value.from_int(7))?
+    assert !q.step(mut db)?
+}

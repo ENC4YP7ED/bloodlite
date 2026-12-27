@@ -1,0 +1,631 @@
+namespace bloodlite
+
+struct QSort { expr:Expr, projection:u64=std.u64.MAX, desc:bool=false, nulls:i64=0, collate:str="" }
+struct QItem { row:Row, keys:Vec<Value> = [] }
+struct QPlan {
+    terms:Vec<Expr> = []
+    shortNames:bool=true, fullNames:bool=false
+    distinct:bool=false
+    combine:bool=false
+    groupScan:bool=false, indexOrdered:bool=false
+    allowBorrow:bool=false,borrowed:u64=std.u64.MAX
+    index:u64=std.u64.MAX, covering:bool=false, routes:Vec<QStatRoute> = []
+    source:str="", hint:str="", from:u64=0, after:u64=0
+    filters:Expr=Expr {val:Value {kind:1,num:1}}
+    groups:Vec<Expr> = []
+    having:Expr=Expr {val:Value {kind:1,num:1}}
+    sorts:Vec<QSort> = []
+    windows:Vec<QWindow> = []
+    skip:u64=0, limit:u64=std.u64.MAX
+}
+fn qOrder(a:QItem,b:QItem,sorts:Vec<QSort>) -> std.Ordering {
+    for k in 0..sorts.len() {
+        let d=qSortDelta(a.keys[k],b.keys[k],sorts[k])
+        if d!=0 {return d.cmp(0)}
+    }
+    a.row.id.cmp(b.row.id)
+}
+fn qOrderVal(v:Value,seq:str) -> Value {
+    if v.kind==3 && same(seq,"UINT") {return unsignedRunsKey(v)}
+    if v.kind==3 && same(seq,"DECIMAL") {return decimalKey(v)}
+    if v.kind==3 && seq=="NOCASE" { return txt(std.text.ascii_lower_str(v.text)) }
+    if v.kind==3 && seq=="RTRIM" {
+        let stop=loop (j:u64=v.text.len()) { if j==0 || v.text.byte(j-1)!=32 { break j }; continue(j-1) }
+        return txt(v.text[0..stop].clone())
+    }
+    v.clone()
+}
+fn qOrdinal(n:u64) -> str {
+    if n%100<11 || n%100>13 {
+        if n%10==1 {return "${n}st"}
+        if n%10==2 {return "${n}nd"}
+        if n%10==3 {return "${n}rd"}
+    }
+    "${n}th"
+}
+fn qLimitValue(mut c:Cursor,s:Session) -> i64 fails {Problem} {
+    let empty=Table {name:"",sql:"",cols:[],rows:[]}
+    let e=parseExpr(mut c,empty,1,0)?
+    if c.syntaxOnly {return 0}
+    let v=affinity(evalExpr(e,Row {id:0,cells:[]},s)?,"INTEGER")
+    if v.kind!=1 { fail Problem {message:"datatype mismatch",runtime:true} }
+    v.num
+}
+fn qTail(mut c:Cursor,mut plan:QPlan,s:Session) fails {Problem} {
+    if eat(mut c,"LIMIT") {
+        let limit=qLimitValue(mut c,s)?
+        let skip:i64=0
+        if eat(mut c,"OFFSET") { skip=qLimitValue(mut c,s)? }
+        else if eat(mut c,",") { skip=limit; limit=qLimitValue(mut c,s)? }
+        if limit>=0 { plan.limit=limit.to_u64() }
+        if skip>0 { plan.skip=skip.to_u64() }
+    }
+    finish(c)?
+}
+fn qFinish(move items:Vec<QItem>,names:Vec<str>,plan:QPlan) -> ResultSet {
+    let vals=items
+    if !plan.sorts.is_empty() { vals.sort_by {a,b=>qOrder(a,b,plan.sorts)} }
+    let rs=ResultSet {names:names.clone()}
+    for e in plan.terms {rs.declarations.push(e.decl.clone());rs.collations.push(e.collate.clone())}
+    let counter:u64=0
+    for v in move vals {
+        if counter>=plan.skip && rs.rows.len()<plan.limit { rs.rows.push(v.row) }
+        counter=counter+1
+    }
+    rs
+}
+fn qStar(mut plan:QPlan,t:Table,scope:str) fails {Problem} {
+    let n=plan.terms.len()
+    for j in 0..t.cols.len() {
+        let col=t.cols[j]
+        if col.policy=="#argument" {continue}
+        if scope=="" {
+            if col.hidden { continue }
+        } else {
+            if !same(col.qualifier,scope) || (col.hidden && col.name=="rowid") { continue }
+        }
+        let expr=colExpr(t,j)
+        if !plan.shortNames && plan.fullNames && col.qualifier!="" {expr.label="${col.qualifier}.${col.name}"}
+        plan.terms.push(expr)
+    }
+    if n==plan.terms.len() {
+        if scope=="" { fail Problem {message:"no tables specified"} }
+        fail Problem {message:"no such table: $scope"}
+    }
+}
+fn qInnerAggregate(e:Expr,inside:bool) -> str {
+    let agg=aggregation(e.op)
+    if agg && inside {return e.op.clone()}
+    for a in e.args {
+        let n=qInnerAggregate(a,inside || agg)
+        if n!="" {return n}
+    }
+    for a in e.filter {
+        let n=qInnerAggregate(a,true)
+        if n!="" {return n}
+    }
+    ""
+}
+fn qAggError(c:Cursor,start:u64,op:str,misplaced:bool,nested:bool) -> Problem {
+    let prefix=if misplaced {"misuse of aggregate: "} else {"misuse of aggregate function "}
+    for fallback in 0..2 {
+        let lo=if fallback==0 {start} else {0u64}
+        let skip=nested
+        for k in lo..c.at {
+            if c.ts[k+1].key!="(" || !aggregation(c.ts[k].key) {continue}
+            if skip {skip=false;continue}
+            if c.ts[k].key==op {
+                return Problem {message:"$prefix${c.ts[k].value}()",pos:c.ts[k].start.to_i64()}
+            }
+        }
+    }
+    Problem {message:"$prefix${op}()"}
+}
+fn qSelectTerms(mut c:Cursor,t:Table,mut plan:QPlan) fails {Problem} {
+    plan.distinct=eat(mut c,"DISTINCT")
+    if !plan.distinct { let _=eat(mut c,"ALL") }
+    loop (i:u64=0) {
+        if i>=2000 { fail Problem {message:"too many columns in result set"} }
+        if eat(mut c,"*") { qStar(mut plan,t,"")? }
+        else if c.at+2<c.ts.len() && c.ts[c.at+1].key=="." && c.ts[c.at+2].key=="*" {
+            let scope=ident(mut c)?
+            c.at=c.at+2
+            qStar(mut plan,t,scope)?
+        } else {
+            let start=c.at
+            let e=parseExpr(mut c,t,1,0)?
+            if plan.distinct {let _=resolvedCollation(e.collate)?}
+            let nested=qInnerAggregate(e,false)
+            if nested!="" {fail qAggError(c,start,nested,false,true)}
+            if qAggregate(e) { plan.combine=true }
+            let end=c.at
+            let alias=qAlias(mut c)?
+            if alias!="" { e.label=alias }
+            else if e.op=="COL" || e.op=="ROWID" {
+                // In a join the implicit rowid is a hidden cell. Its result
+                // name still follows the source's INTEGER PRIMARY KEY.
+                if e.op=="COL" && e.index<t.cols.len() && t.cols[e.index].policy=="#rowid" {
+                    for col in t.cols {
+                        if col.pk && col.qualifier==t.cols[e.index].qualifier {e.label=col.name.clone();break}
+                    }
+                }
+                if plan.fullNames {
+                    let prefix=if e.op=="COL" && e.index<t.cols.len() && (plan.source=="" || t.name=="") {t.cols[e.index].qualifier.clone()} else {plan.source.clone()}
+                    if prefix!="" {e.label="$prefix.${e.label}"}
+                } else if !plan.shortNames {e.label=sliceSql(c,start,end)}
+            }
+            plan.terms.push(e)
+        }
+        if !eat(mut c,",") { break }; continue(i+1)
+    }
+    if hasVirtualFields(t) {
+        for e in plan.terms {checkVirtualInputs(t,e)?}
+    }
+}
+// The parser first sees source columns. Only unresolved names can select the
+// projection aliases, which are expanded to their expression trees here.
+fn qAliasExpr(mut expr:Expr,base:u64,terms:Vec<Expr>) {
+    if expr.op=="COL" && expr.index>=base {
+        let explicit=expr.explicitCollate
+        let seq=expr.collate.clone()
+        expr=terms[expr.index-base].clone()
+        if explicit {expr.collate=seq;expr.explicitCollate=true}
+        return
+    }
+    for a in mut expr.args { qAliasExpr(mut a,base,terms) }
+}
+fn qClauseExpr(mut c:Cursor,scope:Table,base:u64,terms:Vec<Expr>) -> Expr fails {Problem} {
+    let e=parseExpr(mut c,scope,1,0)?
+    qAliasExpr(mut e,base,terms)
+    e
+}
+fn qRef(mut c:Cursor,scope:Table,base:u64,terms:Vec<Expr>,clause:str,n:u64,mut projection:u64) -> Expr fails {Problem} {
+    if (peek(c)=="-" || peek(c)=="+") && c.at+2<c.ts.len() && c.ts[c.at+1].tag==4 && !c.ts[c.at+1].value.contains(".") && precedence(c.ts[c.at+2].key)==0 {
+        if peek(c)=="-" { fail Problem {message:"${qOrdinal(n)} $clause BY term out of range - should be between 1 and ${terms.len()}",pos:c.ts[c.at+1].start.to_i64()} }
+        c.at=c.at+1
+    }
+    let tok=c.ts[c.at]
+    let next=if c.at+1<c.ts.len() { c.ts[c.at+1].key.clone() } else { "" }
+    if (precedence(next)==0 || next=="COLLATE") && next!="." && next!="(" {
+        if tok.tag==4 && c.sql.byte(tok.start)!=40 && !tok.value.contains(".") && !tok.key.contains("E") {
+            let idx=std.num.parse_u64(tok.value) ?? 0
+            if idx<1 || idx>terms.len() {
+                fail Problem {message:"${qOrdinal(n)} $clause BY term out of range - should be between 1 and ${terms.len()}",pos:if idx==0 {tok.start.to_i64()} else {-1}}
+            }
+            c.at=c.at+1
+            projection=idx-1
+            return terms[idx-1].clone()
+        }
+        if clause=="ORDER" && (tok.tag==1 || tok.tag==3) {
+            for j in 0..terms.len() { if same(terms[j].label,tok.value) { c.at=c.at+1; projection=j; return terms[j].clone() } }
+        }
+    }
+    qClauseExpr(mut c,scope,base,terms)?
+}
+fn qSortSuffix(mut c:Cursor,move expr:Expr) -> QSort fails {Problem} {
+    let seq=expr.collate.clone()
+    let key=QSort {expr,collate:seq}
+    while eat(mut c,"COLLATE") {key.collate=ident(mut c)?}
+    key.collate=resolvedCollation(key.collate)?
+    key.desc=eat(mut c,"DESC")
+    if !key.desc { let _=eat(mut c,"ASC") }
+    if eat(mut c,"NULLS") {
+        if eat(mut c,"FIRST") { key.nulls=1 } else { need(mut c,"LAST")?; key.nulls=2 }
+    }
+    key
+}
+fn qClauses(mut c:Cursor,t:Table,mut plan:QPlan,s:Session) fails {Problem} {
+    let base=t.cols.len()
+    let scope=Table {name:t.name.clone(),sql:"",cols:t.cols.clone(),rows:[],without:t.without}
+    for term in plan.terms {
+        let n=if qVisible(scope,term.label)<scope.cols.len() { "" } else { term.label.clone() }
+        scope.cols.push(Column {name:n,decl:term.decl.clone(),pk:false,required:false})
+    }
+    if eat(mut c,"WHERE") {
+        let start=c.at
+        plan.filters=qClauseExpr(mut c,scope,base,plan.terms)?
+        let bad=qInnerAggregate(plan.filters,true)
+        if bad!="" {fail qAggError(c,start,bad,plan.combine,false)}
+    }
+    if eat(mut c,"GROUP") {
+        need(mut c,"BY")?
+        plan.combine=true
+        loop (i:u64=1) {
+            let refSlot=std.u64.MAX
+            let e=qRef(mut c,scope,base,plan.terms,"GROUP",i,mut refSlot)?
+            if qAggregate(e) { fail Problem {message:"aggregate functions are not allowed in the GROUP BY clause"} }
+            while eat(mut c,"COLLATE") {e.collate=ident(mut c)?;e.explicitCollate=true}
+            e.collate=resolvedCollation(e.collate)?
+            plan.groups.push(e)
+            if !eat(mut c,",") { break }; continue(i+1)
+        }
+    }
+    if eat(mut c,"HAVING") {
+        if !plan.combine { fail Problem {message:"HAVING clause on a non-aggregate query"} }
+        plan.having=qClauseExpr(mut c,scope,base,plan.terms)?
+    }
+    if eat(mut c,"ORDER") {
+        need(mut c,"BY")?
+        loop (i:u64=1) {
+            let start=c.at
+            let refSlot=std.u64.MAX
+            let e=qRef(mut c,scope,base,plan.terms,"ORDER",i,mut refSlot)?
+            let bad=qInnerAggregate(e,!plan.combine)
+            if bad!="" {fail qAggError(c,start,bad,true,false)}
+            let key=qSortSuffix(mut c,e)?
+            key.projection=refSlot
+            plan.sorts.push(key)
+            if !eat(mut c,",") { break }; continue(i+1)
+        }
+    }
+    qTail(mut c,mut plan,s)?
+    if hasVirtualFields(t) {
+        checkVirtualInputs(t,plan.filters)?
+        checkVirtualInputs(t,plan.having)?
+        for e in plan.groups {checkVirtualInputs(t,e)?}
+        for item in plan.sorts {checkVirtualInputs(t,item.expr)?}
+    }
+}
+// In predicate context, false and unknown both reject a row. Jump over
+// unused branches without changing three-valued projection semantics.
+fn qPass(e:Expr,r:Row,s:Session,invert:bool)->bool fails {Problem} {
+    if e.op=="NOT" && e.args.len()==1 {return qPass(e.args[0],r,s,!invert)?}
+    if e.op=="AND" || e.op=="OR" {
+        let any=(e.op=="OR")!=invert
+        for arg in e.args {
+            if arg.op=="" && arg.val.kind==1 && (arg.val.num!=0)==(e.op=="OR") {return any}
+        }
+        for arg in e.args {
+            if qPass(arg,r,s,invert)?==any {return any}
+        }
+        return !any
+    }
+    let v=evalExpr(e,r,s)?
+    v.kind!=0 && truth(v)!=invert
+}
+// A pending sort is a delivery barrier. A window already produces its
+// leading ORDER BY keys in order, as does a matching rowid traversal.
+fn qPrefixOrdered(plan:QPlan,t:Table) -> bool {
+    if plan.sorts.is_empty() {return true}
+    if !plan.windows.is_empty() {
+        let keys=plan.windows[0].sorts
+        if keys.len()<plan.sorts.len() {return false}
+        for j in 0..plan.sorts.len() {
+            let a=keys[j]
+            let b=plan.sorts[j]
+            if a.expr.op!="COL" && a.expr.op!="ROWID" {return false}
+            if a.expr.op!=b.expr.op || a.expr.index!=b.expr.index || a.desc!=b.desc || a.nulls!=b.nulls || a.collate!=b.collate {return false}
+        }
+        return true
+    }
+    // The grouping sorter itself delivers rows in this order. A later
+    // aggregate fault need not discard completed groups in that prefix.
+    if plan.combine && !plan.groupScan && plan.groups.len()==plan.sorts.len() {
+        for j in 0..plan.groups.len() {
+            let key=plan.groups[j]
+            let term=plan.sorts[j]
+            if key.op!="COL" && key.op!="ROWID" {return false}
+            if key.op!=term.expr.op || key.index!=term.expr.index || key.collate!=term.collate {return false}
+            if term.nulls!=0 && (term.nulls==1)==term.desc {return false}
+        }
+        return true
+    }
+    if plan.combine || t.without || t.name=="" || !qePrimary(t,plan.sorts[0].expr) {return false}
+    for i in 1..t.rows.len() {
+        if (t.rows[i-1].id>t.rows[i].id)!=plan.sorts[0].desc {return false}
+    }
+    true
+}
+fn qTermNames(plan:QPlan) -> Vec<str> {
+    let names:Vec<str> = []
+    for e in plan.terms { names.push(e.label.clone()) }
+    names
+}
+fn qExecute(plan:QPlan,move source:Table,s:Session,direct:bool,mut flow:QFlow) -> ResultSet fails {Problem} {
+    let t=source
+    if s.settings.reverseScan && !plan.indexOrdered && plan.sorts.is_empty() && plan.groups.is_empty() && plan.windows.is_empty() && !plan.distinct {
+        let reversed:Vec<Row> = []
+        while !t.rows.is_empty() {reversed.push(t.rows.pop() ?? emptyRow())}
+        t.rows=reversed
+    }
+    if s.describe || plan.limit==0 { return qFinish([],qTermNames(plan),plan) }
+    // An ordinary scan steps WHERE and projection together. A later fault
+    // must not hide earlier rows or defeat an already satisfied LIMIT.
+    let scan= !plan.combine && plan.windows.is_empty()
+    if scan && !plan.sorts.is_empty() && !t.without && t.name!="" && qePrimary(t,plan.sorts[0].expr) && !qPrefixOrdered(plan,t) {
+        let descending=plan.sorts[0].desc
+        t.rows.sort_by {a,b=>if descending {b.id.cmp(a.id)} else {a.id.cmp(b.id)}}
+    }
+    let groups:Vec<QGroup> = if scan {[]} else if plan.windows.is_empty() {
+        qGroups(t,plan.filters,plan.groups,plan.combine,plan.sorts,plan.groupScan,s)?
+    } else {
+        qGroups(t,plan.filters,plan.groups,plan.combine,plan.windows[plan.windows.len()-1].sorts,plan.groupScan,s)?
+    }
+    let pending=Problem {message:""}
+    let ordered=qPrefixOrdered(plan,t)
+    if !plan.windows.is_empty() {
+        let blank=qNullRow(t)
+        // HAVING removes whole groups before the window partitions are formed.
+        let visible:Vec<QGroup> = []
+        for g in groups {
+            let chosen=if g.ids.is_empty() {t.rows.len()} else {g.ids[0]}
+            let having=plan.having.clone()
+            if plan.combine {qFold(mut having,t,g.ids,s,mut chosen)?}
+            let row=if chosen<t.rows.len() {t.rows[chosen].clone()} else {blank.clone()}
+            if truth(evalExpr(having,row,s)?) { visible.push(g.clone()) }
+        }
+        groups=visible
+        qWindowData(mut t,mut groups,plan.windows,s,mut pending)?
+        if !pending.message.is_empty() && !ordered {fail pending}
+    }
+    qProjectGroups(plan,t,s,direct,mut flow,groups,ordered,pending)?
+}
+// The final projection needs immutable rows only. A single-table GROUP BY
+// can use the database's rows directly, without copying or sorting them.
+fn qProjectGroups(plan:QPlan,t:Table,s:Session,direct:bool,mut flow:QFlow,groups:Vec<QGroup>,ordered:bool,move problem:Problem) -> ResultSet fails {Problem} {
+    let pending=problem
+    let blank=qNullRow(t)
+    let scan= !plan.combine && plan.windows.is_empty()
+    let items:Vec<QItem> = []
+    let size:u64=0
+    let seen=Set.new<str>()
+    let refresh=s.evalHost!=0 && scan && t.root>=2 && !t.without && plan.source!="" && t.sql!=""
+    let count=if scan {t.rows.len()} else {groups.len()}
+    let skipped:u64=0
+    try {
+        for j in 0..count {
+            if scan {
+                if refresh {
+                    let current=evalScanRow(s,plan.source,t.root,t.rows[j]) ?? {continue}
+                    if !qPass(plan.filters,current,s,false)? {continue}
+                } else if !qPass(plan.filters,t.rows[j],s,false)? {continue}
+                if ordered && !plan.distinct {
+                    if skipped<plan.skip {skipped+=1;continue}
+                    if flow.skip>0 {flow.skip-=1;continue}
+                }
+            }
+            let chosen=if scan {j} else if groups[j].ids.is_empty() {t.rows.len()} else {groups[j].ids[0]}
+            let terms=plan.terms.clone()
+            let having=plan.having.clone()
+            let sorts=plan.sorts.clone()
+            if plan.combine {
+                let g=groups[j]
+                for e in mut terms {qFoldGroup(mut e,t,g,s,mut chosen)?}
+                if plan.windows.is_empty() {qFoldGroup(mut having,t,g,s,mut chosen)?}
+                for o in mut sorts {if o.projection>=terms.len() {qFoldGroup(mut o.expr,t,g,s,mut chosen)?}}
+            }
+            let r=if chosen<t.rows.len() { t.rows[chosen].clone() } else { blank.clone() }
+            if refresh {r=evalScanRow(s,plan.source,t.root,t.rows[j]) ?? blank.clone()}
+            if plan.windows.is_empty() && !truth(evalExpr(having,r,s)?) { continue }
+            let item=QItem {row:Row {id:items.len().to_i64()+1,cells:[]}}
+            // A non-DISTINCT sorter evaluates each key in ORDER BY
+            // sequence. A referenced output takes its last key value.
+            let keyed=s.evalHost!=0 && !plan.distinct && !sorts.is_empty()
+            let ready:Vec<bool> = []
+            if keyed {
+                for e in terms {item.row.cells.push(Value {});ready.push(false)}
+                for sort in sorts {
+                    let at=sort.projection
+                    let v=if at<terms.len() {evalExpr(terms[at],r,s)?} else {evalExpr(sort.expr,r,s)?}
+                    size=size+v.text.len()+48
+                    if size>67108864 {fail Problem {message:"sort exceeds limit",runtime:true}}
+                    item.keys.push(qOrderVal(v,sort.collate))
+                    if at<terms.len() {item.row.cells[at]=v;ready[at]=true}
+                }
+            }
+            for at in 0..terms.len() {
+                if refresh && at!=0 {r=evalScanRow(s,plan.source,t.root,t.rows[j]) ?? blank.clone()}
+                let v=if keyed && ready[at] {item.row.cells[at].clone()} else {evalExpr(terms[at],r,s)?}
+                size=size+v.text.len()+48
+                if size>67108864 { fail Problem {message:"result exceeds limit",runtime:true} }
+                if keyed {item.row.cells[at]=v} else {item.row.cells.push(v)}
+            }
+            if plan.distinct {
+                let key=""
+                for k in 0..terms.len() { key.push(qKey(qOrderVal(item.row.cells[k],terms[k].collate))) }
+                if !seen.insert(key) { continue }
+            }
+            if flow.skip>0 {flow.skip-=1;continue}
+            for sort in sorts {
+                if keyed {break}
+                // An alias or ordinal orders the value already emitted.
+                // Re-evaluating that expression could rerun nested SQL.
+                let v=if sort.projection<item.row.cells.len() {item.row.cells[sort.projection].clone()} else {evalExpr(sort.expr,r,s)?}
+                size=size+v.text.len()+48
+                if size>67108864 { fail Problem {message:"sort exceeds limit",runtime:true} }
+                item.keys.push(qOrderVal(v,sort.collate))
+            }
+            if s.statementSource!=0 && ordered {
+                if direct {markShellPrint(s.statementSource)}
+                else {
+                    for term in terms {
+                        if term.op=="SHELL_PUTSNL" {markShellPrint(s.statementSource);break}
+                    }
+                }
+            }
+            items.push(item)
+            if ordered && items.len()>=plan.skip-skipped && items.len()-(plan.skip-skipped)>=plan.limit {
+                // LIMIT can complete the statement before a later failing step.
+                pending=Problem {message:""}
+                break
+            }
+        }
+    } catch {p=>{
+        if !direct || !ordered || !p.runtime || p.message.is_empty() || p.skipped || p.keep || p.rollback {fail p}
+        pending=p
+    }}
+    if !pending.message.is_empty() && (!direct || items.len()<=plan.skip-skipped) {fail pending}
+    let tail=plan.clone()
+    tail.skip-=skipped
+    let result=qFinish(items,qTermNames(plan),tail)
+    result.pending=pending
+    result
+}
+// SQLite diagnoses a grammar error before unresolved names. Keep the
+// ordinary parse single-pass, and only retry failed binding on the
+// expression tokens left after FROM and window processing. The retry
+// consumes the real alias and clause grammar without evaluating LIMIT.
+fn qBindingDiagnostic(c:Cursor,t:Table,s:Session,start:u64,p:Problem) -> Problem {
+    if !p.message.starts_with("no such column: ") && !p.message.starts_with("ambiguous column name: ") &&
+       !p.message.starts_with("no such function: ") && !p.message.starts_with("wrong number of arguments to function ") {return p.clone()}
+    let probe=c.clone()
+    probe.at=start
+    probe.syntaxOnly=true
+    let shape=QPlan {}
+    try {
+        qSelectTerms(mut probe,t,mut shape)?
+        qClauses(mut probe,t,mut shape,s)?
+    } catch {
+        err=>{
+            if err.message.ends_with(": syntax error") || err.message=="incomplete input" ||
+               err.message.starts_with("unrecognized token: ") {return err}
+        }
+    }
+    p.clone()
+}
+fn qPrepare(mut c:Cursor,db:Database,s:Session,depth:u64,mut plan:QPlan) -> Table fails {Problem} {
+    need(mut c,"SELECT")?
+    let start=c.at
+    let from:u64=0
+    let after:u64=0
+    let t=Table {name:"",sql:"",cols:[],rows:[Row {id:1,cells:[]}]}
+    loop (k:u64=start) {
+        if k+1>=c.ts.len() { break }
+        let tok=c.ts[k].key
+        if tok=="(" { continue(qClose(c,k)?+1) }
+        if tok=="FROM" && !(k>=start+2 && c.ts[k-1].key=="DISTINCT" && (c.ts[k-2].key=="IS" || c.ts[k-2].key=="NOT")) {
+            let prior=c.ts[k-1].key
+            let star=prior=="*" && k>=2 && (k==start+1 || c.ts[k-2].key=="." || c.ts[k-2].key=="," || c.ts[k-2].key=="DISTINCT" || c.ts[k-2].key=="ALL")
+            if k==start || prior=="," || prior=="DISTINCT" || prior=="ALL" || prior=="AS" || (!star && precedence(prior)>0 && prior!="ISNULL" && prior!="NOTNULL") {
+                c.at=k
+                fail syntax(c)
+            }
+            from=k
+            c.at=k+1
+            try {
+                let keyed=try {qPointSource(mut c,db,mut t)?} catch {_=>false}
+                if !keyed && plan.allowBorrow {keyed=try {qBorrowSort(mut c,db,mut t,mut plan)?} catch {_=>false}}
+                if !keyed {t=qFrom(mut c,db,s,depth)?}
+            } catch {
+                p=>{
+                    let err=p
+                    if err.runtime && !err.names.is_empty() {
+                        let schema=Table {name:c.ts[k+1].value.clone(),sql:"",cols:[],rows:[]}
+                        for name in err.names {qFunctionCol(mut schema,name,false)}
+                        let head=qSlice(c,start,k)
+                        let shape=QPlan {}
+                        let ready=try {qSelectTerms(mut head,schema,mut shape)?;true} catch {_=>false}
+                        if ready {
+                            err.names=[]
+                            for term in shape.terms {err.names.push(term.label.clone())}
+                        }
+                    }
+                    fail err
+                }
+            }
+            after=c.at
+            c.at=start
+            break
+        }
+        continue(k+1)
+    }
+    let source=""
+    let hint=""
+    if after>from && c.ts[from+1].key!="(" {
+        source=c.ts[from+1].value.clone()
+        if after>=from+4 && c.ts[from+2].key=="." {source=c.ts[from+3].value.clone()}
+        if after>2 && c.ts[after-3].key=="INDEXED" {hint=c.ts[after-1].value.clone()}
+        if after>1 && c.ts[after-2].key=="NOT" {hint="-"}
+    }
+    qInline(mut c,mut t,from,after,db,s,depth)?
+    plan.shortNames=s.settings.shortNames
+    plan.fullNames=s.settings.fullNames
+    plan.from=from
+    plan.after=after
+    plan.source=source.clone()
+    plan.hint=hint.clone()
+    qWindows(mut c,mut t,s,mut plan)?
+    let projection=c.at
+    try {
+        qSelectTerms(mut c,t,mut plan)?
+        qClauses(mut c,t,mut plan,s)?
+    } catch {
+        p=>{fail qBindingDiagnostic(c,t,s,projection,p)}
+    }
+    qChooseScan(mut t,db,source,hint,mut plan,s)?
+    t
+}
+fn qSimple(mut c:Cursor,db:Database,s:Session,depth:u64,mut flow:QFlow) -> ResultSet fails {Problem} {
+    if eat(mut c,"VALUES") {
+        let t=Table {name:"",sql:"",cols:[],rows:[Row {id:0,cells:[]}]}
+        qInline(mut c,mut t,0,0,db,s,depth)?
+        return qValues(mut c,s,mut flow)?
+    }
+    let plan=QPlan {allowBorrow:true}
+    try {
+        let t=qPrepare(mut c,db,s,depth,mut plan)?
+        if c.scalar && plan.limit>1 {plan.limit=1}
+        if s.expirySource!=0 && (!t.sql.is_empty() || mainCatalog(plan.source)) {expiryScan(plan,s)?}
+        flow.ordered=false
+        if flow.ordinal==0 && flow.alias!="" {
+            for j in 0..plan.terms.len() {
+                if same(plan.terms[j].label,flow.alias) {flow.ordinal=j+1;break}
+            }
+        }
+        if flow.ordinal>0 && flow.ordinal<=plan.terms.len() && !plan.combine && plan.windows.is_empty() && t.name!="" {
+            let key=plan.terms[flow.ordinal-1]
+            if qePrimary(t,key) {
+                flow.ordered=true
+                plan.sorts.push(QSort {expr:key.clone(),desc:flow.desc})
+            }
+        }
+        // The selected index already supplies the complete ordering. Remove
+        // the redundant sorter so LIMIT and OFFSET step the scan directly.
+        if qUsesIndexOrder(mut t,db,plan) {
+            plan.indexOrdered=true
+            plan.sorts=[]
+        }
+        if qTopEligible(t,plan,s) && flow.skip==0 {
+            if plan.borrowed<db.tables.len() {return qTopSelect(db.tables[plan.borrowed],plan,s)?}
+            return qTopSelect(t,plan,s)?
+        }
+        if plan.borrowed<db.tables.len() && !s.describe && plan.limit!=0 {
+            if !plan.groups.is_empty() && plan.windows.is_empty() {
+                let base=db.tables[plan.borrowed]
+                let groups=qGroups(base,plan.filters,plan.groups,true,plan.sorts,plan.groupScan,s)?
+                return qProjectGroups(plan,base,s,c.direct,mut flow,groups,qPrefixOrdered(plan,base),Problem {message:""})?
+            }
+            t.rows=db.tables[plan.borrowed].rows.clone()
+        }
+        qExecute(plan,t,s,c.direct,mut flow)?
+    } catch {
+        p=>{
+            let error=p
+            if error.runtime && !plan.terms.is_empty() {
+                error.names=[]
+                for e in plan.terms {error.names.push(e.label.clone())}
+            }
+            fail error
+        }
+    }
+}
+fn selectSql(mut c:Cursor,db:Database,s:Session) -> ResultSet fails { Problem } {
+    qCompound(mut c,db,s,0)?
+}
+
+test "read your own writes" {
+    let db=Database {tables:[]}
+    let s=Session {}
+    let pos:u64=0
+    let ln:u64=1
+    let script="CREATE TABLE t(id INTEGER PRIMARY KEY, label TEXT);INSERT INTO t VALUES(2,'Two'),(1,'One');SELECT id*2 AS result,upper(label) FROM t WHERE id>=1 ORDER BY id LIMIT 1;"
+    let a=scan(script, mut pos,mut ln)
+    assert writeSql(mut a,mut db,mut s)?
+    let b=scan(script, mut pos,mut ln)
+    assert writeSql(mut b,mut db,mut s)?
+    let c=scan(script, mut pos,mut ln)
+    let rs=selectSql(mut c,db,s)?
+    assert rs.rows.len()==1
+    assert rs.rows[0].cells[0].num==2
+    assert rs.rows[0].cells[1].text=="ONE"
+}

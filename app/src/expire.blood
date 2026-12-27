@@ -1,0 +1,140 @@
+namespace bloodlite
+
+// Shell expire(V[,db]) preserves V including its subtype. An expired
+// database stops the next btree open, not the current scan. This failure
+// unwinds the statement, leaving earlier transaction work intact. Slot 0
+// is main, 1 temp, the remaining slots follow ATTACH order. A trigger
+// inherits the caller's expiry context while keeping its own random stream.
+struct ExpireState {
+    mask:u64=0, databases:u64=2, target:u64=0
+    sources:Vec<(str,u64)> = []
+}
+fn expireToken(t:Token) -> bool {
+    t.key=="EXPIRE" || (t.tag==3 && same(t.value,"expire"))
+}
+// Stored schema is decoded before shell options run. Defer the safety
+// diagnostic to the first statement that needs that schema, so an
+// explicit trusted_schema pragma can still precede schema initialization.
+fn expiryCall(sql:str) -> bool {
+    if !usesExpire(sql) {return false}
+    let c=cursorOf(sql)
+    for k in 0..c.ts.len()-1 {
+        if expireToken(c.ts[k]) && c.ts[k+1].key=="(" {return true}
+    }
+    false
+}
+fn expirySchema(c:Cursor,mut eng:Engine) fails {Problem} {
+    if peek(c)=="." || (peek(c)=="PRAGMA" && c.at+1<c.ts.len() && c.ts[c.at+1].key=="TRUSTED_SCHEMA") {return}
+    if !eng.state.settings.trusted {
+        fail Problem {code:11,message:"malformed database schema (${eng.db.pendingExpiry}) - unsafe use of expire() (11)"}
+    }
+    eng.db.pendingExpiry=""
+}
+fn usesExpire(sql:str) -> bool {
+    if sql.len()<6 {return false}
+    let input=std.bytes.of_str(sql)
+    let at:u64=1
+    while at+5<=input.len() {
+        at=std.bytes.find_byte2(input,at,input.len(),88,120)
+        if at+5>input.len() {return false}
+        if std.bytes.eq_ignore_ascii_case(input,at-1,at+5,"expire") {return true}
+        at+=1
+    }
+    false
+}
+fn initExpiry(id:u64,count:u64) {
+    let _=std.hot.try_with_box_mut<StatementRandom,bool>(id,|mut store|{
+        if count>2 {store.expiry.databases=count}
+        true
+    })
+}
+fn expiryTarget(s:Session,slot:u64) {
+    if s.expirySource==0 {return}
+    let _=std.hot.try_with_box_mut<StatementRandom,bool>(s.expirySource,|mut store|{
+        store.expiry.target=slot
+        true
+    })
+}
+fn expiryName(s:Session,name:str,slot:u64) {
+    if s.expirySource==0 {return}
+    let _=std.hot.try_with_box_mut<StatementRandom,bool>(s.expirySource,|mut store|{
+        store.expiry.sources.push((name.clone(),slot))
+        true
+    })
+}
+fn markExpired(s:Session,slot:u64) {
+    if s.describe || s.expirySource==0 {return}
+    let _=std.hot.try_with_box_mut<StatementRandom,bool>(s.expirySource,|mut store|{
+        if slot==0xffffffff {store.expiry.mask=std.u64.MAX}
+        else if slot<store.expiry.databases {store.expiry.mask=store.expiry.mask | (1u64<<slot)}
+        true
+    })
+}
+fn checkExpired(s:Session,source:str,all:bool) fails {Problem} {
+    if s.describe || s.expirySource==0 {return}
+    let stop=std.hot.try_with_box_mut<StatementRandom,bool>(s.expirySource,|mut store|{
+        let slot=store.expiry.target
+        if !source.is_empty() {
+            slot=0
+            for pair in store.expiry.sources {
+                if same(pair.0,source) {slot=pair.1;break}
+            }
+        }
+        let bit=if all {std.u64.MAX} else {1u64<<slot}
+        (store.expiry.mask & bit)!=0
+    }) ?? false
+    if stop {fail Problem {message:"abort due to ROLLBACK",runtime:true,code:516}}
+}
+fn expiryPredicate(e:Expr,mut found:bool) -> bool {
+    if e.op=="COL" || e.op=="ROWID" || e.op.starts_with("#") || aggregation(e.op) {return false}
+    if e.op=="EXPIRE" {found=true}
+    for op in ["USLEEP","REALPATH","SHELL_TEMP_FILENAME","READFILE","WRITEFILE","DISKUSED","STMTRAND","RANDOM","RANDOMBLOB","TRYEVAL","SHELL_PUTSNL","SHELL_PROMPT_TEST","CHANGES","TOTAL_CHANGES","LAST_INSERT_ROWID"] {
+        if e.op==op {return false}
+    }
+    for a in e.args {if !expiryPredicate(a,mut found) {return false}}
+    true
+}
+// A row-independent WHERE conjunct is evaluated before the scan opens.
+// A false constant bypasses the opening entirely (including COUNT).
+fn expiryGate(e:Expr,s:Session) -> bool fails {Problem} {
+    if e.op=="AND" {
+        for a in e.args {if !expiryGate(a,s)? {return false}}
+        return true
+    }
+    if e.op=="" {return truth(e.val)}
+    let found=false
+    if expiryPredicate(e,mut found) && found {return truth(evalExpr(e,emptyRow(),s)?)}
+    true
+}
+fn expiryScan(plan:QPlan,s:Session) fails {Problem} {
+    if s.expirySource==0 || s.describe || plan.limit==0 || plan.source.is_empty() {return}
+    if expiryGate(plan.filters,s)? {checkExpired(s,plan.source,false)?}
+}
+fn expiryReadsTarget(c:Cursor,start:u64,stop:u64,target:str,db:Database,t:Table) -> bool {
+    for k in start..stop {
+        if c.ts[k].key!="FROM" && c.ts[k].key!="JOIN" {continue}
+        let at=k+1
+        if at+2<stop && c.ts[at+1].key=="." {at+=2}
+        if at>=stop {continue}
+        let n=c.ts[at].value
+        if same(n,target) {return true}
+        let ti=tableIndex(db,n)
+        if ti<db.tables.len() && !t.sql.is_empty() && db.tables[ti].sql==t.sql {return true}
+    }
+    false
+}
+
+test "expire returns values and aborts subsequent opens only in the same execution" {
+    let cx=Connection.new()
+    cx.exec("CREATE TABLE t(x)")?
+    cx.exec("INSERT INTO t VALUES(3),(4)")?
+    let st=cx.prepare("SELECT expire(7,?1),(SELECT x FROM t)")?
+    for i in 0..4 {
+        st.reset()
+        st.bind(1,intv(if i%2==0 {0i64} else {1i64}))?
+        let bad=try {assert st.step(mut cx)?;false} catch {p=>p.runtime && p.code==516}
+        assert bad==(i%2==0)
+        if !bad {assert st.column(0)?.num==7 && st.column(1)?.num==3}
+        assert cx.engine.state.expirySource==0
+    }
+}

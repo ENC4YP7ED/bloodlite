@@ -1,0 +1,25 @@
+namespace bloodlite
+
+test "malformed adjacent literals and parameters win over unresolved names" {
+    let c=Connection.new()
+    c.exec("CREATE TABLE t(k INTEGER PRIMARY KEY,a TEXT)")?
+    let p=try {c.exec("SELECT * FROM t WHERE missing'4';")?;Problem {message:""}} catch {problem=>problem}
+    assert p.message=="near \"'4'\": syntax error"
+    assert p.pos=="SELECT * FROM t WHERE missing".len().to_i64()
+    let err=try {c.exec("SELECT unknown?1")?;Problem {message:""}} catch {problem=>problem}
+    assert err.message=="near \"?1\": syntax error"
+    assert err.pos=="SELECT unknown".len().to_i64()
+}
+
+test "valid projection aliases preserve name resolution errors" {
+    let c=Connection.new()
+    c.exec("CREATE TABLE t(k INTEGER PRIMARY KEY,a TEXT)")?
+    let unknown=try {c.exec("SELECT missing'4' FROM t")?;""} catch {p=>p.message}
+    assert unknown=="no such column: missing"
+    let malformed=try {c.exec("SELECT missing AS 'four' FROM t WHERE k?1")?;""} catch {p=>p.message}
+    assert malformed=="near \"?1\": syntax error"
+    c.exec("INSERT INTO t VALUES(4,'four')")?
+    let s=c.prepare("SELECT a 'label' FROM t WHERE label='four'")?
+    assert s.step(mut c)? && s.column_name(0)?=="label"
+    assert s.column(0)?.text=="four"
+}

@@ -1,0 +1,236 @@
+namespace bloodlite
+
+struct Conversion {
+    left:bool=false, zero:bool=false, alt:bool=false, unicode:bool=false, plus:bool=false
+    blank:bool=false, comma:bool=false, width:u64=0, precision:i64= -1, kind:str=""
+}
+fn formatDigits(n:u64,base:u64,cap:bool) -> str {
+    let chars=if cap {"0123456789ABCDEF"} else {"0123456789abcdef"}
+    let out=""
+    loop (v:u64=n) {
+        let i=v%base
+        let first=chars[i..i+1].clone()
+        first.push(out)
+        out=first
+        if v<base {break}
+        continue(v/base)
+    }
+    out
+}
+fn groupedDigits(s:str) -> str {
+    let n=loop (i:u64=0) {if !digit(ch(s,i)) {break i};continue(i+1)}
+    let out=""
+    for i in 0..n {
+        if i>0 && (n-i)%3==0 {out.push(",")}
+        out.push(s[i..i+1])
+    }
+    out.push(s[n..s.len()])
+    out
+}
+fn formatReal(x:f64,c:Conversion) -> str {
+    let k=c.kind
+    if x.is_infinite() {return if c.zero {"9.0e+999"} else {"Inf"}}
+    let precision=if c.precision<0 {6i64} else {c.precision}
+    let general=k=="G" || k=="g"
+    if general && precision==0 {precision=1}
+    let raw=floatDigits(x)
+    let requested=if general {precision} else if k=="f" {precision+raw.exp+1} else {precision+1}
+    let d=Decimal {digits:"0",exp:0}
+    if requested>0 {
+        let count=if !c.unicode && requested>16 {16u64} else {requested.to_u64()}
+        d=roundedSqlDecimal(raw,x,count)
+    } else if requested==0 && raw.digits.byte(0)>=53 {
+        d=Decimal {digits:"1",exp: -precision}
+    }
+    let sci=if general {d.exp< -4 || d.exp>=precision} else {k!="f"}
+    let trim=(general && !c.alt) || c.unicode
+    let need=if general {precision} else if sci {precision+1} else {precision+1+d.exp}
+    if !trim && need>d.digits.len().to_i64() {
+        let more=need.to_u64()-d.digits.len()
+        d.digits.push(std.text.repeat("0",more))
+    }
+    let out=decimalText(d,sci,c.unicode,trim,k=="E" || k=="G")
+    if c.alt && !out.contains(".") {
+        if sci {
+            let at=out.find(if k=="E" || k=="G" {"E"} else {"e"}) ?? out.len()
+            let withPoint=out[0..at].clone()
+            withPoint.push(".")
+            withPoint.push(out[at..out.len()])
+            out=withPoint
+        } else {out.push(".")}
+    }
+    if !sci && c.comma {return groupedDigits(out)}
+    out
+}
+fn convertField(c:Conversion,v:Value) -> str {
+    let k=c.kind
+    let body=""
+    let prefix=""
+    let neg=false
+    let signed=false
+    if k=="f" || k=="g" || k=="G" || k=="e" || k=="E" {
+        let x=number(sqlNumeric(v))
+        neg=x<0.0
+        signed=true
+        body=formatReal(x.abs(),c)
+        if neg && k=="f" && c.alt && !c.plus && !c.blank {
+            let nonzero=false
+            for i in 0..body.len() {
+                let b=body.byte(i)
+                if b>=49 && b<=57 {nonzero=true;break}
+            }
+            if !nonzero {neg=false}
+        }
+    } else {
+        let i=integerValue(v)
+        signed=k=="d" || k=="i"
+        neg=signed && i<0
+        let digits=if neg {i.unsigned_abs()} else {i.to_u64()}
+        let base:u64=if k=="o" {8} else if k=="x" || k=="X" || k=="p" {16} else {10}
+        body=formatDigits(digits,base,k!="x")
+        if c.precision>body.len().to_i64() {
+            let zeros=std.text.repeat("0",c.precision.to_u64()-body.len())
+            zeros.push(body)
+            body=zeros
+        }
+        if c.alt && digits!=0 {
+            if base==8 && !body.starts_with("0") {prefix="0"}
+            if base==16 {prefix=if k=="X" {"0X"} else {"0x"}}
+        }
+        if c.zero {
+            let signWidth:u64=if signed && (neg || c.plus || c.blank) {1} else {0}
+            let reserved=if base==8 {0u64} else {prefix.len()}
+            if c.width>body.len()+signWidth+reserved {
+                let zeros=std.text.repeat("0",c.width-signWidth-reserved-body.len())
+                zeros.push(body)
+                body=zeros
+                if base==8 {prefix=""}
+            }
+        }
+        if c.comma && base==10 {body=groupedDigits(body)}
+    }
+    if signed {
+        if neg {prefix="-"} else if c.plus {prefix="+"} else if c.blank {prefix=" "}
+    }
+    let size=prefix.len()+body.len()
+    let pad=if c.width>size {c.width-size} else {0u64}
+    let out=""
+    if c.zero && !c.left {
+        out.push(prefix)
+        out.push(std.text.repeat("0",pad))
+    } else {
+        if !c.left {out.push(std.text.repeat(" ",pad))}
+        out.push(prefix)
+    }
+    out.push(body)
+    if c.left {out.push(std.text.repeat(" ",pad))}
+    out
+}
+// printf precision without ! is a byte count and may intentionally end
+// partway through a UTF-8 code point. Keep the formatted field as bytes.
+fn formatTextField(c:Conversion,v:Value,mut output:std.bytes.Bytes) fails {Problem} {
+    let k=c.kind
+    let quoted=k=="q" || k=="Q" || k=="w"
+    let bytes=if v.kind==0 && quoted {
+        std.bytes.of_str(if k=="Q" {"NULL"} else {"(NULL)"})
+    } else {valueBytes(v)}
+    let n=rawEnd(bytes)
+    let field=std.bytes.Bytes.new()
+    let count:u64=0
+    if k=="c" {
+        count=if c.precision<=1 {1} else {c.precision.to_u64()}
+        let stop=if n==0 {0u64} else {std.num.min(4u64,decodedStep(bytes,0))}
+        if stop>67108864/count {fail Problem {message:"string or blob too big",runtime:true}}
+        for j in 0..count {
+            if n==0 {field.push_byte(0)}
+            else {for i in 0..stop {field.push_byte(bytes[i])}}
+        }
+        if count==1 && n!=0 && (bytes[0] & 192)==128 {count=0}
+    } else {
+        if c.precision>=0 {
+            let limit=if c.unicode {decodedOffset(bytes,c.precision)} else {c.precision.to_u64()}
+            if limit<n {n=limit}
+        }
+        let wrap=k=="Q" && v.kind!=0
+        let escaping=k=="q" && c.alt
+        if wrap && c.alt {
+            for i in 0..n {if bytes[i]<32 {escaping=true;break}}
+            if escaping {field.push_str("unistr(")}
+        }
+        if wrap {field.push_byte(39)}
+        for i in 0..n {
+            let b=bytes[i]
+            if escaping && b<32 {
+                field.push_str("\\u")
+                field.push_str(std.text.fmt_hex_u64(b.to_u64(),4))
+            } else {
+                if ((k=="q" || k=="Q") && b==39) || (k=="w" && b==34) || (escaping && b==92) {field.push_byte(b)}
+                field.push_byte(b)
+            }
+        }
+        if wrap {field.push_byte(39);if escaping {field.push_byte(41)}}
+        count=field.len()
+        if c.unicode {
+            for i in 0..field.len() {if (field.byte(i) & 192)==128 {count=count-1}}
+        }
+    }
+    let spaces=if c.width>count {c.width-count} else {0u64}
+    if !c.left {output.push_str(std.text.repeat(" ",spaces))}
+    output.push_bytes(field)
+    if c.left {output.push_str(std.text.repeat(" ",spaces))}
+}
+fn formatArg(vals:Vec<Value>,idx:u64) -> Value {
+    if idx<vals.len() {return vals[idx].clone()}
+    Value {}
+}
+fn sqlFormat(vals:Vec<Value>) -> Value fails { Problem } {
+    if vals.len()==0 || vals[0].kind==0 {return Value {}}
+    let s=beforeZero(plain(vals[0]))
+    let result=std.bytes.Bytes.new()
+    let arg:u64=1
+    loop (i:u64=0) {
+        if i>=s.len() {break}
+        let at=loop (j:u64=i) {if j>=s.len() || s.byte(j)==37 {break j};continue(j+1)}
+        result.push_str(s[i..at])
+        if at==s.len() {break}
+        if at+1==s.len() || s.byte(at+1)==37 {result.push_str("%");continue(at+2)}
+        let c=Conversion {}
+        let end=loop (j:u64=at+1) {
+            let b=ch(s,j)
+            if b==45 {c.left=true} else if b==43 {c.plus=true} else if b==48 {c.zero=true}
+            else if b==44 {c.comma=true} else if b==33 {c.unicode=true}
+            else if b==35 {c.alt=true} else if b==32 {c.blank=true} else {break j}
+            continue(j+1)
+        }
+        for which in 0..2 {
+            if which==1 {
+                if ch(s,end)!=46 {break}
+                end=end+1
+            }
+            let width:i64=0
+            if ch(s,end)==42 {
+                width=boundedInt(formatArg(vals,arg)); arg=arg+1;end=end+1
+                if width<0 {width= -width; if which==0 {c.left=true}}
+            } else {
+                end=loop (j:u64=end) {
+                    if !digit(ch(s,j)) {break j}
+                    if width<1000000 {width=width*10+(s.byte(j)-48).to_i64()}
+                    continue(j+1)
+                }
+            }
+            if width>1000000 {fail Problem {message:"string or blob too big",runtime:true}}
+            if which==0 {c.width=width.to_u64()} else {c.precision=width}
+        }
+        if ch(s,end)==108 {end=end+1; if ch(s,end)==108 {end=end+1}}
+        if end>=s.len() || ch(s,end)>127 {break}
+        c.kind=s[end..end+1].clone()
+        if c.kind=="n" {continue(end+1)}
+        if !("diuxXopfegEGsczqQw".contains(c.kind)) {break}
+        let value=formatArg(vals,arg)
+        if "sczqQw".contains(c.kind) {formatTextField(c,value,mut result)?}
+        else {result.push_str(convertField(c,value))}
+        arg=arg+1
+        continue(end+1)
+    }
+    textFromBytes(result)
+}
