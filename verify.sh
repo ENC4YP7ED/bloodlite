@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run in a writable copy with the Blood 0.0.23 compiler in PATH.
+# Run in a writable copy with the Blood 0.0.28 compiler in PATH.
 set -euo pipefail
 if [ "$#" != 6 ]; then
     echo "Usage: bash verify.sh SQLITE_CLI SQLITE_O3_CLI SQLITE_HEADERS SQLITE_O3_SHARED_LIBRARY BLOODLITE_068_DIR BLOODLITE_0632_COMPAT_DIR" >&2

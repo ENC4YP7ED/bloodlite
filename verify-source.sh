@@ -16,3 +16,14 @@ out=$("$tmp/bloodlite" :memory: "CREATE TABLE t(k INTEGER PRIMARY KEY, s TEXT); 
 test "$out" = '1|ok'
 printf 'source smoke: %s
 ' "$out"
+
+# Exercise the published external example as a real separate package.
+mkdir -p "$tmp/examples/bloodlite"
+cp -R "$root/examples/example" "$root/examples/workspace.blood" "$tmp/examples/"
+cp -R "$tmp/app/src" "$tmp/examples/bloodlite/"
+sed '/toolchain:/d' "$root/app/package.blood" > "$tmp/examples/bloodlite/package.blood"
+(cd "$tmp/examples/example" && "$blood" check && "$blood" build --release example.main -o "$tmp/reader")
+"$tmp/reader" > "$tmp/rows"
+printf '%s\n' '1 first note' "2 Olivia's second note" > "$tmp/expected"
+cmp "$tmp/expected" "$tmp/rows"
+echo 'External Blood package, prepared statements and snapshot round trip passed'

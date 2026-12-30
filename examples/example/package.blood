@@ -1,5 +1,5 @@
 Package {
     name: "example"
     entry: "example.main"
-    deps: [Dep { name: "bloodlite" }]
+    deps: [Dep { name: "bloodlite", allow_ffi: true }]
 }

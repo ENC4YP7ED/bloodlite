@@ -4,7 +4,7 @@ An independently developed SQL database engine written in Blood, with a native C
 
 ## Build and smoke-test (Linux)
 
-Use an isolated environment with Blood 0.0.23, a compatible Clang/LLVM toolchain, and a C compiler/linker. Use only disposable databases and trusted SQL.
+Use an isolated environment with Blood 0.0.28, a compatible Clang/LLVM toolchain, and a C compiler/linker. Use only disposable databases and trusted SQL.
 
 ```sh
 bash verify-source.sh

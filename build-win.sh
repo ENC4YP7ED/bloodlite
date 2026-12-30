@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build the Windows x64 COFF object for a Blood FFI package.
 # Usage: bash build-win.sh SOURCE_DIR PACKAGE OUTPUT.obj
-# Requires Blood 0.0.23 + LLVM 21 tools on PATH, or this checkout's env.sh.
+# Requires Blood 0.0.28 + LLVM 21 tools on PATH, or this checkout's env.sh.
 set -euo pipefail
 if (( $# != 3 )); then
   echo "usage: $0 SOURCE_DIR PACKAGE OUTPUT.obj" >&2

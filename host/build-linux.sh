@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build the two Linux x86-64 command-line hosts using the same Blood IR.
 # Usage: bash host/build-linux.sh DESTINATION
-# Needs Blood 0.0.23, clang + LLVM 21 tools and LLD, clang profile runtime, python3,
+# Needs Blood 0.0.28, clang + LLVM 21 tools and LLD, clang profile runtime, python3,
 # a C compiler and Zig 0.15.2. The reference database engine is not used.
 set -euo pipefail
 test "$#" -eq 1
