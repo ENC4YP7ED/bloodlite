@@ -26,6 +26,10 @@
 #define OUT_CAP 32768u
 #define ERR_CAP 8192u
 #define DB_CAP 32768u
+#define WINDOW_CAP (8192u + 4u * 4096u)
+#if WINDOW_CAP > DB_CAP
+# error "The point lookup window must fit in the initial image buffer"
+#endif
 #if defined(_WIN32) && defined(BLOODLITE_WINDOWS_TEXT)
 # define MOUNT_PROTOCOL 6
 # define PROFILE_NAME " (Windows text)"
@@ -203,15 +207,15 @@ extern int64_t bl_point_window_eol(const uint8_t *,size_t,const uint8_t *,size_t
                                    const int64_t *,size_t,uint8_t *,size_t,PointWindow *,
                                    const uint8_t *,size_t);
 static int read_window(DatabaseFile *db,const uint8_t *sql,size_t sql_n,
-                       uint8_t *result,int64_t *result_n,const uint8_t *eol,size_t eol_n) {
-    uint8_t packed[8192 + 4*4096];
+                       uint8_t *packed,uint8_t *result,int64_t *result_n,
+                       const uint8_t *eol,size_t eol_n) {
     int64_t offsets[4];
     size_t used=0, count=0;
     PointWindow request={0,8192};
     for (;;) {
         if (request.offset<0 || request.size<=0 || (uint64_t)request.offset>db->size ||
             (uint64_t)request.size>db->size-(size_t)request.offset ||
-            (uint64_t)request.size>sizeof(packed)-used) return 0;
+            (uint64_t)request.size>WINDOW_CAP-used) return 0;
         size_t remain=(size_t)request.size;
 #ifdef _WIN32
         LARGE_INTEGER at;
@@ -668,7 +672,10 @@ int main(int argc, Ch **argv) {
         size_t eol_n=0;
         uint8_t *eol=end ? read_sql(end,&eol_n) : NULL;
         if (end && !eol) {error="unable to convert command-line options";goto done;}
-        int probe=read_window(&db,sql,sql_n,result,&st.stdout_n,eol,eol_n);
+        /* The read-only probe cannot return an image. Borrow that disjoint
+           span for its window, keeping 24 KiB off the stack even if inlined.
+           A declined probe finishes before normal execution can write it. */
+        int probe=read_window(&db,sql,sql_n,image,result,&st.stdout_n,eol,eol_n);
         free(eol);
         if (probe<0) {error="database changed or engine failure, no changes saved";goto done;}
         if (probe>0) {rc=0;goto output;}

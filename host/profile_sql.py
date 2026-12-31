@@ -1,14 +1,30 @@
 """Exercise ordinary SQL for compiler profiling. No timing workloads are used."""
 from pathlib import Path
-import tempfile, os, subprocess, sys
+import itertools, shutil, tempfile, subprocess, sys
 app = Path(sys.argv[1]).resolve()
+profiles = Path(sys.argv[2]).resolve() if len(sys.argv) > 2 else None
+# Keep the fixture path independent of the build output directory. Mounted
+# databases resolve their absolute paths, including during training.
 with tempfile.TemporaryDirectory() as work:
+    sequence = itertools.count()
+    env = None
+    if profiles is not None:
+        # Blood scans its environment during startup. Avoid profiling the
+        # caller's variables and path lengths, and keep each launch separate.
+        env = dict(LC_ALL="C", TZ="UTC", LLVM_PROFILE_FILE="run.profraw")
+
     def run(statement,db="scratch.db",flags=(),arg=False):
         args=[app,*flags,db]
         if arg: args.append(statement)
-        p=subprocess.run(args,cwd=work,input=None if arg else statement.encode(),capture_output=True,timeout=60)
+        p=subprocess.run(args,cwd=work,env=env,input=None if arg else statement.encode(),capture_output=True,timeout=60)
         if p.returncode or p.stderr:
             raise RuntimeError((statement[:80],p.returncode,p.stderr[:220]))
+        if profiles is not None:
+            trace = Path(work) / "run.profraw"
+            if not trace.stat().st_size:
+                raise RuntimeError("Empty training trace")
+            shutil.move(trace, profiles / f"raw-{next(sequence):04d}.profraw")
+
     run("SELECT 'Ready', 37, NULL;",":memory:")
     run("SELECT (3+7)*2, abs(-8), upper('cafe');",":memory:",arg=True)
     run("PRAGMA page_size=2048; CREATE TABLE items(code INTEGER PRIMARY KEY, label TEXT, cost INT, qty INTEGER);")

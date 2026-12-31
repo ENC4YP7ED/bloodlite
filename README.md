@@ -16,6 +16,8 @@ For the release's profile-guided Linux build recipe, see `host/build-linux.sh` (
 
 The `app/src/` tree includes the original authored engine and its Blood tests. The `tests/` tree contains authored differential test drivers and synthetic fixtures, including saved digests/streams from the reference shell. Some test scripts require independently supplied SQLite 3.55.0 binaries or prior BloodLite releases, and some refer to historical report files not bundled here. They are retained for reproducibility, not a claim that the full historical release kit is self-contained. `verify.sh` documents the extensive historical six-argument test recipe. Do not run any differential suite against real data.
 
+The Linux build uses the existing training SQL to collect a first-use profile in a fixed training environment. LLVM 21 orders the glibc executable from that profile. The release build checks that both execution paths were exercised and that the combined stack frames of main and the point reader fit in 8 KiB. Large-file point reads borrow the unused image span until the read-only probe finishes. The 24 KiB window limit and the full-snapshot fallback are unchanged. Release verification covers both Linux executables.
+
 ## Historical 0.6.33 evidence
 
 - 177/177 Blood tests passed; the previously measured Linux executable independently answered the synthetic query `1|ok` in a publication review.

@@ -24,14 +24,45 @@ llvm-link "$scratch"/ir/*.ll -o "$scratch/all.bc"
 api=bl_run,bl_run_at,bl_run_session,bl_run_batch,bl_run_batch_info,bl_run_mounted,bl_point_window,bl_point_window_eol,bl_take_reply,blood_last_trap_code
 opt -passes='internalize,globaldce' -internalize-public-api-list="$api" -o "$scratch/kept.bc" "$scratch/all.bc"
 flags=(-march=x86-64 -O2 -Wno-override-module -ffunction-sections -fdata-sections)
-"$BLOOD_CC" "${flags[@]}" -fprofile-generate -c "$scratch/kept.bc" -o "$scratch/counters.o"
+"$BLOOD_CC" "${flags[@]}" -fprofile-generate -ftemporal-profile -c "$scratch/kept.bc" -o "$scratch/counters.o"
 cc -std=c11 -O2 host/cli.c "$scratch/counters.o" -Wl,-u,__llvm_profile_runtime "$prof" -lpthread -ldl -lm -o "$scratch/collect"
-LLVM_PROFILE_FILE="$scratch/raw-%m.profraw" python3 host/profile_sql.py "$scratch/collect"
-llvm-profdata merge -o "$scratch/sql.profdata" "$scratch"/raw-*.profraw
+# Retain a trace per launch in deterministic workload order.
+python3 host/profile_sql.py "$scratch/collect" "$scratch"
+# Parallel merging can reorder temporal traces as the CPU count changes.
+llvm-profdata merge --num-threads=1 -o "$scratch/sql.profdata" "$scratch"/raw-*.profraw
 llvm-profdata show "$scratch/sql.profdata"
+# Use the same training runs to group functions reached during startup.
+# Regenerate the order for each build because internal names include hashes.
+llvm-profdata order -o "$scratch/startup.trace" "$scratch/sql.profdata"
 "$BLOOD_CC" "${flags[@]}" -fprofile-use="$scratch/sql.profdata" -Werror=backend-plugin -c "$scratch/kept.bc" -o "$out/cli-linux.o"
-cc -std=c11 -O2 -Wall -Wextra -ffunction-sections -fdata-sections -c host/cli.c -o "$scratch/host.o"
-"$BLOOD_CC" -fuse-ld=lld "$scratch/host.o" "$out/cli-linux.o" -Wl,--gc-sections,-z,relro,-z,now,--as-needed -lpthread -ldl -lm -o "$out/dynamic"
+# Inlining can remove functions listed in the earlier instrumented build.
+nm --defined-only --format=posix "$out/cli-linux.o" > "$scratch/defined"
+awk '
+    NR == FNR { if ($2 == "t" || $2 == "T") defined[$1] = 1; next }
+    $1 in defined && !seen[$1]++ { print $1 }
+' "$scratch/defined" "$scratch/startup.trace" > "$scratch/startup.order"
+for entry in bl_point_window bl_run_mounted; do
+    grep -Fxq "$entry" "$scratch/startup.order" || {
+        echo "Missing $entry in CLI startup profile" >&2
+        exit 1
+    }
+done
+cc -std=c11 -O2 -Wall -Wextra -fstack-usage -ffunction-sections -fdata-sections -c host/cli.c -o "$scratch/host.o"
+# GCC can inline read_window into main. Clang may keep it separate.
+# Check the combined frame sizes in either case.
+awk -F '\t' '
+    $1 ~ /:(main|read_window)([.].*)?$/ {
+        if ($2 !~ /^[0-9]+$/ || $3 == "dynamic") invalid = 1
+        if ($1 ~ /:main$/) { entry = $2; found = 1 }
+        else if ($2 > window) window = $2
+    }
+    END { exit !(found && !invalid && entry + window <= 8192) }
+' "$scratch/host.su" || {
+    echo 'Missing stack bound or main and read_window frames exceed 8 KiB' >&2
+    exit 1
+}
+"$BLOOD_CC" -fuse-ld=lld "$scratch/host.o" "$out/cli-linux.o" -Wl,--gc-sections,-z,relro,-z,now,--as-needed \
+    -Xlinker "--symbol-ordering-file=$scratch/startup.order" -lpthread -ldl -lm -o "$out/dynamic"
 "${ZIG:-zig}" cc -target x86_64-linux-musl -static -std=c11 -O2 -Wall -Wextra host/cli.c "$out/cli-linux.o" -lpthread -ldl -lm -o "$out/bloodlite"
 for exe in "$out/dynamic" "$out/bloodlite";do
     nm "$exe" > "$scratch/exports"

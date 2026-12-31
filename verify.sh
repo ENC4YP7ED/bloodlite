@@ -120,9 +120,14 @@ python3 tests/exec_compare.py "$ref" "$inc" "$so" "$out" --report "$out/exec.jso
 python3 tests/parameter_tuples.py "$ref" "$inc" "$so" "$out" --report "$out/parameter-tuples.json"
 cc -std=c11 -O2 -Wall -Wextra -Ihost tests/window_probe.c "$out/libbloodlite.a" -lpthread -ldl -lm -o "$out/window-probe"
 python3 tests/round_boundaries.py "$ref" "$previous/../bloodlite" "$out/bloodlite" "$out/round-boundaries.json"
-python3 tests/point_window.py "$ref" "$previous/../bloodlite" "$out/bloodlite" "$out/window-probe" "$out/point-window.json"
-python3 tests/packed_points.py "$ref" "$out/bloodlite" "$out/window-probe" "$out/packed-points.json"
-python3 tests/point_newline.py "$ref" "$out/bloodlite" "$out/point-newline.json" "$out/window-probe"
+# Exercise the window buffer and full-snapshot fallback with both Linux links.
+for host in bloodlite dynamic; do
+    prefix=""
+    if [[ "$host" == dynamic ]]; then prefix=dynamic-; fi
+    python3 tests/point_window.py "$ref" "$previous/../bloodlite" "$out/$host" "$out/window-probe" "$out/${prefix}point-window.json"
+    python3 tests/packed_points.py "$ref" "$out/$host" "$out/window-probe" "$out/${prefix}packed-points.json"
+    python3 tests/point_newline.py "$ref" "$out/$host" "$out/${prefix}point-newline.json" "$out/window-probe"
+done
 python3 tests/shell_text_compare.py "$ref" "$out/bloodlite" "$out/shell-text.json"
 python3 tests/shell_text_gaps.py "$ref" "$out/bloodlite" "$out/text-gaps.json"
 python3 tests/shell_checks.py "$ref" "$out/bloodlite" "$out/shell-checks.json"
